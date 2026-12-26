@@ -5,7 +5,7 @@ import { BrandMark } from '../components/brand-mark';
 import { Button } from '../components/ui/button';
 import { Textarea } from '../components/ui/textarea';
 import { shortcuts } from './suggestions';
-import type { DiffLine } from './diff';
+import type { DiffLine, ReviewTarget } from './diff';
 
 export type Turn = { question: string; reply: string; detail: string; status?: string };
 type Props = {
@@ -13,7 +13,7 @@ type Props = {
   busy: boolean; routeBusy: boolean; prompt: string; setPrompt: (text: string) => void; onSend: (text: string) => void; onStop: () => void;
   proposal: PlanProposal | null; changes: DiffLine[]; previewing: boolean; status: string; trace: string[];
   protectedNames: string[]; conflicts: ValidationFinding[]; temporary: number;
-  onPreview: (mode: 'hover' | 'pin' | 'leave', dayId?: string) => void; onUnlock: (id: string) => void;
+  onPreview: (mode: 'hover' | 'pin' | 'leave', dayId?: string, item?: ReviewTarget) => void; onUnlock: (id: string) => void;
   onApply: () => void; onDiscard: () => void;
 };
 
@@ -23,15 +23,28 @@ export function Conversation({ doc, day, turns, busy, routeBusy, prompt, setProm
   const current = turns.at(-1);
   const validation = proposal?.validation;
   const conflict = Boolean(conflicts.length || validation?.status === 'CONFLICT');
-  const findings = Array.from(new Set(validation?.findings.map(finding => finding.message)));
+  const findings = Array.from(new Set(validation?.findings.filter(f => f.severity !== 'FAIL').map(f => f.message)));
+  const failures = validation?.findings.filter(f => f.severity === 'FAIL' &&
+    !conflicts.some(c => c.entityId === f.entityId && c.code === f.code)) ?? [];
+  const firstDay = changes.find(change => change.dayId)?.dayId;
+  const target = conflicts[0] ?? failures[0] ?? (changes.length === 1 && changes[0]?.route ? changes[0] : 'proposal');
+  const hoverCard = () => { if (matchMedia('(hover: hover)').matches) onPreview('hover', firstDay, target); };
+  const inspect = (item: ReviewTarget, dayId = firstDay) => ({
+    onMouseEnter: () => { if (matchMedia('(hover: hover)').matches) onPreview('hover', dayId, item); },
+    onMouseLeave: hoverCard,
+    onFocus: () => onPreview('hover', dayId, item),
+    onBlur: () => onPreview('leave'),
+    onClick: () => onPreview('pin', dayId, item),
+  });
+  const conflictButton = (finding: ValidationFinding) =>
+    <button type="button" className="conflict-focus" {...inspect(finding)}>{finding.message}</button>;
   const renderChanges = (rows: DiffLine[]) => <ul className="changes">{rows.map((change, i) => <li key={i}>
-    <button type="button" onClick={() => onPreview('pin', change.dayId)}>
+    <button type="button" {...inspect(conflict ? target : change, change.dayId)}>
       <span className="change-kind">{change.label}</span>
       {change.before && <><span className="change-from">{change.before}</span><ArrowRight /></>}
       <strong>{change.after}</strong>
     </button>
   </li>)}</ul>;
-  const firstDay = changes.find(change => change.dayId)?.dayId;
   useEffect(() => {
     if (!feed.current) return;
     feed.current.scrollTop = feed.current.scrollHeight;
@@ -57,7 +70,7 @@ export function Conversation({ doc, day, turns, busy, routeBusy, prompt, setProm
       {busy && current?.reply && <p className="stream-status">{status}</p>}
       {trace.length > 0 && <details className="chat-trace"><summary>本次修正记录</summary><ol className="agent-trace">{trace.map((message,i) => <li key={i}>{message}</li>)}</ol></details>}
       {proposal && <article className="proposal-review"
-        onMouseEnter={() => { if (matchMedia('(hover: hover)').matches) onPreview('hover', firstDay); }}
+        onMouseEnter={hoverCard}
         onMouseLeave={() => onPreview('leave')}>
         <div className="proposal-titleline">
           <span className="proposal-version">变更提案　<span className="num">v{proposal.baseRevision}</span></span>
@@ -78,16 +91,19 @@ export function Conversation({ doc, day, turns, busy, routeBusy, prompt, setProm
         </div>
         {conflicts.length > 0 ? <div className="protection-conflicts" role="alert">
           <h4>触碰保护项的硬冲突</h4>
-          {conflicts.map((finding, index) => <div key={index}><p>{finding.message}</p>
+          {conflicts.map((finding, index) => <div key={index}>{conflictButton(finding)}
             {finding.entityId && !proposal.changes.some(c => (c.kind === 'removeVisit' || c.kind === 'replaceVisit') && c.visitId === finding.entityId) && <Button size="sm" variant="outline" disabled={busy} onClick={() => onUnlock(finding.entityId!)}>仅本次解锁该项并重算</Button>}
           </div>)}
           <Button size="sm" variant="outline" disabled={busy} onClick={onDiscard}>保留原保护项，放弃修改</Button>
-        </div> : findings.length > 0 && <details className="proposal-notes">
-          <summary><ChevronDown />{conflict ? findings[0] : '查看待核实事项（' + findings.length + ' 类）'}</summary>
-          {findings.slice(conflict ? 1 : 0).map(note => <p key={note}>{note}</p>)}
+        </div> : null}
+        {failures.length > 0 && <ul className="proposal-conflicts">{failures.map((finding, i) =>
+          <li key={i}>{conflictButton(finding)}</li>)}</ul>}
+        {findings.length > 0 && <details className="proposal-notes">
+          <summary><ChevronDown />查看待核实事项（{findings.length} 类）</summary>
+          {findings.map(note => <p key={note}>{note}</p>)}
         </details>}
         <div className="proposal-actions">
-          <Button variant="outline" size="sm" onClick={() => onPreview('pin', firstDay)} aria-pressed={previewing}><Eye />预览</Button>
+          <Button variant="outline" size="sm" onClick={() => onPreview('pin', firstDay, target)} aria-pressed={previewing}><Eye />预览</Button>
           <Button size="sm" disabled={busy || routeBusy || conflict || proposal.baseRevision !== doc.revision || !changes.length}
             onClick={onApply}><Check />确认应用</Button>
         </div>

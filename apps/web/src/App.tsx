@@ -35,7 +35,7 @@ import BookingDialog, { BookingLinks } from './booking/BookingDialog';
 import { Count, EditionCover, EditionPicker, EditionStage, RailPrint, useEdition, useReadingProgress, type Edition } from './editions/Edition';
 import { cities, cityIds, islandCity, type City } from './island3d/cities';
 import { Conversation, type Turn } from './conversation/Conversation';
-import { describeChanges } from './conversation/diff';
+import { describeChanges, type ReviewTarget } from './conversation/diff';
 import { offlinePlan, validatePreview } from './conversation/suggestions';
 
 const Discovery = lazy(() => import('./family-discovery/Discovery.tsx'));
@@ -76,6 +76,7 @@ const PROTECTION_REASON_LABELS: Record<ProtectionReason, string> = {
   booking: '已预订', transit: '已订交通', appointment: '已预约', completed: '已完成', manual: '手动锁定',
 };
 type FocusTarget = { kind: 'visit' | 'route' | 'trip'; id: string };
+type ReviewFocus = { source: 'proposal' | 'trip'; item: ReviewTarget };
 const escapeSelector = (value: string) => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(value) : value);
 
 export default function App() {
@@ -100,8 +101,8 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [bookingId, setBookingId] = useState<string | null>(null);
   const [turns, setTurns] = useState<Turn[]>([]);
-  const [pinned, setPinned] = useState(false);
-  const [hovered, setHovered] = useState(false);
+  const [pinned, setPinned] = useState<ReviewFocus | null>(null);
+  const [hovered, setHovered] = useState<ReviewFocus | null>(null);
   const [useGateway, setUseGateway] = useState(false);
   const [offerGateway, setOfferGateway] = useState(false);
   const [searching, setSearching] = useState(false);
@@ -244,12 +245,16 @@ export default function App() {
   const liveIsland = view === 'island' && !!doc && islandCity(doc.request.city) !== null;
   const assistantOpen = rightView === 'assistant' || (rightView === null && !dayVisits.length && !currentLegs.length);
   const changes = useMemo(() => doc && proposal ? describeChanges(doc, proposal.changes) : [], [doc, proposal]);
-  const previewing = Boolean(proposal && (pinned || hovered) && !busy && proposal.baseRevision === doc?.revision);
+  const review = hovered ?? pinned;
+  const previewing = Boolean(proposal && review?.source === 'proposal' && !busy && proposal.baseRevision === doc?.revision);
+  const clearReview = () => { setPinned(null); setHovered(null); };
   const previewChanges = previewing ? changes.filter(change => !change.dayId || change.dayId === currentDay?.id) : [];
 
   useEffect(() => {
-    if (!proposal) { setTempUnlocks([]); setPinned(false); setHovered(false); }
+    if (!proposal) setTempUnlocks([]);
+    clearReview();
   }, [proposal]);
+  useEffect(clearReview, [doc?.id, doc?.revision]);
 
   useEffect(() => {
     setTurns([]); setPrompt(''); setTrace([]); setProposal(null); setRightView(null); setMobilePane('itinerary');
@@ -422,16 +427,17 @@ export default function App() {
   };
 
   const updateTurn = (patch: Partial<Turn>) => setTurns(items => items.map((item, i) => i === items.length - 1 ? { ...item, ...patch } : item));
-  const selectPreview = (mode: 'pin' | 'hover' | 'leave', target?: string) => {
-    if (mode === 'leave') { setHovered(false); return; }
+  const selectPreview = (mode: 'pin' | 'hover' | 'leave', target?: string, item: ReviewTarget = 'proposal') => {
+    if (mode === 'leave') { setHovered(null); return; }
     if (busy || !proposal) return;
     if (mode === 'pin') {
-      setPinned(true);
+      setPinned({source:'proposal', item});
+      setHovered(null);
       if (matchMedia('(max-width: 760px)').matches) selectMobilePane('itinerary');
     } else {
-      if (pinned) return;
-      setHovered(true);
+      setHovered({source:'proposal', item});
     }
+    if (item !== 'proposal' && 'code' in item) target = findingDay(item) ?? target;
     if (target && doc?.core.days.some(day => day.id === target)) setDayId(target);
     if (mode === 'pin') requestAnimationFrame(() => {
       if (liveIsland) { document.querySelector('.island-stage')?.scrollIntoView({ block: 'nearest' }); return; }
@@ -709,8 +715,18 @@ export default function App() {
     window.setTimeout(() => element.classList.remove('is-highlighted'), 1800);
   }, []);
   useEffect(() => { if (pendingFocus.current) runFocus(); }, [dayId, doc, mobilePane, runFocus]);
+  const findingDay = (finding: ValidationFinding) => doc?.core.visits.find(v => v.id === finding.entityId)?.dayId ??
+    doc?.core.days.find(day => day.id === finding.entityId?.split(':leg:')[0])?.id;
+  const peekFinding = (finding: ValidationFinding) => {
+    if (!liveIsland || finding.severity !== 'FAIL') return;
+    const day = findingDay(finding);
+    if (day) setDayId(day);
+    setHovered({ source:'trip', item:finding });
+  };
   const focusFinding = (finding: ValidationFinding) => {
     const target = issueTarget(finding);
+    setHovered(null);
+    setPinned(liveIsland && finding.severity === 'FAIL' ? {source:'trip',item:finding} : null);
     setIssueOpen(false);
     pendingFocus.current = target;
     const targetDayId = target.kind === 'visit' ? doc?.core.visits.find((v) => v.id === target.id)?.dayId : target.kind === 'route' ? target.id : null;
@@ -728,6 +744,7 @@ export default function App() {
   const chooseDay = (index: number) => {
     const day = doc?.core.days[index];
     if (!day || day.id === dayId) return;
+    if (review?.source === 'trip') clearReview();
     if (view === 'classic') tactileSound.play('tick');
     else tactileSound.perform(view, 'select', index);
     flashShift(); setDayId(day.id);
@@ -856,7 +873,9 @@ export default function App() {
                 <ol>{sortedIssues.map((finding, index) => {
                   const target = issueTarget(finding);
                   return <li key={`${finding.code}-${finding.entityId ?? 'trip'}-${index}`}>
-                    <button type="button" onClick={() => focusFinding(finding)}>
+                    <button type="button" onClick={() => focusFinding(finding)}
+                      onMouseEnter={() => peekFinding(finding)} onFocus={() => peekFinding(finding)}
+                      onMouseLeave={() => setHovered(null)} onBlur={() => setHovered(null)}>
                       <span className={`issue-severity${finding.severity === 'FAIL' ? ' is-fail' : ''}`}>{finding.severity === 'FAIL' ? '硬冲突' : '待核实'}</span>
                       <span className="issue-text">{finding.message}</span>
                       <span className="issue-target">{target.label}</span>
@@ -876,14 +895,15 @@ export default function App() {
         </nav>
 
         <main className={`workspace ${assistantOpen ? 'has-assistant' : ''} ${mobilePane === 'map' ? 'mobile-map' : ''} ${mobilePane === 'assistant' ? 'mobile-ai' : ''}`}>
-          {(view === 'film' || view === 'island') && <EditionStage key={liveIsland ? doc.id : currentDay?.id} proposal={busy ? null : proposal} sound={soundOn}
+          {(view === 'film' || view === 'island') && <EditionStage key={liveIsland ? doc.id : currentDay?.id} proposal={busy || review?.source === 'trip' ? null : proposal} sound={soundOn}
+            review={review?.source === 'trip' || previewing ? review?.item : undefined} onClearReview={clearReview}
             onLandmark={name => addPlace({ id: createId('user'), name, coordinate: null, address: null, adcode: null, provenance:'USER', retrievedAt:null, expiresAt:null, applicableDate:null, estimated:true })} view={view} doc={doc} dayIndex={dayIndex} selected={activeStop} setSelected={setFocusedStop}
             onLock={(id, locked) => void setProtection(id, locked)} onDay={chooseDay} onEdit={id => { setShowEdit(id); setEditTitle(doc.core.visits.find(v => v.id === id)?.title ?? ''); }}
             onLocate={locateStop} onAdd={openPlace} onRoute={() => showSide('map')} onChat={() => showSide('assistant')} onConstraints={() => setShowEdit('constraints')} />}
           <section className={'itinerary-pane' + (previewing ? ' is-preview' : '')} aria-label="每日安排">
             <div className="pane-heading">
               <div><h2>第 <span className="num">{dayIndex + 1}</span> 天</h2><p>{dayDate ? dateLabel(dayDate) : '日期待定'} · <span className="num">{dayVisits.length}</span> 个地点</p></div>
-              {previewing && <button className="preview-flag" onClick={() => { setPinned(false); setHovered(false); }}><span>变更预览</span><X /></button>}
+              {previewing && <button className="preview-flag" onClick={clearReview}><span>变更预览</span><X /></button>}
               <Button variant="outline" className="add-stop-button" aria-label="添加地点" title="添加地点" onClick={openPlace} data-cursor="ticket" data-cursor-label="加入一站"><Plus data-icon="inline-start" /><span>添加地点</span></Button>
             </div>
             <dl className="day-facts">

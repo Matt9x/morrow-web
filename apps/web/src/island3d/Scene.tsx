@@ -297,6 +297,8 @@ export function Piece({ kit, name, onPick, style='solid', moving=false }: {
   </>;
 }
 
+const highlightColor = { locked: '#ffd24a', changed: '#20cbff', added: '#3af2aa', conflict: '#ff413d' };
+
 function Parcel({kit,site,selected,ghost,leaving,select,reduced}:{
   kit:Kit;site:Placed;selected:boolean;ghost?:boolean;leaving?:boolean;select:Props['select'];reduced:boolean;
 }) {
@@ -338,17 +340,18 @@ function Parcel({kit,site,selected,ghost,leaving,select,reduced}:{
       <Piece kit={kit} name={site.model} style={ghost?'future':past?'past':'solid'} onPick={ghost||leaving?undefined:()=>select(site.id)} />
     </group>}
     {site.locked && <group ref={flag} position={[.02,site.height-.04,0]}><Piece kit={kit} name="Pennant" moving /></group>}
-    {(ghost||selected||past) && <mesh layers={1} rotation-x={-Math.PI/2} position={[0,.025,0]}
+    {(ghost||selected||past||site.highlight) && <mesh layers={1} rotation-x={-Math.PI/2} position={[0,.025,0]}
       scale={rings?.[site.model] ?? (site.lot!==undefined ? .78 : 1)}>
-      <ringGeometry args={[.86,.93,48]}/>
-      <meshBasicMaterial color={ghost?'#5cfff9':past?'#ff5c55':'#ffd316'} />
+      <ringGeometry args={site.highlight ? [.8,.99,48] : [.86,.93,48]}/>
+      <meshBasicMaterial color={site.highlight ? highlightColor[site.highlight] : ghost?'#5cfff9':past?'#ff5c55':'#ffd316'} />
     </mesh>}
   </group>;
 }
 
 function Connect({sites,ghost,reduced}:{ sites: Placed[]; ghost?:boolean; reduced:boolean }) {
   const {invalidate}=useThree();
-  const shape=JSON.stringify(sites.map(s=>[s.id,s.model,s.x,s.y,s.z]));
+  const highlighted = sites.some(site => site.incoming);
+  const shape=JSON.stringify(sites.map(s=>[s.id,s.model,s.x,s.y,s.z,s.incoming]));
   const geometry=useMemo(()=>{
     const parts:TubeGeometry[]=[];
     for (let i=1;i<sites.length;i++){
@@ -359,11 +362,17 @@ function Connect({sites,ghost,reduced}:{ sites: Placed[]; ghost?:boolean; reduce
       const mid=start.clone().lerp(end,.5);
       mid.y=Math.max(start.y,end.y)+.35+length*.35+(ghost?.45:0);
       mid.z+=.11*(b.x-a.x);
-      parts.push(new TubeGeometry(new QuadraticBezierCurve3(start,mid,end),32,ghost ? .034 : .029,8,false));
+      parts.push(new TubeGeometry(new QuadraticBezierCurve3(start,mid,end),32,b.incoming ? .064 : ghost ? .034 : .029,8,false));
     }
     return parts;
   },[shape,ghost]);
   useLayoutEffect(()=>{
+    if (highlighted) {
+      // An inspected leg must be visible immediately, even on a brief hover.
+      geometry.forEach(g=>g.setDrawRange(0,g.index!.count));
+      invalidate();
+      return ()=>geometry.forEach(g=>g.dispose());
+    }
     const motion=gsap.context(()=>{
       geometry.forEach((g,i)=>{
         const amount=g.index!.count;
@@ -374,9 +383,10 @@ function Connect({sites,ghost,reduced}:{ sites: Placed[]; ghost?:boolean; reduce
       });
     });
     return ()=>{motion.kill();geometry.forEach(g=>g.dispose());};
-  },[geometry,invalidate,reduced]);
-  return <>{geometry.map((g,i)=><mesh key={i} geometry={g} layers={1}>
-    {ghost ? <meshBasicMaterial color="#43fbe5" transparent opacity={.85} depthWrite={false}/> :
+  },[geometry,invalidate,reduced,highlighted]);
+  return <>{geometry.map((g,i)=>ghost && highlighted && !sites[i+1].incoming ? null : <mesh key={i} geometry={g} layers={1}>
+    {sites[i+1].incoming ? <meshBasicMaterial color={highlightColor[sites[i+1].incoming!]} toneMapped={false}/> :
+      ghost ? <meshBasicMaterial color="#43fbe5" transparent opacity={.85} depthWrite={false}/> :
       <meshStandardMaterial color="#ffe055" emissive="#ffb415" emissiveIntensity={.48} metalness={.25} roughness={.35}/>}
   </mesh>)}</>;
 }

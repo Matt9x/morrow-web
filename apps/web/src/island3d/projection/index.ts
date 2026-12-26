@@ -8,6 +8,9 @@ export type Site = {
   locked: boolean;
   hour: number | null;
   order: number;
+  placeId?: string;
+  highlight?: 'locked' | 'added' | 'changed' | 'conflict';
+  incoming?: 'added' | 'changed' | 'conflict';
   diff?: 'added' | 'replaced' | 'changed' | 'removed' | 'moved';
 };
 
@@ -71,6 +74,7 @@ function sitesFor(
       locked: isLocked(doc.visitDetails[visit.id]?.protection),
       hour: arrivalHour(visit.timing?.arrival, doc.core.trip.timeZone),
       order,
+      ...(diff === 'added' ? { placeId: visit.placeId } : {}),
       ...(diff ? { diff } : {}),
     }];
   });

@@ -1,6 +1,7 @@
-import { displayMoney, tripClock, type PlanChange, type TripDocument } from '@morrow/web-core';
+import { displayMoney, tripClock, type PlanChange, type TripDocument, type ValidationFinding } from '@morrow/web-core';
 
-export type DiffLine = { dayId?: string; visitId?: string; label: string; before?: string; after: string; insertAt?: number };
+export type DiffLine = { dayId?: string; visitId?: string; label: string; before?: string; after: string; insertAt?: number; placeId?: string; route?: boolean };
+export type ReviewTarget = 'proposal' | DiffLine | ValidationFinding;
 
 export function describeChanges(doc: TripDocument, changes: PlanChange[]): DiffLine[] {
   const { currency, timeZone } = doc.core.trip;
@@ -22,7 +23,7 @@ export function describeChanges(doc: TripDocument, changes: PlanChange[]): DiffL
         return { ...row, label: '调整', before: change.title ? name : change.timing !== undefined ? range(visit?.timing) : undefined,
           after: [change.title || name, ...parts].join(' · ') };
       }
-      case 'addVisit': return { ...row, label: '新增', after: change.title + ' · ' + range(change.timing), insertAt: change.atIndex ?? Infinity };
+      case 'addVisit': return { ...row, label: '新增', after: change.title + ' · ' + range(change.timing), insertAt: change.atIndex ?? Infinity, placeId: change.place.id };
       case 'moveVisit': {
         const day = doc.core.days.findIndex(d => d.id === change.targetDayId);
         const position = change.atIndex == null ? '最后一站' : '第 ' + (change.atIndex + 1) + ' 站';
@@ -35,7 +36,7 @@ export function describeChanges(doc: TripDocument, changes: PlanChange[]): DiffL
         return { label: '约束', after: '调整行程条件' };
       }
       case 'setAnchor': return { ...row, label: '起终点', after: change.anchor?.name ?? '待定' };
-      case 'replaceDayRoutes': return { ...row, label: '路线', after: '更新 ' + change.legs.length + ' 段交通' };
+      case 'replaceDayRoutes': return { ...row, label: '路线', route: true, after: '更新 ' + change.legs.length + ' 段交通' };
     }
   });
 }

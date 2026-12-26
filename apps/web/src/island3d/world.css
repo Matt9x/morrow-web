@@ -31,6 +31,11 @@
   & .lake-world .island-marker:hover { transform:translateY(-3px) scale(1.15); }
   & .lake-world .island-marker.empty { left:50%; top:auto; bottom:0; translate:-50% -30%; }
   & .lake-world .island-marker svg { width:16px; height:16px; }
+  & .lake-world .island-marker[data-highlight] { box-shadow:0 0 0 4px #fff9, 0 0 0 7px var(--mark-color); border-color:var(--ink); color:var(--ink); background:var(--mark-color); }
+  & [data-highlight=locked], & .world-diff [data-key=locked] { --mark-color:#ffd24a; }
+  & [data-highlight=changed], & .world-diff [data-key=changed] { --mark-color:#59d4fc; }
+  & .world-diff [data-key=added] { --mark-color:#3af2aa; }
+  & [data-highlight=conflict], & .world-diff [data-key=conflict] { --mark-color:#ff756d; }
   & .world-controls { position:absolute; right:0; top:9px; display:flex; flex-direction:column; align-items:center; padding:4px; background:#ffffffb5; border-radius:28px; box-shadow:var(--floating-shadow); }
   & .world-controls button, & .landmark-choice button { display:grid; place-items:center; width:36px; height:36px; border-radius:50%; box-shadow:none; color:var(--ink); }
   & .world-controls button:hover, & .world-controls button[aria-pressed=true], & .landmark-choice button:hover { background:var(--forest-soft); }
@@ -41,8 +46,12 @@
   & .landmark-choice button:first-child { display:flex; gap:4px; width:auto; padding-inline:10px; border-radius:22px; font-weight:600; }
   & .world-diff, & .world-fallback { gap:8px; padding:9px 15px; background:#cdfff3; color:#114945; font-weight:600; }
   & .world-fallback { top:auto; bottom:57px; background:var(--paper); color:var(--secondary-ink); }
-  & .world-diff i { flex:none; width:9px; height:9px; border:1px dashed #137e83; border-radius:50%; background:#80eee4; }
-  & .world-diff { max-height:70px; overflow:auto; }
+  & .world-diff { flex-wrap:wrap; max-height:78px; overflow:auto; gap:5px 12px; }
+  & .world-diff span { display:flex; align-items:center; gap:6px; overflow-wrap:anywhere; }
+  & .world-diff i { flex:none; width:10px; height:10px; border:1px solid #114945; border-radius:50%; background:var(--mark-color,#80eee4); }
+  & .world-diff:has([data-key=conflict]) { background:#fff0e9; color:var(--danger); }
+  & .world-diff button { display:grid; place-items:center; width:26px; height:26px; }
+  & .world-diff svg { width:16px; height:16px; }
   & [data-city=shanghai] :is(.cover-image, .island-art) { background-image:url('./assets/shanghai.webp'); }
   & [data-city=chongqing] :is(.cover-image, .island-art) { background-image:url('./assets/chongqing.webp'); }
   & [data-city=guangzhou] :is(.cover-image, .island-art) { background-image:url('./assets/guangzhou.webp'); }

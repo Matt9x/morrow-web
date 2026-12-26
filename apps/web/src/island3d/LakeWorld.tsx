@@ -4,6 +4,8 @@ import { Flag, Focus, Moon, Plus, Minus, Sun, Waves, X } from 'lucide-react';
 import type { PlanProposal, TripDocument } from '@morrow/web-core';
 import { tactileSound } from '../ui/tactile-sound';
 import { projectDay, type Site } from './projection';
+import { highlightDay } from './projection/highlight';
+import type { ReviewTarget } from '../conversation/diff';
 import { cities, type City } from './cities';
 import { arrange, PLOTS_PER_PAGE } from './layout';
 import Scene, { type CityScene, type Controls } from './Scene';
@@ -27,6 +29,7 @@ class RendererBoundary extends Component<{ children: ReactNode; onFail: () => vo
 
 type Props = {
   city: City;
+  review?: ReviewTarget; onClearReview?: () => void;
   doc?: TripDocument; dayIndex?: number; proposal?: PlanProposal | null; selected?: string; batch?: number;
   onSelect?: (id:string) => void; onAdd?: () => void; onLandmark?: (name:string) => void;
   onFocusPage?: (page:number) => void; fallback?: ReactNode; sound?: boolean;
@@ -47,7 +50,7 @@ function webglAvailable() {
 }
 let supported: boolean | undefined;
 
-export default function LakeWorld({city, doc, dayIndex=0, proposal=null, selected='', batch=0, onSelect, onAdd,
+export default function LakeWorld({city, doc, dayIndex=0, proposal=null, review, onClearReview, selected='', batch=0, onSelect, onAdd,
   onLandmark, onFocusPage, fallback, sound=false}:Props) {
   const { city: name, water, ambience: soundLabel } = cities[city];
   const surface = useRef<HTMLDivElement>(null);
@@ -97,8 +100,11 @@ export default function LakeWorld({city, doc, dayIndex=0, proposal=null, selecte
     return ()=>clearTimeout(timer);
   },[proposal]);
 
-  const projection=useMemo(()=>doc ? projectDay(doc,dayIndex,proposal?.id===expired ? null : proposal)
-    : {current:city==='hangzhou' ? cover : [],preview:null},[doc,dayIndex,proposal,expired,city]);
+  const stale = proposal && (proposal.id === expired || proposal.baseRevision !== doc?.revision);
+  const projected=useMemo(()=>doc ? projectDay(doc,dayIndex,stale ? null : proposal)
+    : {current:city==='hangzhou' ? cover : [],preview:null},[doc,dayIndex,proposal,stale,city]);
+  const projection=useMemo(()=>doc && review && !stale
+    ? highlightDay(projected, doc.core.days[dayIndex]!.id, review) : projected, [doc, dayIndex, projected, review, stale]);
   const {solid,future}=useMemo(()=>{
     if (!spec) return { solid: [], future: null };
     const start=batch*PLOTS_PER_PAGE;
@@ -108,6 +114,11 @@ export default function LakeWorld({city, doc, dayIndex=0, proposal=null, selecte
   const changes=future?.filter(c=>c.diff) ?? [];
   const removals=solid.filter(c=>c.diff==='removed'||(c.diff==='moved'&&!future?.some(f=>f.id===c.id)));
   const ghosts=changes.filter(s=>s.diff!=='moved'||!solid.some(c=>c.id===s.id));
+  const conflict = solid.some(s=>s.highlight==='conflict');
+  const locks = solid.filter(s=>s.locked && s.highlight).length;
+  const legs = (future && !removals.length ? future : solid).slice(1).filter(s=>s.incoming);
+  const added = legs.filter(s=>s.incoming==='added').length;
+  const changed = legs.filter(s=>s.incoming==='changed').length;
   const primary=solid.find(s=>s.id===selected);
   const plannedHour=primary?.hour ?? Number(doc?.request.dailyStart.split(':')[0] ?? 10);
   const hour=sunOverride ?? plannedHour;
@@ -117,8 +128,10 @@ export default function LakeWorld({city, doc, dayIndex=0, proposal=null, selecte
   // Compare both itineraries under the same light until the selected time changes.
   useEffect(()=>setSunOverride(null),[selected,key,plannedHour]);
   useEffect(()=>{
-    if (!projection.preview || !onFocusPage) return;
-    const target=projection.preview.find(v=>v.diff) ?? projection.current.find(v=>v.diff);
+    if (!onFocusPage) return;
+    const target=projection.current.find(v=>v.highlight==='conflict') ??
+      projection.preview?.find(v=>v.highlight==='added' || v.highlight==='changed') ??
+      projection.preview?.find(v=>v.diff) ?? projection.current.find(v=>v.diff);
     if (target) onFocusPage(Math.floor(target.order/PLOTS_PER_PAGE));
   },[projection, onFocusPage]);
   const choose=(id:string)=>{
@@ -163,6 +176,7 @@ export default function LakeWorld({city, doc, dayIndex=0, proposal=null, selecte
           title={sound?soundLabel:'请先开启声效'} aria-pressed={ambience && sound}><Waves /></button>
       </div>
       {solid.map(s=><button key={s.id} type="button" className="island-marker" aria-pressed={s.id===selected}
+        data-highlight={s.highlight}
         data-performance data-note={s.order} data-visit={s.id} data-cursor="map" data-cursor-label={s.title}
         aria-label={'定位第 '+(s.order+1)+' 站 '+s.title} onClick={()=>choose(s.id)}>
         {s.locked?<Flag />:String(s.order+1).padStart(2,'0')}
@@ -173,8 +187,14 @@ export default function LakeWorld({city, doc, dayIndex=0, proposal=null, selecte
         <button aria-label="取消地点选择" onClick={()=>inspect('')}><X /></button>
       </div>}
       {storageUnavailable && <span className="world-fallback">视角仅在本次保留</span>}
-      {changes.length+removals.length>0 && <div className="world-diff" role="status">
-        <i/>{ghosts.length?'候选 · '+ghosts.map(s=>s.title).join('、'):removals.length?'拟移除 · '+removals.map(s=>s.title).join('、'):'候选路线'}
+      {(changes.length + removals.length > 0 || conflict || locks > 0 || legs.length > 0) && <div className="world-diff" role="status">
+        {!conflict && (ghosts.length > 0 || removals.length > 0 || changes.length > 0) &&
+          <span><i/>{ghosts.length?'候选 · '+ghosts.map(s=>s.title).join('、'):removals.length?'拟移除 · '+removals.map(s=>s.title).join('、'):'候选路线'}</span>}
+        {locks > 0 && <span data-key="locked"><i/>锁定 {locks}</span>}
+        {added > 0 && <span data-key="added"><i/>新增 {added} 段</span>}
+        {changed > 0 && <span data-key="changed"><i/>变更 {changed} 段</span>}
+        {conflict && <span data-key="conflict"><i/>{legs.length ? `冲突 ${legs.length} 段` : '冲突 · ' + solid.find(s=>s.highlight==='conflict')?.title}</span>}
+        {conflict && <button type="button" onClick={onClearReview} aria-label="关闭冲突高亮"><X /></button>}
       </div>}
     </>}
   </div>;

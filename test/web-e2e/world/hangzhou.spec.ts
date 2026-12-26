@@ -104,7 +104,7 @@ test('Hangzhou island canvas responds to camera, markers, protection, reorder an
   expect(runtime.outside).toEqual([]);
 });
 
-test('AI route preview shows ghosts without saving, then applies while retaining a protected stop', async ({ page, baseURL }) => {
+test('AI route preview shows ghosts without saving, then applies while retaining a protected stop', async ({ page, baseURL }, info) => {
   test.setTimeout(45_000);
   const runtime = await interceptExternal(page, baseURL);
   const world = await openHangzhouSample(page);
@@ -122,7 +122,17 @@ test('AI route preview shows ghosts without saving, then applies while retaining
   await button(page, '对话').click();
   await button(page, '下午下雨换室内').click();
   await expect(page.locator('.proposal-review')).toBeVisible();
+  await page.locator('.proposal-review h3').hover();
+  await expect(marker).toHaveAttribute('data-highlight','locked');
+  await expect(world.locator('[data-highlight=changed]')).toHaveCount(1);
+  await expect(world.locator('.world-diff')).toContainText('变更 1 段');
+  await page.mouse.move(1,1);
+  await expect(marker).not.toHaveAttribute('data-highlight','locked');
   await button(page, '预览').click();
+  await page.mouse.move(1,1);
+  await expect(marker).toHaveAttribute('data-highlight','locked');
+  await expect(world.locator('.world-diff')).toContainText('锁定 1');
+  await world.screenshot({path:info.outputPath('proposal.png'), animations:'disabled'});
   await expect.poll(() => sceneNumber(world, 'data-ghosts'), { timeout: 15_000 }).toBeGreaterThan(0);
   await expect(world.locator('.world-diff')).toContainText('杭州博物馆');
   await expect(world).toHaveAttribute('data-candidates','museum');
@@ -135,10 +145,64 @@ test('AI route preview shows ghosts without saving, then applies while retaining
   await expect.poll(() => sceneNumber(world, 'data-ghosts')).toBe(0);
   await expect(row.locator('.lock-toggle')).toHaveAttribute('aria-pressed', 'true');
   await expect(world).toHaveAttribute('data-models','home,museum');
+  await expect(world.locator('[data-highlight]')).toHaveCount(0);
   await expect(world).toHaveAttribute('data-phase','night');
   const afterApply = await storedTrip(page);
   expect(afterApply.visitDetails[protectedId!].protection.locked).toBe(true);
   expect(afterApply.revision).toBe(beforePreview.revision + 1);
+  expect(runtime.errors).toEqual([]);
+  expect(runtime.outside).toEqual([]);
+});
+
+test('a mobile change selection shows the added segment without committing it', async ({page,baseURL}, info) => {
+  const runtime = await interceptExternal(page,baseURL);
+  await page.setViewportSize({width:390,height:844});
+  const world = await openHangzhouSample(page);
+  const before = await storedTrip(page);
+  const nav = page.getByRole('navigation',{name:'手机视图'});
+  await nav.getByRole('button',{name:'对话'}).click();
+  await button(page,'查顺路晚饭').click();
+  await page.locator('.proposal-review .changes button').first().click();
+  await expect(world).toBeVisible();
+  await expect(world.locator('.world-diff')).toContainText('新增 1 段');
+  await expect(world).toHaveAttribute('data-ghosts','1');
+  await world.screenshot({path:info.outputPath('addition.png'), animations:'disabled'});
+  expect(await storedTrip(page)).toEqual(before);
+  expect(runtime).toEqual({ outside: [], errors: [] });
+});
+
+test('a hard conflict points to the affected 3D segment without creating an actionable ghost', async ({page,baseURL}, info) => {
+  const runtime = await interceptExternal(page, baseURL);
+  const world = await openHangzhouSample(page);
+  await button(page,'编辑西湖文化广场').click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('到达时间').fill('11:00');
+  await dialog.getByLabel('离开时间').fill('13:00');
+  await button(page,'保存').click();
+  await expect(dialog).toBeHidden();
+  const before = await storedTrip(page);
+  await page.locator('.issue-capsule').click();
+  const issue = page.locator('.issue-locator button').filter({hasText:'时间发生重叠'});
+  await issue.hover();
+  await expect(world.locator('.world-diff')).toContainText('冲突 1 段');
+  await issue.click();
+  await expect(world.locator('[data-highlight=conflict]')).toHaveCount(2);
+  await button(page,'对话').click();
+  await button(page,'预算收紧').click();
+  const card = page.locator('.proposal-review');
+  await expect(card).toContainText('硬冲突');
+  const conflict = card.getByRole('button',{name:/时间发生重叠/});
+  await conflict.focus();
+  await expect(world.locator('.world-diff')).toContainText('冲突 1 段');
+  await conflict.press('Enter');
+  await page.mouse.move(1,1);
+  await expect(world.locator('[data-highlight=conflict]')).toHaveCount(2);
+  await expect(world).toHaveAttribute('data-ghosts','0');
+  await expect(button(page,'确认应用')).toBeDisabled();
+  await world.screenshot({path:info.outputPath('conflict.png'), animations:'disabled'});
+  expect(await storedTrip(page)).toEqual(before);
+  await button(page,'保留原安排').click();
+  await expect(world.locator('[data-highlight]')).toHaveCount(0);
   expect(runtime.errors).toEqual([]);
   expect(runtime.outside).toEqual([]);
 });

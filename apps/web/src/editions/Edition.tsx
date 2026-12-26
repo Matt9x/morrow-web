@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties, type R
 import { Aperture, ArrowDown, ArrowLeft, ArrowRight, ArrowUpRight, Blocks, CalendarDays, Compass, Focus, Layers, Lock, MapPinned, MessageCircle, Pencil, Plus, Route, SlidersHorizontal, Ticket, TrainFront, X } from 'lucide-react';
 import { isLocked, tripClock, type TripDocument, type PlanProposal } from '@morrow/web-core';
 import { cities, cityIds, islandCity, type City } from '../island3d/cities';
+import type { ReviewTarget } from '../conversation/diff';
 import { tactileSound } from '../ui/tactile-sound';
 
 const LakeWorld = lazy(() => import('../island3d/LakeWorld'));
@@ -134,6 +135,7 @@ export function EditionCover({ view, sample, children, city, setCity }: {
 }
 
 type StageProps = {
+  review?: ReviewTarget; onClearReview: () => void;
   proposal: PlanProposal | null; sound: boolean; onLandmark: (name:string)=>void;
   doc: TripDocument; dayIndex: number; view: Edition; selected: string; setSelected: (id: string) => void;
   onEdit: (id: string) => void; onLocate: (id: string) => void; onAdd: () => void; onConstraints: () => void;
@@ -226,6 +228,7 @@ export function EditionStage(props: StageProps) {
   return <section className={'island-stage' + (live ? ' is-live' : '')} aria-label="行程浮岛">
     {live ? <Suspense fallback={illustration}>
       <LakeWorld key={live} city={live} doc={doc} sound={props.sound} dayIndex={dayIndex} selected={selected} proposal={props.proposal}
+        review={props.review} onClearReview={props.onClearReview}
         batch={page} onFocusPage={setBatch} onSelect={setSelected} onAdd={onAdd} onLandmark={props.onLandmark} fallback={illustration}/>
     </Suspense> : illustration}
     {(ids.length > spots.length || page > 0) && <button type="button" className="more-pins" onClick={() => setBatch((page + 1) % Math.ceil(ids.length / spots.length))}>换一组 <ArrowRight /></button>}
