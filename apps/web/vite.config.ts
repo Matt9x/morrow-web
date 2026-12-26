@@ -12,6 +12,9 @@ export default defineConfig({
     // 同时避免单个 chunk 超过 500 kB 的构建告警。
     rolldownOptions: {
       output: {
+        // Stable city prefixes make the lazy scene boundary visible in network traces.
+        chunkFileNames: chunk => /[/\\]island3d[/\\]kits[/\\]/.test(chunk.facadeModuleId ?? '')
+          ? 'assets/island-[name]-[hash].js' : 'assets/[name]-[hash].js',
         codeSplitting: {
           groups: [
             { name: 'three-core', test: /three[\\/]build[\\/]three\.core/, priority: 6 },

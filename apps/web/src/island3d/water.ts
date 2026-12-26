@@ -1,16 +1,15 @@
 import { Color, Matrix4, MeshStandardMaterial, OrthographicCamera, Vector2, Vector3, WebGLRenderTarget,
   type Mesh, type WebGLRenderer, type Scene } from 'three';
 import type { City } from './cities';
-import town from './suzhou.json';
+import type town from './suzhou.json';
 import type { Atmosphere } from './finishes';
 
 const level = .218;
 
 // An orthographic mirror needs only the X/Y projection of the original lens. Set the near
 // plane to the surface of the lake so the opaque island pedestal cannot occlude its reflection.
-export function lakeMaterial(air: Atmosphere, compact: boolean, city: City) {
+export function lakeMaterial(air: Atmosphere, compact: boolean, city: City, canal?: typeof town.canal) {
   const river=city!=='hangzhou';
-  const canal=city==='suzhou' ? town.canal : null;
   const heading={value:new Vector2(0,1)};
   const material = new MeshStandardMaterial({ roughness:canal?.424:.235, metalness:canal?.017:.045 });
   const seconds = { value: 0 };

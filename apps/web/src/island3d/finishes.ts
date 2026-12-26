@@ -1,5 +1,4 @@
 import type { City } from './cities';
-import garden from './chengdu.json';
 import {
   AdditiveBlending, BufferGeometry, Float32BufferAttribute, MeshLambertMaterial,
   MeshStandardMaterial, ShaderMaterial, Vector3, type IUniform,
@@ -23,7 +22,7 @@ export function makeAtmosphere(): Atmosphere {
 
 // Each vertex carries roughness and a discrete finish in UV0. The original paint and baked
 // occlusion stay in COLOR_0, so a whole building still shares one indexed geometry and draw.
-export function paintMaterial(air: Atmosphere, compact: boolean, landscape = false, city: City = 'hangzhou', canton = false) {
+export function paintMaterial(air: Atmosphere, compact: boolean, landscape = false, city: City = 'hangzhou', canton = false, panda?: { x: number; z: number }) {
   const river=city==='shanghai';
   const material = compact
     ? new MeshLambertMaterial({ vertexColors: true })
@@ -74,10 +73,10 @@ export function paintMaterial(air: Atmosphere, compact: boolean, landscape = fal
             `}
             totalEmissiveRadiance += (vec3(.32,.112,.024)+.25*diffuseColor.rgb)*warm*uLamps*(1.-smoothstep(.29,.8,p.y));
           }
-          ${city==='chengdu' ? `
+          ${panda ? `
           // The permanent panda is present even on days without a corresponding visit.
           if (leaf > .5 && p.y > .71) {
-            vec2 local = p.xz - vec2(${garden.landmarks.Panda.x},${garden.landmarks.Panda.z});
+            vec2 local = p.xz - vec2(${panda.x},${panda.z});
             vec2 paws = vec2(abs(dot(local,vec2(.949,-.315)))-.64,dot(local,vec2(.315,.949))-.52);
             float shadow = .40*(1.-smoothstep(.09,1.133,dot(local,local)));
             shadow += .43*(1.-smoothstep(.015,.176,dot(paws,paws)));

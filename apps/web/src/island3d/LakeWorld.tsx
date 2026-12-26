@@ -5,8 +5,18 @@ import type { PlanProposal, TripDocument } from '@morrow/web-core';
 import { tactileSound } from '../ui/tactile-sound';
 import { projectDay, type Site } from './projection';
 import { cities, type City } from './cities';
-import { arrange, plots } from './layout';
-import Scene, { type Controls } from './Scene';
+import { arrange, PLOTS_PER_PAGE } from './layout';
+import Scene, { type CityScene, type Controls } from './Scene';
+
+// Keep every model, layout and animation behind the active city's import.
+const scenes: Record<City, () => Promise<{ default: CityScene }>> = {
+  hangzhou: () => import('./kits/hangzhou'),
+  shanghai: () => import('./kits/shanghai'),
+  chongqing: () => import('./kits/chongqing'),
+  guangzhou: () => import('./kits/guangzhou'),
+  chengdu: () => import('./kits/chengdu'),
+  suzhou: () => import('./kits/suzhou'),
+};
 
 class RendererBoundary extends Component<{ children: ReactNode; onFail: () => void }, { failed: boolean }> {
   state = { failed: false };
@@ -43,8 +53,18 @@ export default function LakeWorld({city, doc, dayIndex=0, proposal=null, selecte
   const surface = useRef<HTMLDivElement>(null);
   const controls = useRef<Controls>(null);
   const [state,setState] = useState<'loading'|'ready'|'fallback'>(()=>(supported ??= webglAvailable())?'loading':'fallback');
-  const [economy,setEconomy] = useState(false);
-  const lowerLoad=useCallback(()=>setEconomy(true),[]);
+  const [spec, setSpec] = useState<CityScene | null>(null);
+  const [quality, setQuality] = useState<'auto' | 'compact' | 'full'>('auto');
+  const economy = quality === 'compact';
+  const lowerLoad = useCallback(() => setQuality(value => value === 'auto' ? 'compact' : value), []);
+  useEffect(() => {
+    if (!supported) return;
+    let current = true;
+    scenes[city]().then(module => {
+      if (current) setSpec(module.default);
+    }).catch(() => { if (current) setState('fallback'); });
+    return () => { current = false; };
+  }, [city]);
   const [visible,setVisible]=useState(true);
   const [reduced,setReduced]=useState(()=>matchMedia('(prefers-reduced-motion: reduce)').matches);
   const [storageUnavailable,setStorageUnavailable]=useState(false);
@@ -80,10 +100,11 @@ export default function LakeWorld({city, doc, dayIndex=0, proposal=null, selecte
   const projection=useMemo(()=>doc ? projectDay(doc,dayIndex,proposal?.id===expired ? null : proposal)
     : {current:city==='hangzhou' ? cover : [],preview:null},[doc,dayIndex,proposal,expired,city]);
   const {solid,future}=useMemo(()=>{
-    const start=batch*plots.length;
-    const page=(items:Site[])=>items.slice(start,start+plots.length);
-    return arrange(page(projection.current),projection.preview ? page(projection.preview) : null,doc?.core.visits.map(v=>v.id) ?? [],city);
-  },[projection,doc,batch,city]);
+    if (!spec) return { solid: [], future: null };
+    const start=batch*PLOTS_PER_PAGE;
+    const page=(items:Site[])=>items.slice(start,start+PLOTS_PER_PAGE);
+    return arrange(page(projection.current),projection.preview ? page(projection.preview) : null,doc?.core.visits.map(v=>v.id) ?? [],spec.place);
+  },[projection,doc,batch,spec]);
   const changes=future?.filter(c=>c.diff) ?? [];
   const removals=solid.filter(c=>c.diff==='removed'||(c.diff==='moved'&&!future?.some(f=>f.id===c.id)));
   const ghosts=changes.filter(s=>s.diff!=='moved'||!solid.some(c=>c.id===s.id));
@@ -98,7 +119,7 @@ export default function LakeWorld({city, doc, dayIndex=0, proposal=null, selecte
   useEffect(()=>{
     if (!projection.preview || !onFocusPage) return;
     const target=projection.preview.find(v=>v.diff) ?? projection.current.find(v=>v.diff);
-    if (target) onFocusPage(Math.floor(target.order/plots.length));
+    if (target) onFocusPage(Math.floor(target.order/PLOTS_PER_PAGE));
   },[projection, onFocusPage]);
   const choose=(id:string)=>{
     inspect('');setSunOverride(null);
@@ -114,17 +135,22 @@ export default function LakeWorld({city, doc, dayIndex=0, proposal=null, selecte
     data-route={solid.map(s=>s.id).join('|')} data-draft={changes.length+removals.length>0}
     data-active={visible} data-city={city} aria-label={name+' · '+water+'微缩世界'}>
     <div className="islet-shadow" aria-hidden="true"/>
-    <RendererBoundary onFail={onLoss}>
-      <Canvas orthographic shadows={!economy} flat dpr={economy ? .71 : [1,1.6]} frameloop="demand"
+    {spec && <RendererBoundary onFail={onLoss}>
+      <Canvas orthographic shadows={!economy} flat dpr={economy ? .60 : [1,1.6]} frameloop="demand"
         gl={{antialias:true,alpha:true,powerPreference:'default'}} camera={{position:[3,10,13],near:.1,far:55}}
         onPointerMissed={()=>inspect('')}>
         <Suspense fallback={null}>
-          <Scene city={city} economy={economy} lowerLoad={lowerLoad} solid={solid} future={future} selected={selected} select={choose} inspect={doc?inspect:()=>{}}
+          <Scene spec={spec} city={city} economy={economy} lowerLoad={quality === 'auto' ? lowerLoad : undefined}
+            solid={solid} future={future} selected={selected} select={choose} inspect={doc?inspect:()=>{}}
             surface={surface} controls={controls} active={visible} reduced={reduced} hour={hour} day={dayIndex}
             storageKey={key} onReady={onReady} onLoss={onLoss} onStorageError={onStorageError}/>
         </Suspense>
       </Canvas>
-    </RendererBoundary>
+    </RendererBoundary>}
+    {quality !== 'auto' && <button type="button" className="world-quality"
+      onClick={() => setQuality(economy ? 'full' : 'auto')}>
+      {economy ? '流畅模式 · 恢复完整画质' : '恢复自动画质'}
+    </button>}
     {state==='loading' && <div className="island-art world-loading" aria-label={'正在打开'+name+'浮岛'} />}
     {doc && <>
       <div className="world-controls" role="group" aria-label="浮岛视角">
@@ -141,7 +167,7 @@ export default function LakeWorld({city, doc, dayIndex=0, proposal=null, selecte
         aria-label={'定位第 '+(s.order+1)+' 站 '+s.title} onClick={()=>choose(s.id)}>
         {s.locked?<Flag />:String(s.order+1).padStart(2,'0')}
       </button>)}
-      {!solid.length && !landmark && !ghosts.length && <button type="button" className="island-marker empty" onClick={onAdd}><Plus/>加一站</button>}
+      {spec && !solid.length && !landmark && !ghosts.length && <button type="button" className="island-marker empty" onClick={onAdd}><Plus/>加一站</button>}
       {landmark && <div className="landmark-choice">
         <button onClick={()=>{onLandmark?.(landmark);inspect('');}}><Plus />{landmark} · 加入当天</button>
         <button aria-label="取消地点选择" onClick={()=>inspect('')}><X /></button>

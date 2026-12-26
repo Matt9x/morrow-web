@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { createSampleTrip } from '@morrow/web-core';
 import { islandCity } from './cities';
-import { arrange, plots } from './layout';
+import { arrange, PLOTS_PER_PAGE } from './layout';
+import chongqing from './kits/chongqing';
 import { projectDay } from './projection';
 import { cabinPose, cablePosition, ropeYaw, trainPose } from './transit';
 import hills from './chongqing.json';
@@ -12,12 +13,12 @@ describe('Chongqing river terraces and public transit',()=>{
     const doc=createSampleTrip('重庆');
     const days=doc.core.days.map((_,i)=>projectDay(doc,i,null).current);
     const order=doc.core.visits.map(v=>v.id);
-    const lots=days.map(day=>arrange(day,null,order,'chongqing').solid);
+    const lots=days.map(day=>arrange(day,null,order,chongqing.place).solid);
     expect(lots.map(group=>group.map(s=>s.model))).toEqual([
       ['Hongya','Pylon'],['Liziba','Monument'],['Qiansimen','Garden'],
     ]);
     const [a,b]=days[0];
-    const {solid,future}=arrange([a,b,{...a,id:'again'}],[a,{...b,title:'李子坝站',diff:'replaced'}],order,'chongqing');
+    const {solid,future}=arrange([a,b,{...a,id:'again'}],[a,{...b,title:'李子坝站',diff:'replaced'}],order,chongqing.place);
     expect(solid[2].lot).toBe(2);
     expect(solid[0].y).toBeGreaterThan(solid[1].y);
     expect(future?.[1].model).toBe('Liziba');
@@ -26,7 +27,7 @@ describe('Chongqing river terraces and public transit',()=>{
   });
 
   it('fits all eight footprints between the river and island rim',()=>{
-    expect(hills.plots).toHaveLength(plots.length);
+    expect(hills.plots).toHaveLength(PLOTS_PER_PAGE);
     for(const {x,z,yaw} of hills.plots) for(const u of [-.42,.42]) for(const v of [-.354,.354]){
       const px=x+u*Math.cos(yaw)+v*Math.sin(yaw), pz=z+v*Math.cos(yaw)-u*Math.sin(yaw);
       expect(Math.hypot(px/4.85,pz/4.38)).toBeLessThan(1);

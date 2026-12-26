@@ -10,16 +10,25 @@ test.beforeEach(async({page,baseURL})=>{
 
 test('Suzhou opens its own kit, previews six cities and preserves the saved trip',async({page})=>{
   test.setTimeout(60000);
-  const kits:string[]=[],errors:string[]=[];
+  const kits:string[]=[],chunks:string[]=[],errors:string[]=[];
   page.on('pageerror',error=>errors.push(error.message));
-  page.on('request',r=>{if(r.url().endsWith('.glb')) kits.push(r.url());});
+  page.on('request',r=>{
+    if(r.url().endsWith('.glb')) kits.push(r.url());
+    const chunk = /\/island-([a-z]+)-[\w-]+\.js$/.exec(r.url());
+    if (chunk) chunks.push(chunk[1]!);
+  });
   await page.goto('./?city=suzhou');
   await expect(town(page)).toBeVisible({timeout:15000});
   expect(kits).toHaveLength(1);
   expect(kits[0]).toContain('suzhou');
+  expect(chunks).toEqual(['suzhou']);
+  const requested = new Set(['suzhou']);
   for(const [id,name] of [['hangzhou','杭州'],['shanghai','上海'],['chongqing','重庆'],['guangzhou','广州'],['chengdu','成都'],['suzhou','苏州']]){
     await button(page,name).click();
     await expect(page.locator('.cover-world[data-city='+id+'][data-state=ready]')).toBeVisible({timeout:15000});
+    requested.add(id);
+    expect(chunks).toEqual([...requested]);
+    expect(kits.map(url => new URL(url).pathname.split('/').pop()!.split('-')[0])).toEqual([...requested]);
   }
   await button(page,'打开苏州示例行程').click();
   await expect(page.locator('h1')).toHaveText('苏州行程');
@@ -84,6 +93,10 @@ test('the boat targets the quay and the stone bridge supports add, undo and a ni
 });
 
 test('six covers fit small screens and the Suzhou fallback can still select a stop',async({page})=>{
+  const assets: string[] = [];
+  page.on('request', request => {
+    if (/\.glb$|\/island-[a-z]+-[\w-]+\.js$/.test(request.url())) assets.push(request.url());
+  });
   await page.addInitScript(()=>{
     const get=HTMLCanvasElement.prototype.getContext;
     HTMLCanvasElement.prototype.getContext=function(this:HTMLCanvasElement,type:string,...args:unknown[]){
@@ -104,4 +117,5 @@ test('six covers fit small screens and the Suzhou fallback can still select a st
   await expect(page.locator('.island-art')).toHaveCSS('background-image',/suzhou.*webp/);
   await page.locator('.island-marker').nth(1).click();
   await expect(page.locator('.island-caption')).toContainText('平江路');
+  expect(assets).toEqual([]);
 });

@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { createSampleTrip } from '@morrow/web-core';
 import { islandCity } from './cities';
-import { arrange, plots, portPlots } from './layout';
+import { arrange, PLOTS_PER_PAGE } from './layout';
+import shanghai, { portPlots } from './kits/shanghai';
+import hangzhou from './kits/hangzhou';
 import { projectDay, type Site } from './projection';
 import { ferryPose } from './river';
 import port from './shanghai.json';
@@ -15,23 +17,23 @@ describe('Shanghai river island', () => {
     for (const city of ['上海市','中国上海','SHANGHAI']) expect(islandCity(city)).toBe('shanghai');
     for (const city of ['杭州市','Hangzhou']) expect(islandCity(city)).toBe('hangzhou');
     expect(islandCity('西安')).toBeNull();
-    expect(portPlots).toHaveLength(plots.length);
+    expect(portPlots).toHaveLength(PLOTS_PER_PAGE);
     const sample = createSampleTrip('上海');
     const {current}=projectDay(sample,0,null);
-    expect(arrange(current,null,[],'shanghai').solid.map(s=>s.model)).toEqual(['Bund','Gallery']);
-    expect(arrange(projectDay(sample,1,null).current,null,[],'shanghai').solid[1].model).toBe('Skyline');
-    expect(arrange(projectDay(createSampleTrip(),0,null).current,null,[]).solid.map(s=>s.model)).toEqual(['home','Pavilion']);
+    expect(arrange(current,null,[],shanghai.place).solid.map(s=>s.model)).toEqual(['Bund','Gallery']);
+    expect(arrange(projectDay(sample,1,null).current,null,[],shanghai.place).solid[1].model).toBe('Skyline');
+    expect(arrange(projectDay(createSampleTrip(),0,null).current,null,[],hangzhou.place).solid.map(s=>s.model)).toEqual(['home','Pavilion']);
   });
 
   it('keeps four unique landmarks, with separate lots for repeats, reorders and proposals', () => {
     const items=urban(['东方明珠电视塔','外滩','黄浦江轮渡','陆家嘴','东方明珠','夜游黄浦江','石库门','上海站']);
     const order=items.map(s=>s.id);
-    const {solid,future}=arrange(items,items.map((s,i)=>i===4?{...s,title:'美术馆',kind:'museum',diff:'replaced'}:s),order,'shanghai');
+    const {solid,future}=arrange(items,items.map((s,i)=>i===4?{...s,title:'美术馆',kind:'museum',diff:'replaced'}:s),order,shanghai.place);
     expect(solid.map(s=>s.model)).toEqual(['Pearl','Bund','Pier','Skyline','Park','Park','Shikumen','Station']);
     expect(new Set(solid.map(s=>[s.x,s.z].join()))).toHaveLength(8);
     expect(future?.[4].model).toBe('Gallery');
     expect(future?.[4].x).toBe(solid[4].x);
-    expect(arrange([items[1],items[0],...items.slice(2)],null,order,'shanghai').solid[1]).toEqual(solid[0]);
+    expect(arrange([items[1],items[0],...items.slice(2)],null,order,shanghai.place).solid[1]).toEqual(solid[0]);
   });
 
   it('places all eight generic buildings above the quay and inside the island rim',()=>{

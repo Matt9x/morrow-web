@@ -182,6 +182,47 @@ test('mesh hit tests, saved lens, day camera and time lighting', async ({page,ba
   expect(runtime.outside).toEqual([]);
 });
 
+test('sustained slow rendering allows manual recovery without losing the itinerary', async ({page,baseURL}) => {
+  const { outside, errors } = await interceptExternal(page, baseURL);
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  const world = await openHangzhouSample(page);
+  const route = await world.getAttribute('data-route');
+  // Demand rendering can skip idle RAF callbacks. Drag the camera to request
+  // actual frames under load, as in bench-island, and verify that it moved.
+  const canvas = world.locator('canvas');
+  await canvas.scrollIntoViewIfNeeded();
+  const bounds = (await canvas.boundingBox())!;
+  const x = bounds.x + bounds.width / 2, y = bounds.y + bounds.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  try {
+    const angles = await canvas.evaluate(async (surface, {x,y}) => {
+      const node = surface.closest<HTMLElement>('.lake-world')!;
+      const angles = new Set<string>();
+      for (let i = 0; i < 40 && node.dataset.quality !== 'compact'; i++) {
+        await new Promise(requestAnimationFrame);
+        surface.dispatchEvent(new PointerEvent('pointermove', { pointerType: 'mouse', pointerId: 1, buttons: 1,
+          bubbles: true, clientX: x + Math.sin(i * .13) * 120, clientY: y }));
+        const end = performance.now() + 65;
+        while (performance.now() < end) { /* sustained work */ }
+        angles.add(node.dataset.angle!);
+      }
+      return angles.size;
+    }, {x,y});
+    expect(angles).toBeGreaterThan(1);
+  } finally {
+    await page.mouse.up();
+  }
+  await expect(world).toHaveAttribute('data-quality','compact');
+  await world.getByRole('button', {name:/恢复完整画质/}).click();
+  await expect(world).toHaveAttribute('data-quality','full');
+  await expect(world).toHaveAttribute('data-route',route!);
+  await world.getByRole('button', {name:'恢复自动画质'}).click();
+  await expect(world.locator('canvas')).toBeVisible();
+  await expect(world.getByRole('button', {name:'恢复自动画质'})).toHaveCount(0);
+  expect({ outside, errors }).toEqual({ outside: [], errors: [] });
+});
+
 test('loss of WebGL support falls back to a usable 2D itinerary',async({page,baseURL})=>{
   const runtime=await interceptExternal(page,baseURL);
   await page.addInitScript(()=>{
