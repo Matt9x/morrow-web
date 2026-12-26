@@ -35,7 +35,7 @@ test('loads just Guangzhou, switches all four covers and reopens the saved itine
   await page.getByRole('menuitem',{name:'重庆浮岛示例'}).click();
   await expect(page.locator('h1')).toHaveText('重庆行程');
   await page.locator('.trip-switch-button').click();
-  await page.getByRole('menuitem',{name:/广州.*2027/}).click();
+  await page.getByRole('menuitem',{name:/广州.*\d{4}-\d{2}-\d{2}/}).click();
   await expect(live(page)).toHaveAttribute('data-models','Canton,Arcade');
   await page.reload();
   await expect(live(page)).toHaveAttribute('data-models','Canton,Arcade',{timeout:15000});

@@ -28,9 +28,12 @@ test('static booking, linked preview, atomic apply and undo without network', as
   await button(page, '已订？填回信息').first().click();
   const dialog = page.getByRole('dialog');
   await expect(dialog.getByRole('link', { name: '高德搜索' })).toHaveAttribute('target', '_blank');
-  await expect(dialog.getByRole('link', { name: '携程酒店' })).toHaveAttribute('href', /checkin=2027-05-01/);
+  const firstDate = original.core.days[0].date;
+  await expect(dialog.getByRole('link', { name: '携程酒店' })).toHaveAttribute('href', new RegExp('checkin=' + firstDate + '&'));
+  await expect(dialog.getByRole('link', { name: '高德地点' })).toHaveAttribute('href', /^https:\/\/uri\.amap\.com\/marker\?position=120\./);
+  await expect(dialog.getByRole('link', { name: '高德导航' })).toHaveAttribute('href', /&mode=bus&coordinate=gaode/);
   await dialog.getByLabel('费用（元）').fill('98.50');
-  await dialog.getByLabel('确认时间').fill('2027-05-01T10:00');
+  await dialog.getByLabel('确认时间').fill(firstDate + 'T10:00');
   await dialog.getByLabel('私人备注').fill('回填本地验证');
   await button(page, '保存并保护安排').click();
   await expect(dialog).toBeHidden();

@@ -14,6 +14,22 @@ function fixture() {
 }
 
 describe('booking external links', () => {
+  it.each(['杭州', '上海', '重庆', '广州', '成都', '苏州'])('provides offline AMap links for all 14 %s landmarks', city => {
+    const doc = createSampleTrip(city, 7);
+    const positions = new Set<string>();
+    for (const visit of doc.core.visits) {
+      const point = doc.placeDetails[visit.placeId]!;
+      expect(point).toMatchObject({ coordinate: { crs: 'GCJ-02' }, provenance: 'SYNTHETIC', estimated: true });
+      const position = point.coordinate!.longitude + ',' + point.coordinate!.latitude;
+      const links = Object.fromEntries(buildBookingLinks(doc, visit.id).map(link => [link.label, new URL(link.href)]));
+      expect(links['高德地点']!.searchParams.get('position')).toBe(position);
+      expect(links['高德导航']!.searchParams.get('to')).toBe(position + ',' + point.name);
+      expect(links['高德导航']!.searchParams.get('mode')).toBe('bus');
+      positions.add(position);
+    }
+    expect(positions.size).toBe(14);
+  });
+
   it.each(Object.entries({ 杭州: 17, 上海: 2, 重庆: 4, 广州: 32, 成都: 28, 苏州: 14 }))('opens the Ctrip hotel list for %s', (city, id) => {
     const { doc, visitId } = fixture();
     for (const value of [city, ` ${city}市 `]) {

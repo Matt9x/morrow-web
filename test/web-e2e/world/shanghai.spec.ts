@@ -30,7 +30,7 @@ test('switch previews, load only the active kit, then open and revisit both trip
   await page.getByRole('menuitem',{name:'杭州浮岛示例'}).click();
   await expect(page.locator('.island-stage [data-city=hangzhou]')).toHaveAttribute('data-models','home,Pavilion');
   await page.locator('.trip-switch-button').click();
-  await page.getByRole('menuitem',{name:/上海.*2027/}).click();
+  await page.getByRole('menuitem',{name:/上海.*\d{4}-\d{2}-\d{2}/}).click();
   await expect(port(page)).toHaveAttribute('data-models','Bund,Gallery');
   await page.locator('.day-tab').nth(1).click();
   await expect(port(page)).toHaveAttribute('data-models','Park,Skyline');

@@ -1,4 +1,5 @@
 import { evaluateCommand, parseAbsoluteInstant, validateTripSnapshot } from '@morrow/domain';
+import { samplePlaces } from './sample-places.ts';
 import type { EvaluationContext, ManualCommand, TripSnapshot } from '@morrow/domain';
 import { BackupSchema, PlaceCandidateSchema, ProposalSchema, RouteFactSchema, TripDocumentSchema, TripRequestSchema } from './schemas.ts';
 import { isLocked, normalizeDocumentProtection, PROTECTION_REASONS, requiresDepartureSlot, writeProtection } from './protection.ts';
@@ -582,29 +583,24 @@ export function exportMarkdown(docInput: TripDocument): string {
   return lines.join('\n');
 }
 
-export function createSampleTrip(city = '杭州', days = 3): TripDocument {
-  if (!['杭州', '上海', '重庆', '广州', '成都', '苏州'].includes(city) || ![1, 3, 7].includes(days)) throw new RangeError('Supported deterministic samples: Hangzhou, Shanghai, Chongqing, Guangzhou, Chengdu, Suzhou, 1/3/7 days');
-  const doc = createTripDocument({ city, startDate: '2027-05-01', dayCount: days, people: 2, hotel: `${city} 合成示例住宿`, hotelCostMinor: 60_000,
+export function createSampleTrip(city = '杭州', days = 3, now = new Date().toISOString()): TripDocument {
+  if (!Object.hasOwn(samplePlaces, city) || ![1, 3, 7].includes(days)) throw new RangeError('Unsupported sample city or trip length');
+  const sample = samplePlaces[city]!;
+  const startDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(Date.parse(now) + 7 * 86_400_000);
+  const expiresAt = new Date(Date.parse(startDate) + days * 86_400_000).toISOString();
+  const doc = createTripDocument({ city, startDate, dayCount: days, people: 2, hotel: `${city} 合成示例住宿`, hotelCostMinor: 60_000,
     totalBudgetMinor: 60_000 + days * 70_000, dailyStart: '09:00', dailyEnd: '20:00', maxWalkMeters: 12_000, maxTransfers: 4,
-    mustVisit: [], preferences: ['SYNTHETIC PUBLIC SAMPLE'], naturalLanguage: 'Synthetic sample data; not a real itinerary.' }, '2027-01-01T00:00:00Z');
-  const routeNames: Record<string, Array<[string, string]>> = {
-    杭州: [['湖滨步行街', '西湖文化广场'], ['钱江新城城市阳台', '浙江省博物馆合成馆区'], ['京杭大运河合成驿站', '小河直街合成街区'], ['灵隐周边合成园区', '龙井茶村合成体验点'], ['湘湖合成公园', '滨江合成观景平台'], ['良渚合成展馆', '天目里合成空间'], ['满觉陇合成步道', '吴山合成广场']],
-    上海: [['外滩合成观景段', '人民广场合成展馆'], ['豫园合成街区', '陆家嘴滨江合成步道'], ['静安寺合成街区', '苏州河合成步道'], ['徐家汇合成建筑群', '西岸合成艺术区'], ['世纪公园合成环线', '浦东图书馆合成馆区'], ['武康路合成街区', '龙华合成寺院园区'], ['虹口合成历史街区', '北外滩合成观景点']],
-    重庆: [['洪崖洞', '长江索道'], ['李子坝轻轨站', '解放碑'], ['千厮门大桥', '山城步道'], ['三峡博物馆', '人民大礼堂'], ['磁器口古镇', '沙坪坝公园'], ['龙门浩老街', '南山一棵树'], ['湖广会馆', '朝天门广场']],
-    广州: [['广州塔', '西关骑楼'], ['海珠有轨电车', '海心桥'], ['广东省博物馆', '花城广场'], ['陈家祠', '永庆坊'], ['沙面岛', '粤海关旧址'], ['越秀公园', '中山纪念堂'], ['海珠湖公园', '珠江夜游']],
-    苏州: [['拙政园', '平江路'], ['虎丘塔', '平江河乌篷船'], ['留园', '平江河石拱桥'], ['苏州博物馆', '狮子林'], ['寒山寺', '山塘街'], ['沧浪亭', '网师园'], ['盘门景区', '金鸡湖']],
-    成都: [['宽窄巷子合成街区', '人民公园合成园区'], ['武侯祠合成文化区', '锦里合成街区'], ['东郊记忆合成园区', '望平街合成步道'], ['杜甫草堂合成园区', '青羊宫合成街区'], ['金沙合成遗址馆', '浣花溪合成公园'], ['太古里合成街区', '合江亭合成滨水段'], ['熊猫基地合成展区', '天府艺术公园合成片区']],
-  };
+    mustVisit: [], preferences: ['SYNTHETIC PUBLIC SAMPLE'], naturalLanguage: 'Synthetic sample data; not a real itinerary.' }, now);
   const changes: PlanChange[] = [];
   for (const [dayIndex, day] of doc.core.days.entries()) {
     const date = day.date; const homeId = `sample-${city}-${dayIndex + 1}-home`;
-    const home: TripDocument['dayDetails'][string]['anchor'] = { id: homeId, name: `${city}合成住宿点`, coordinate: null,
-      address: null, adcode: null, provenance: 'SYNTHETIC', retrievedAt: '2027-01-01T00:00:00Z', expiresAt: '2027-07-01T00:00:00Z',
-      applicableDate: date, estimated: true };
-    const names = routeNames[city]![dayIndex % routeNames[city]!.length]!;
-    const candidates = names.map((name, position) => ({ id: `sample-${city}-${dayIndex + 1}-${position + 1}`, name, coordinate: null,
-      address: `${city}合成公开样例`, adcode: null, provenance: 'SYNTHETIC' as const, retrievedAt: '2027-01-01T00:00:00Z',
-      expiresAt: '2027-07-01T00:00:00Z', applicableDate: date, estimated: true }));
+    const source = { provenance: 'SYNTHETIC' as const, retrievedAt: now, expiresAt, applicableDate: date, estimated: true };
+    const landmark = (id: string, [name, longitude, latitude]: typeof sample.anchor) => ({
+      id, name, coordinate: { longitude, latitude, crs: 'GCJ-02' as const },
+      address: `${city}合成示例 · 地标附近`, adcode: null, ...source,
+    });
+    const home = landmark(homeId, sample.anchor);
+    const candidates = sample.days[dayIndex]!.map((point, position) => landmark(`sample-${city}-${dayIndex + 1}-${position + 1}`, point));
     for (const [position, candidate] of candidates.entries()) {
       const arrivalHour = position === 0 ? 10 : 14; const departHour = position === 0 ? 12 : 16;
       changes.push({ kind: 'addVisit', dayId: day.id, place: candidate, title: candidate.name,
@@ -614,7 +610,7 @@ export function createSampleTrip(city = '杭州', days = 3): TripDocument {
     }
     const fact = (fromPlaceId: string, toPlaceId: string, distanceMeters: number, durationMinutes: number, fareMinor: number): RouteFact => ({
       fromPlaceId, toPlaceId, mode: 'transit', distanceMeters, durationMinutes, walkingMeters: 350, transfers: 1, fareMinor,
-      provenance: 'SYNTHETIC', retrievedAt: '2027-01-01T00:00:00Z', expiresAt: '2027-07-01T00:00:00Z', applicableDate: date, estimated: true,
+      ...source,
       segments: [{ mode: 'walk', name: '合成步行接驳', distanceMeters: 350, durationMinutes: 6 },
         { mode: 'subway', name: `合成轨道线路 ${dayIndex + 1}`, distanceMeters: distanceMeters - 700, durationMinutes: durationMinutes - 12 },
         { mode: 'walk', name: '合成出站步行', distanceMeters: 350, durationMinutes: 6 }],
@@ -630,7 +626,7 @@ export function createSampleTrip(city = '杭州', days = 3): TripDocument {
       { kind: 'travel', start: `${date}T17:00:00+08:00`, end: `${date}T17:22:00+08:00`, visitId: null },
     );
   }
-  const applied = applyChanges(doc, changes, '2027-01-01T00:00:00Z', doc.revision);
+  const applied = applyChanges(doc, changes, now, doc.revision);
   if (!applied.ok) throw new Error(`Synthetic sample construction failed: ${applied.code}`);
   applied.document.events = doc.events;
   TripDocumentSchema.parse(applied.document);

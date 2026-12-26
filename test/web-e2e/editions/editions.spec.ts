@@ -132,7 +132,7 @@ test('rail date punch, film lock and island tools address the same persistent vi
   const runtime = await guardRuntime(page, baseURL);
   await openExample(page, 'rail');
   await page.locator('.rail-print').click();
-  await expect(selectedDay(page).locator('time')).toHaveAttribute('datetime', '2027-05-02');
+  await expect(selectedDay(page).locator('time')).toHaveAttribute('datetime', (await trip(page)).core.days[1].date);
   await page.locator('[data-choice=film]').click();
   await page.locator('.scene-arrows button').last().click();
   await expect(page.locator('.film-caption')).toContainText('浙江省博物馆');
