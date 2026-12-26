@@ -1,0 +1,13 @@
+services:
+  morrow:
+    build: .
+    ports:
+      - "127.0.0.1:4174:4174"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 4174
+    restart: "no"

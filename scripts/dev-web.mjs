@@ -1,0 +1,13 @@
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { resolve } from 'node:path';
+const root=fileURLToPath(new URL('../',import.meta.url));
+const backend=spawn(process.execPath,['--env-file-if-exists=.env','--watch','services/planner-api/src/server.ts'],{cwd:root,stdio:'inherit'});
+const frontend=spawn(process.execPath,[resolve(root,'apps/web/node_modules/vite/bin/vite.js')],{cwd:resolve(root,'apps/web'),stdio:'inherit'});
+let stopping=false;
+const stop=()=>{if(stopping)return;stopping=true;backend.kill();frontend.kill();};
+process.on('SIGINT',stop);process.on('SIGTERM',stop);
+backend.on('error',()=>{console.error('Cannot start planner API.');stop();process.exitCode=1;});
+frontend.on('error',()=>{console.error('Cannot start web UI.');stop();process.exitCode=1;});
+backend.on('exit',code=>{if(!stopping&&code){process.exitCode=code;stop();}});
+frontend.on('exit',code=>{if(!stopping&&code){process.exitCode=code;stop();}});

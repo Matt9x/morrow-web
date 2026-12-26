@@ -1,0 +1,8 @@
+{
+  "name": "@morrow/web-core",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./src/index.ts" },
+  "scripts": { "test": "vitest run", "typecheck": "tsc --noEmit" },
+  "dependencies": { "@morrow/domain": "workspace:*", "zod": "4.6.7" }
+}

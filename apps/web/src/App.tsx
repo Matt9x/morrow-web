@@ -1,0 +1,1161 @@
+import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react';
+import {
+  ArrowDown, ArrowRight, ArrowUp, CalendarDays, Check, ChevronDown, CircleAlert, Clock3, Compass,
+  Download, Edit3, FilePlus2, Flag, Footprints, HardDrive, MessageCircle, Lock, LockOpen, Map as MapIcon, MapPin,
+  Unplug, Plus, Route, Search, Settings2, Ticket, Trash2, Undo2, Upload, Users,
+  Volume2, VolumeX, Wallet, X,
+} from 'lucide-react';
+import {
+  applyChanges, reviewWithExceptions, createId, createSampleTrip, createTripDocument, exportBackup, exportMarkdown,
+  importBackup, isLocked, protectedAnchorFindings, readProtection, validatePlan,
+} from '@morrow/web-core';
+import type { PlanChange, PlanProposal, PlaceCandidate, ProtectionReason, TripDocument, TripRequest, ValidationFinding, ValidationResult } from '@morrow/web-core';
+import { openTripStore } from '@morrow/web-store';
+import { Alert } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { Input } from '@/components/ui/input';
+import { Textarea } from '@/components/ui/textarea';
+import { NativeDialog } from '@/components/native-dialog';
+import { BrandMark } from '@/components/brand-mark';
+import { RouteSliceArt, StampArt, TicketStubArt } from '@/components/paper-art';
+import { CursorLayer } from '@/ui/cursor-layer';
+import { observeReveal, observeTimeline } from '@/ui/scroll-stage';
+import { tactileSound } from '@/ui/tactile-sound';
+import TripSetup from '@/trip-setup/TripSetup';
+import type { SetupTab } from '@/trip-setup/draft';
+import { buildImportedTrip, type ImportedTripInput } from '@/trip-import/build';
+import ConnectionDrawer from './connections/ConnectionDrawer';
+import { hasMap, hasModel, readConnections, type Connections } from './connections/config';
+import { testConnections, planInBrowser } from './providers/browser';
+import { gatewayRequest, planViaGateway } from './providers/gateway';
+import { searchPlaces as searchAmap, estimateRoute, NetworkError } from './providers/amap';
+import BookingDialog, { BookingLinks } from './booking/BookingDialog';
+import { Count, EditionCover, EditionPicker, EditionStage, RailPrint, useEdition, useReadingProgress, type Edition } from './editions/Edition';
+import { cities, cityIds, islandCity, type City } from './island3d/cities';
+import { Conversation, type Turn } from './conversation/Conversation';
+import { describeChanges } from './conversation/diff';
+import { offlinePlan, validatePreview } from './conversation/suggestions';
+
+const Discovery = lazy(() => import('./family-discovery/Discovery.tsx'));
+const Repair = lazy(() => import('./family-repair/Repair.tsx'));
+const ConflictReplay = lazy(() => import('./family-repair/ConflictReplay.tsx'));
+const staticDemo = import.meta.env.MODE === 'demo';
+
+type Pane = 'itinerary' | 'map' | 'assistant';
+type Health = { ready: boolean; modelConfigured: boolean; mapConfigured: boolean; liveEnabled: boolean; quotaConfirmed: boolean; model: string; reasons: string[] };
+type ClientConfig = { amapJsKey: string | null; amapServiceHost: string };
+type ApiError = { error?: { code?: string; message?: string } };
+type TripStore = Awaited<ReturnType<typeof openTripStore>>;
+type StoreOp = { expectedRevision: number | null; opId: string };
+type MapSdk = { Map: new (el: HTMLElement, options: Record<string, unknown>) => { destroy(): void; setFitView?(overlays?: unknown[]): void; add?(overlays: unknown[]): void; remove?(overlays: unknown[]): void }; Marker: new (options: Record<string, unknown>) => unknown; Polyline: new (options: Record<string, unknown>) => unknown; Pixel: new (x: number, y: number) => unknown };
+declare global { interface Window { AMap?: MapSdk; AMapLoader?: { load(options: { key: string; version: string }): Promise<MapSdk> }; _AMapSecurityConfig?: { serviceHost: string }; } }
+
+const opId = () => createId('op');
+const money = (minor: number | null | undefined) => minor == null ? '待核实' : `¥${(minor / 100).toLocaleString('zh-CN', { minimumFractionDigits: minor % 100 ? 2 : 0, maximumFractionDigits: 2 })}`;
+const CODE_EXACT = /^[A-Z]{1,3}\d{1,4}$/;
+const withCodes = (text: string) => text.split(/([A-Z]{1,3}\d{1,4})/g).map((part, index) => CODE_EXACT.test(part)
+  ? <span key={index} className="num title-code">{part}</span>
+  : part);
+const placeSourceLabel = (source?: PlaceCandidate) => source?.provenance === 'AMAP' ? '高德' : source?.provenance === 'USER' ? '自填' : source?.provenance === 'SYNTHETIC' ? '合成' : '来源未知';
+const placeFresh = (source: PlaceCandidate | undefined, dayDate: string) => Boolean(source && (!source.applicableDate || source.applicableDate === dayDate) && source.retrievedAt && source.expiresAt && Date.parse(source.expiresAt) > Date.now());
+const placeFreshness = (source: PlaceCandidate | undefined, dayDate: string) => !source ? '来源未知'
+  : source.applicableDate && source.applicableDate !== dayDate ? '日期不符'
+    : !source.retrievedAt || !source.expiresAt ? '时效未知' : placeFresh(source, dayDate) ? '有效' : '已过期';
+const itineraryDate = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', weekday: 'short' });
+const dateLabel = (date: string) => itineraryDate.format(new Date(`${date}T12:00:00`));
+const clockLabel = (value: string) => new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(value));
+function errText(error: unknown) {
+  if (!(error instanceof Error)) return '暂时无法完成，请重试。';
+  if (error.message === 'STALE_REVISION' || error.message === 'CONFLICT') return '行程版本已更新或建议已过期，请刷新后重试。';
+  if (error.message === 'PROPOSAL_REJECTED') return '规则复核未通过，已保留原行程。';
+  return error.message;
+}
+const INPUT_REQUIRED_CODES = new Set(['PROPOSAL_MISSING', 'USER_CHOICE_REQUIRED']);
+const requiresUserInput = (proposal: PlanProposal) => proposal.changes.length === 0 || proposal.validation.findings.some((finding) => INPUT_REQUIRED_CODES.has(finding.code));
+const PROTECTION_REASON_LABELS: Record<ProtectionReason, string> = {
+  booking: '已预订', transit: '已订交通', appointment: '已预约', completed: '已完成', manual: '手动锁定',
+};
+type FocusTarget = { kind: 'visit' | 'route' | 'trip'; id: string };
+const escapeSelector = (value: string) => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(value) : value);
+
+export default function App() {
+  const edition = useEdition();
+  const { view } = edition;
+  const [focusedStop, setFocusedStop] = useState('');
+  const [store, setStore] = useState<TripStore | null>(null);
+  const [trips, setTrips] = useState<TripDocument[]>([]);
+  const [doc, setDoc] = useState<TripDocument | null>(null);
+  const resumeTrip = useRef<TripDocument | null>(null);
+  const currentTrip = useRef(doc);
+  currentTrip.current = doc;
+  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [error, setError] = useState('');
+  const [health, setHealth] = useState<Health | null>(null);
+  const [clientConfig, setClientConfig] = useState<ClientConfig | null>(null);
+  const [csrfToken, setCsrfToken] = useState('');
+  const [sessionReady, setSessionReady] = useState(false);
+  const [dayId, setDayId] = useState('');
+  const [rightView, setRightView] = useState<'map' | 'assistant' | null>(null);
+  const [connections, setConnections] = useState(readConnections);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [bookingId, setBookingId] = useState<string | null>(null);
+  const [turns, setTurns] = useState<Turn[]>([]);
+  const [pinned, setPinned] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const [useGateway, setUseGateway] = useState(false);
+  const [offerGateway, setOfferGateway] = useState(false);
+  const [searching, setSearching] = useState(false);
+  const searchController = useRef<AbortController | null>(null);
+  const routeController = useRef<AbortController | null>(null);
+  const [mobilePane, setMobilePane] = useState<Pane>('itinerary');
+  const [prompt, setPrompt] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [routeBusy, setRouteBusy] = useState(false);
+  const [mapStatus, setMapStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  const [runStatus, setRunStatus] = useState('');
+  const [proposal, setProposal] = useState<PlanProposal | null>(null);
+  const [feedback, setFeedback] = useState('');
+  const [createTab, setCreateTab] = useState<SetupTab | null>(null);
+  const [familyPane, setFamilyPane] = useState<'discovery' | 'repair' | 'replay' | null>(null);
+  const [trace, setTrace] = useState<string[]>([]);
+  const [showEdit, setShowEdit] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [searchText, setSearchText] = useState('');
+  const [places, setPlaces] = useState<PlaceCandidate[]>([]);
+  const [manualPlace, setManualPlace] = useState('');
+  const [importError, setImportError] = useState('');
+  const [lastOp, setLastOp] = useState<string | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [issueOpen, setIssueOpen] = useState(false);
+  const [tempUnlocks, setTempUnlocks] = useState<string[]>([]);
+  const pendingFocus = useRef<FocusTarget | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const mapHost = useRef<HTMLDivElement>(null);
+  const mapRef = useRef<InstanceType<MapSdk['Map']> | null>(null);
+  const activeRunId = useRef('');
+  const fileRef = useRef<HTMLInputElement>(null);
+  const pendingDiscovery = useRef<{ input: string; trip: TripDocument; operation: string } | null>(null);
+  const [soundOn, setSoundOn] = useState(() => tactileSound.enabled);
+  const [pulse, setPulse] = useState<{ id: string; kind: 'lock' | 'unlock' } | null>(null);
+  const [entering, setEntering] = useState(false);
+  const [shifting, setShifting] = useState(false);
+  const pulseTimer = useRef<number | null>(null);
+  const enterTimer = useRef<number | null>(null);
+  const shiftTimer = useRef<number | null>(null);
+  const visitListRef = useRef<HTMLOListElement>(null);
+
+  useEffect(() => tactileSound.arm(), []);
+  useEffect(() => () => {
+    for (const timer of [pulseTimer.current, enterTimer.current, shiftTimer.current]) {
+      if (timer) window.clearTimeout(timer);
+    }
+  }, []);
+
+  const flashPulse = (id: string, kind: 'lock' | 'unlock') => {
+    setPulse({ id, kind });
+    if (pulseTimer.current) window.clearTimeout(pulseTimer.current);
+    pulseTimer.current = window.setTimeout(() => setPulse(null), 520);
+  };
+  const startEntrance = () => {
+    setEntering(true);
+    if (enterTimer.current) window.clearTimeout(enterTimer.current);
+    enterTimer.current = window.setTimeout(() => setEntering(false), 900);
+  };
+  const flashShift = () => {
+    setShifting(true);
+    if (shiftTimer.current) window.clearTimeout(shiftTimer.current);
+    shiftTimer.current = window.setTimeout(() => setShifting(false), 300);
+  };
+  const toggleSound = () => {
+    const next = !soundOn;
+    tactileSound.setEnabled(next);
+    setSoundOn(next);
+    if (next) { void tactileSound.resume(); tactileSound.play('tick'); }
+  };
+
+  useEffect(() => {
+    let active = true;
+    let openedStore: TripStore | null = null;
+    if (!staticDemo) {
+      void Promise.all([
+        fetch('/api/health').then((r) => r.ok ? r.json() as Promise<Health> : null).catch(() => null),
+        fetch('/api/client-config').then((r) => r.ok ? r.json() as Promise<ClientConfig> : null).catch(() => null),
+      ]).then(([h, c]) => { if (active) { setHealth(h); setClientConfig(c); } });
+      void fetch('/api/session', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: '' }) })
+        .then(async (r) => { if (!r.ok) throw new Error(await apiMessage(r)); return r.json() as Promise<{ csrfToken: string }>; })
+        .then((result) => { if (active && typeof result.csrfToken === 'string') { setCsrfToken(result.csrfToken); setSessionReady(true); } })
+        .catch(() => { if (active) setSessionReady(false); });
+    }
+    void openTripStore().then(async (opened) => {
+      openedStore = opened;
+      if (!active) { await opened.close(); return; }
+      setStore(opened);
+      const all = await opened.list();
+      if (!active) return;
+      setTrips(all);
+      let lastTripId: string | null = null;
+      try { lastTripId = localStorage.getItem('morrow.last-open-trip'); } catch { /* IndexedDB may still be available. */ }
+      const previous = all.find(trip => trip.id === lastTripId) ?? all[0] ?? null;
+      // A city link opens a read-only cover, even if another trip was open on this device.
+      if (view === 'island' && islandCity(new URL(location.href).searchParams.get('city') ?? '')) {
+        resumeTrip.current = previous;
+      } else setDoc(previous);
+      setLoadState('ready');
+    }).catch((e: unknown) => { if (active) { setError(errText(e)); setLoadState('error'); } });
+    return () => { active = false; abortRef.current?.abort(); mapRef.current?.destroy(); openedStore?.close(); };
+    // The store is opened once for this app lifetime.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (!doc) { setDayId(''); return; }
+    if (!doc.core.days.some((d) => d.id === dayId)) setDayId(doc.core.days[0]?.id ?? '');
+  }, [doc, dayId]);
+
+  useEffect(() => {
+    if (!doc?.id) return;
+    const url = new URL(location.href);
+    if (islandCity(url.searchParams.get('city') ?? '')) {
+      url.searchParams.delete('city');
+      history.replaceState(history.state, '', url);
+    }
+    try { localStorage.setItem('morrow.last-open-trip', doc.id); } catch { /* Optional last-open preference. */ }
+  }, [doc?.id]);
+  const currentDay = doc?.core.days.find((d) => d.id === dayId) ?? doc?.core.days[0];
+  useReadingProgress(view, doc, dayId, mobilePane);
+  useEffect(() => setFocusedStop(''), [doc?.id, dayId]);
+  const activeStop = currentDay?.visitIds.includes(focusedStop) ? focusedStop : currentDay?.visitIds[0] ?? '';
+  const currentDayDetails = currentDay && doc ? doc.dayDetails[currentDay.id] : undefined;
+  const currentLegs = currentDayDetails?.legs ?? [];
+  const dayVisits = useMemo(() => currentDay ? currentDay.visitIds.map((id) => ({ visit: doc?.core.visits.find((v) => v.id === id), place: doc?.core.places.find((p) => p.id === doc.core.visits.find((v) => v.id === id)?.placeId) })).filter((v): v is { visit: NonNullable<typeof v.visit>; place: NonNullable<typeof v.place> } => Boolean(v.visit && v.place)) : [], [currentDay, doc]);
+  const validation = doc ? validatePlan(doc) : null;
+  const isSynthetic = Boolean(doc?.request.preferences.includes('SYNTHETIC PUBLIC SAMPLE'));
+  const gatewayMap = Boolean(sessionReady && health?.mapConfigured && health.liveEnabled && health.quotaConfirmed);
+  const gatewayModel = Boolean(sessionReady && health?.ready && health.modelConfigured && health.liveEnabled && health.quotaConfirmed);
+  const directMap = hasMap(connections) && !useGateway;
+  const directModel = hasModel(connections) && !useGateway;
+  const canSearch = directMap || gatewayMap;
+  const mapAvailable = Boolean(clientConfig?.amapJsKey && gatewayMap && !directMap && !directModel);
+  const modeLabel = directModel && directMap ? '已配置连接' : directModel ? '模型已配置' : directMap ? '高德已配置'
+    : gatewayModel || gatewayMap ? '本机网关' : '本地演示';
+  const liveIsland = view === 'island' && !!doc && islandCity(doc.request.city) !== null;
+  const assistantOpen = rightView === 'assistant' || (rightView === null && !dayVisits.length && !currentLegs.length);
+  const changes = useMemo(() => doc && proposal ? describeChanges(doc, proposal.changes) : [], [doc, proposal]);
+  const previewing = Boolean(proposal && (pinned || hovered) && !busy && proposal.baseRevision === doc?.revision);
+  const previewChanges = previewing ? changes.filter(change => !change.dayId || change.dayId === currentDay?.id) : [];
+
+  useEffect(() => {
+    if (!proposal) { setTempUnlocks([]); setPinned(false); setHovered(false); }
+  }, [proposal]);
+
+  useEffect(() => {
+    setTurns([]); setPrompt(''); setTrace([]); setProposal(null); setRightView(null); setMobilePane('itinerary');
+    setBookingId(null); setPlaces([]); setSearchText(''); setManualPlace('');
+    return () => { abortRef.current?.abort(); searchController.current?.abort(); routeController.current?.abort(); };
+  }, [doc?.id]);
+
+  const switchConnections = (config: Connections, gateway = false) => {
+    if (abortRef.current) cancelPlan();
+    searchController.current?.abort(); routeController.current?.abort();
+    setConnections(config); setUseGateway(gateway); setOfferGateway(false);
+    setPlaces([]); setError(''); setProposal(null);
+  };
+  useEffect(() => {
+    const reload = (event: StorageEvent) => {
+      if (event.key === null || event.key === 'morrow.connections.v1') switchConnections(readConnections());
+    };
+    window.addEventListener('storage', reload);
+    return () => window.removeEventListener('storage', reload);
+  });
+
+  useEffect(() => {
+    if (!doc) return;
+    return observeTimeline(visitListRef.current);
+  }, [doc?.id, dayId, dayVisits.length]);
+
+  const persist = useCallback(async (next: TripDocument, expectedRevision: number | null, operationId = opId()) => {
+    if (!store) throw new Error('本地行程存储尚未就绪。');
+    const saved = await store.save(next, { expectedRevision, opId: operationId } satisfies StoreOp);
+    setDoc(saved); setTrips(items => [saved, ...items.filter(item => item.id !== saved.id)]); setLastOp(null); setFeedback('已保存在此设备'); setError('');
+    return saved;
+  }, [store]);
+
+  const saveEdits = useCallback(async (changes: PlanChange[]) => {
+      if (!doc || busy) throw new Error('行程正在更新，请稍后重试。');
+      if (!store) throw new Error('本地行程存储尚未就绪。');
+      const operationId = opId();
+      const saved = await store.apply(doc.id, changes, { expectedRevision: doc.revision, opId: operationId });
+      if (liveIsland && changes.some(change=>change.kind==='addVisit')) {
+        const created=saved.core.visits.find(v=>!doc.visitDetails[v.id] && v.dayId===currentDay?.id);
+        if (created) setFocusedStop(created.id);
+      }
+      setDoc(saved); setTrips(items => items.map(item => item.id === saved.id ? saved : item)); setProposal(null); setLastOp(operationId); setFeedback('已保存在此设备'); setError('');
+  }, [doc, busy, store, liveIsland, currentDay?.id]);
+  const edit = async (changes: PlanChange[]) => {
+    try { await saveEdits(changes); } catch (e) { setError(errText(e)); }
+  };
+
+  const setProtection = async (visitId: string, locked: boolean, reason?: ProtectionReason) => {
+    if (!doc || !store || busy) return;
+    const wasLocked = isLocked(doc.visitDetails[visitId]?.protection);
+    try {
+      const operationId = opId();
+      const saved = await store.setProtection(doc.id, { kind: 'SET_STOP_PROTECTION', visitId, locked, reason }, { opId: operationId, expectedRevision: doc.revision });
+      setDoc(saved); setTrips(await store.list()); setLastOp(operationId);
+      setProposal(null); setTempUnlocks([]);
+      setFeedback(locked ? '已保护' : '已解除'); setError('');
+      if (wasLocked !== locked) {
+        if (view === 'classic') tactileSound.play(locked ? 'lock' : 'unlock');
+        else tactileSound.perform(view, locked ? 'lock' : 'unlock');
+        flashPulse(visitId, locked ? 'lock' : 'unlock');
+      }
+    } catch (e) { setError(errText(e)); }
+  };
+
+  const unlockOnceAndRecompute = (visitId: string) => {
+    if (!doc || !proposal || busy || !isLocked(doc.visitDetails[visitId]?.protection)) return;
+    const approved = [...tempUnlocks, visitId];
+    const candidate: PlanProposal = { ...proposal, validation: { status: 'DRAFT', findings: [] } };
+    const checked = reviewWithExceptions(doc, candidate, approved);
+    const validation: ValidationResult = checked.ok ? checked.validation : { status: 'CONFLICT', findings: checked.findings };
+    setTempUnlocks(approved);
+    setProposal({ ...candidate, validation });
+    setError('');
+  };
+
+  const discardKeepingProtection = () => {
+    setProposal(null); updateTurn({ status: '已保留原安排' });
+  };
+
+  const createTrip = async (request: TripRequest) => {
+    try {
+      const created = createTripDocument(request);
+      const saved = await persist(created, null);
+      setCreateTab(null); setDayId(saved.core.days[0]?.id ?? ''); setFeedback('行程已创建');
+      tactileSound.play('paper'); startEntrance();
+    } catch (e) { setError(errText(e)); }
+  };
+
+  const importTrip = async (input: ImportedTripInput) => {
+    try {
+      const created = buildImportedTrip(input);
+      const saved = await persist(created, null);
+      const firstDayIndex = Math.min(...input.stops.map((stop) => stop.dayIndex));
+      setCreateTab(null); setProposal(null);
+      setDayId(saved.core.days[firstDayIndex]?.id ?? saved.core.days[0]?.id ?? '');
+      setFeedback(`已导入 ${input.stops.length} 个地点`);
+      tactileSound.play('paper'); startEntrance();
+    } catch (e) { setError(errText(e)); }
+  };
+
+  const createFromDiscovery = async (request: TripRequest, starter: { dayIndex: number; title: string; provenance: 'SYNTHETIC' | 'USER' }[] = []) => {
+    const input = JSON.stringify([request, starter]);
+    const pending = pendingDiscovery.current;
+    let created = pending?.input === input ? pending.trip : createTripDocument(request);
+    const changes: PlanChange[] = starter.map(stop => ({
+      kind: 'addVisit', dayId: created.core.days[stop.dayIndex]!.id, title: stop.title, timing: null, minimumStayMinutes: null, costMinor: null,
+      place: { id: createId('place'), name: stop.title, coordinate: null, address: null, adcode: null, provenance: stop.provenance,
+        estimated: true, applicableDate: null, retrievedAt: null, expiresAt: null },
+    }));
+    if (changes.length && pending?.input !== input) {
+      const filled = applyChanges(created, changes);
+      if (!filled.ok) throw new Error('代表活动未能加入行程，请检查后重试。');
+      created = filled.document;
+    }
+    const operation = pending?.input === input ? pending.operation : opId();
+    pendingDiscovery.current = { input, trip: created, operation };
+    const saved = await persist(created, null, operation);
+    pendingDiscovery.current = null;
+    setDayId(saved.core.days[0]!.id); setFamilyPane(null); setProposal(null);
+    setFeedback('已按全家选定的目的地创建行程');
+    tactileSound.play('paper'); startEntrance();
+  };
+
+  const openRepairExample = async (mode: 'repair' | 'replay' = 'repair') => {
+    try {
+      const { createFamilySample } = await import('./family-repair/sample.ts');
+      const saved = await persist(createFamilySample(), null);
+      setMenuOpen(false); setDayId(saved.core.days.at(-1)!.id); setProposal(null); setTrace([]); setFamilyPane(mode);
+    } catch (e) { setError(errText(e)); }
+  };
+
+  const confirmRepair = async (preview: PlanProposal) => {
+    if (!store || !doc || busy) throw new Error('请先打开行程，等待当前请求完成。');
+    const operationId = opId();
+    const saved = await store.applyProposal(doc.id, preview, { opId: operationId });
+    setDoc(saved); setTrips(await store.list()); setLastOp(operationId); setProposal(null); setFamilyPane(null);
+    setFeedback('已创建行程');
+    tactileSound.play('paper'); startEntrance();
+  };
+
+  const sampleFor = (city: City) => trips.find(t =>
+    t.request.city === cities[city].city && t.request.preferences.includes('SYNTHETIC PUBLIC SAMPLE'));
+  const loadSample = async (city: City) => {
+    try {
+      setMenuOpen(false);
+      const existing = sampleFor(city);
+      const saved = existing ?? await persist(createSampleTrip(cities[city].city), null);
+      if (existing) setDoc(existing);
+      setDayId(saved.core.days[0]?.id ?? ''); setFeedback('已打开示例');
+      tactileSound.play('paper'); startEntrance();
+    } catch (e) { setError(errText(e)); }
+  };
+
+  const undo = async () => {
+    if (!doc || !lastOp || !store) return;
+    tactileSound.play('tap'); flashShift();
+    try {
+      const restored = await store.undo(doc.id, opId());
+      setDoc(restored); setTrips(await store.list()); setLastOp(null); setFeedback('已撤销'); setProposal(null);
+    } catch (e) { setError(errText(e)); }
+  };
+
+  const selectMobilePane = (nextPane: Pane) => {
+    if (nextPane !== 'itinerary') setRightView(nextPane);
+    if (mobilePane === nextPane) return;
+    setMobilePane(nextPane);
+    tactileSound.play('tick'); flashShift();
+    window.scrollTo({ top: 0 });
+  };
+
+  const updateTurn = (patch: Partial<Turn>) => setTurns(items => items.map((item, i) => i === items.length - 1 ? { ...item, ...patch } : item));
+  const selectPreview = (mode: 'pin' | 'hover' | 'leave', target?: string) => {
+    if (mode === 'leave') { setHovered(false); return; }
+    if (busy || !proposal) return;
+    if (mode === 'pin') {
+      setPinned(true);
+      if (matchMedia('(max-width: 760px)').matches) selectMobilePane('itinerary');
+    } else {
+      if (pinned) return;
+      setHovered(true);
+    }
+    if (target && doc?.core.days.some(day => day.id === target)) setDayId(target);
+    if (mode === 'pin') requestAnimationFrame(() => {
+      if (liveIsland) { document.querySelector('.island-stage')?.scrollIntoView({ block: 'nearest' }); return; }
+      const element = document.querySelector('.itinerary-pane [data-diff]:not([data-diff="protected"])');
+      if (element && (element.getBoundingClientRect().bottom > innerHeight - (matchMedia('(max-width: 760px)').matches ? 60 : 8) || element.getBoundingClientRect().top < 0))
+        element.scrollIntoView({ block: 'center' });
+    });
+  };
+
+  const runPlan = async (input: string) => {
+    const question = input.trim();
+    if (!doc || !currentDay || !question || busy || tempUnlocks.length || routeBusy) return;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const started = performance.now();
+    const { signal } = controller;
+    const running = () => !signal.aborted && abortRef.current === controller;
+    setTurns(items => [...items.slice(-15), { question, reply: '', detail: '' }]);
+    setRightView('assistant'); setBusy(true); setTrace([]); setError(''); setOfferGateway(false); setFeedback(''); setProposal(null);
+    setRunStatus('正在核对第 ' + (dayIndex + 1) + ' 天的安排…');
+    const request = '当前查看第 ' + (dayIndex + 1) + ' 天（' + currentDay.date + '）。' + question;
+    let streamed = '';
+    let result: { proposal?: PlanProposal; reply: string };
+    const showStatus = (message: string) => { if (running()) setRunStatus(message); };
+    try {
+      if (directModel) {
+        const draft = await planInBrowser(connections, doc, request, signal, chunk => {
+          if (!running() || streamed.length >= 160) return;
+          streamed = (streamed + chunk).slice(0, 160);
+          updateTurn({ reply: streamed });
+        }, showStatus);
+        result = { proposal: draft, reply: streamed || '我整理了一份调整建议。' };
+      } else if (gatewayModel) {
+        result = await planViaGateway(doc, csrfToken, request, signal, {
+          onRun: id => { activeRunId.current = id; }, onStatus: showStatus,
+          onTrace: message => setTrace(steps => [...steps, message]),
+          onPreview: draft => { if (running()) setProposal(draft); },
+        });
+      } else {
+        result = offlinePlan(doc, currentDay, question);
+      }
+      if (!running()) return;
+      let draft = result.proposal;
+      if (draft && requiresUserInput(draft)) {
+        result.reply = draft.validation.findings[0]?.code === 'PROPOSAL_MISSING' && streamed ? streamed : draft.validation.findings[0]?.message || '请补充条件后再试。';
+        draft = undefined;
+      }
+      const reply = result.reply || (draft ? '建议已生成，尚未应用。' : '没有可应用的变动。');
+      if (!streamed && !gatewayModel) {
+        showStatus('正在校验变更');
+        for (let i = 0; i < reply.length; i += 2) {
+          await new Promise(resolve => setTimeout(resolve, 44));
+          if (!running()) return;
+          updateTurn({ reply: reply.slice(0, i + 2) });
+        }
+      }
+      if (currentTrip.current?.id !== doc.id || currentTrip.current.revision !== doc.revision)
+        throw new Error('行程已改变，请基于当前版本重新规划。');
+      if (draft && (directModel || gatewayModel)) draft = validatePreview(doc, draft);
+      const conflicts = draft?.validation.findings.filter(f => f.severity === 'FAIL').length ?? 0;
+      const affected = draft ? protectedAnchorFindings(doc, draft.changes).length : 0;
+      const locks = affected ? '触及 ' + affected + ' 项保护' : '已保护 ' + protectedVisits.length + ' 项未动';
+      const detail = draft ? '规则校验 · ' + locks + ' · ' + conflicts + ' 硬冲突' : '未改动行程';
+      updateTurn({ reply, detail: detail + ' · ' + ((performance.now() - started) / 1000).toFixed(1) + 's' });
+      setProposal(draft ?? null);
+      if (draft && question === prompt.trim()) setPrompt('');
+    } catch (e) {
+      if (!running()) return;
+      if (e instanceof NetworkError && gatewayModel) setOfferGateway(true);
+      setProposal(null);
+      const message = e instanceof SyntaxError ? '无法读取规划结果，请重试。' : errText(e);
+      updateTurn({ reply: '这次没有生成提案。', detail: '请求失败 · 未改动行程' });
+      setError(message);
+    } finally {
+      if (abortRef.current === controller) { setBusy(false); activeRunId.current = ''; abortRef.current = null; }
+    }
+  };
+
+  const cancelPlan = () => {
+    abortRef.current?.abort(); abortRef.current = null;
+    const runId = activeRunId.current; activeRunId.current = '';
+    if (runId && csrfToken) void fetch(`/api/plan-runs/${encodeURIComponent(runId)}`, { method: 'DELETE', headers: { 'X-CSRF-Token': csrfToken } }).catch(() => undefined);
+    setBusy(false); setProposal(null); updateTurn({ reply: '已停止本次规划', detail: '未改动行程' });
+  };
+
+  const applyPlanProposal = async () => {
+    if (!doc || !proposal || !store || busy) return;
+    if (requiresUserInput(proposal)) { setProposal(null); setRunStatus('需要补充信息后才能生成可应用的建议。'); return; }
+    if (proposal.validation.status === 'CONFLICT' || proposal.validation.findings.some((f) => f.severity === 'FAIL')) {
+      setError('当前建议有明确冲突，不能应用。请先调整你设定的约束，再重新请求建议。'); return;
+    }
+    if (anchorConflicts.length) {
+      setError('这份建议触碰了已保护的活动。请先决定保留原保护项，或仅本次解锁该项并重算。'); return;
+    }
+    if (proposal.baseRevision !== doc.revision) { setError('行程在建议生成后已改变，请重新检查或生成建议。'); return; }
+    try {
+      const operationId = opId();
+      const saved = await store.applyProposal(doc.id, proposal, { opId: operationId, unlockOnce: tempUnlocks });
+      setDoc(saved); setTrips(items => items.map(item => item.id === saved.id ? saved : item)); setLastOp(operationId); setProposal(null);
+      if (view !== 'classic') tactileSound.perform(view, 'confirm', dayIndex);
+      updateTurn({ status: '已应用' });
+      const checked = validatePlan(saved); setFeedback(checked.status === 'FEASIBLE' ? '建议已应用' : '已应用，留有待核');
+    } catch (e) { setError(errText(e)); }
+  };
+
+  const searchPlaces = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!canSearch || !doc || !searchText.trim()) return;
+    searchController.current?.abort();
+    const controller = new AbortController();
+    searchController.current = controller;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+    setError(''); setPlaces([]); setSearching(true); setFeedback('');
+    try {
+      const city = doc.request.city, query = searchText.trim();
+      const results: PlaceCandidate[] = directMap
+        ? await searchAmap(connections.amapKey, city, query, signal)
+        : (await (await gatewayRequest('places/search', csrfToken, { city, query }, signal)).json()).places;
+      signal.throwIfAborted();
+      setPlaces(results);
+      if (!results.length) setError('没有找到地点，请换个名称。');
+    } catch (e) {
+      if (controller.signal.aborted) return;
+      setOfferGateway(e instanceof NetworkError && gatewayMap);
+      setError(signal.aborted ? '地点搜索超时，请稍后重试。' : errText(e));
+    } finally { if (searchController.current === controller) setSearching(false); }
+  };
+
+  const addPlace = (place: PlaceCandidate) => {
+    if (!currentDay) return;
+    const details = { kind: 'addVisit' as const, dayId: currentDay.id, place, title: place.name, timing: null, minimumStayMinutes: null, costMinor: null };
+    void edit([details]); setPlaces([]); setSearchText(''); setManualPlace('');
+  };
+
+  const chooseAnchor = (place: PlaceCandidate, end = false) => {
+    if (!doc || !currentDay) return;
+    const existing = doc.dayDetails[currentDay.id];
+    const change: PlanChange = { kind: 'setAnchor', dayId: currentDay.id,
+      anchor: end ? existing?.anchor ?? null : place,
+      endAnchor: end ? place : existing?.endAnchor ?? null };
+    void edit([change]);
+    setPlaces([]); setSearchText('');
+  };
+
+  const estimateDayRoutes = async () => {
+    if (!doc || !currentDay || routeBusy || busy || !canSearch) return;
+    const details = doc.dayDetails[currentDay.id];
+    if (!details?.anchor || !details.endAnchor) { setError('请先搜索并设置当日出发地点与返回地点。'); return; }
+    const toCandidate = (placeId: string): PlaceCandidate | null => {
+      if (doc.placeDetails[placeId]) return doc.placeDetails[placeId];
+      const place = doc.core.places.find((p) => p.id === placeId);
+      if (!place) return null;
+      const coordinate = place.coordinate?.crs === 'GCJ-02' ? { ...place.coordinate, crs: 'GCJ-02' as const } : null;
+      return { id: place.id, name: place.name, coordinate, address: null, adcode: null, provenance: 'USER', retrievedAt: null,
+        expiresAt: null, applicableDate: currentDay.date, estimated: coordinate === null };
+    };
+    const stops = [details.anchor, ...currentDay.visitIds.map((visitId) => {
+      const visit = doc.core.visits.find((v) => v.id === visitId);
+      return visit ? toCandidate(visit.placeId) : null;
+    }), details.endAnchor];
+    if (stops.some((stop) => !stop || !stop.coordinate)) { setError('这一天有地点尚无可用坐标，请先从搜索结果中设置出发、返回和行程地点。'); return; }
+    const controller = new AbortController();
+    routeController.current = controller;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
+    setRouteBusy(true); setError(''); setFeedback('正在按需查询当日路线…');
+    try {
+      const legs = await Promise.all(stops.slice(1).map(async (to, index) => {
+        const from = stops[index]!;
+        const departureTime = index === 0 ? doc.request.dailyStart : dayVisits[index - 1]?.visit.timing?.depart ? clockLabel(dayVisits[index - 1]!.visit.timing!.depart) : undefined;
+        if (directMap) return estimateRoute(connections.amapKey, from, to!, 'transit', currentDay.date, departureTime, doc.request.city, signal);
+        const response = await gatewayRequest('routes/estimate', csrfToken, { city: doc.request.city, from, to, mode: 'transit', date: currentDay.date, departureTime }, signal);
+        const data = await response.json() as { routes?: TripDocument['facts'] };
+        const route = data.routes?.[0];
+        if (!route) throw new Error(`“${from.name} → ${to!.name}”没有可用路线结果。`);
+        return route;
+      }));
+      signal.throwIfAborted();
+      const operationId = opId();
+      const saved = await store!.apply(doc.id, [{ kind: 'replaceDayRoutes', dayId: currentDay.id, legs }], { expectedRevision: doc.revision, opId: operationId });
+      setDoc(saved); setTrips(await store!.list()); setLastOp(operationId); setProposal(null); setFeedback('路线已更新');
+    } catch (e) {
+      if (controller.signal.aborted) return;
+      setOfferGateway(e instanceof NetworkError && gatewayMap);
+      setError(signal.aborted ? '路线查询超时，请稍后重试。' : errText(e)); setFeedback('路线未更新');
+      controller.abort();
+    }
+    finally { setRouteBusy(false); }
+  };
+
+  const addManualPlace = () => {
+    const name = manualPlace.trim(); if (!name) return;
+    addPlace({ id: createId('user'), name, coordinate: null, address: null, adcode: null, provenance: 'USER', retrievedAt: null, expiresAt: null, applicableDate: null, estimated: true });
+  };
+
+  const download = (filename: string, contents: string, type: string) => {
+    const url = URL.createObjectURL(new Blob([contents], { type })); const anchor = document.createElement('a'); anchor.href = url; anchor.download = filename; anchor.click(); URL.revokeObjectURL(url);
+  };
+  const exportJson = () => doc && download(`${doc.request.city || 'morrow'}-行程备份.json`, exportBackup(doc), 'application/json');
+  const exportMd = () => doc && download(`${doc.request.city || 'morrow'}-行程.md`, exportMarkdown(doc), 'text/markdown;charset=utf-8');
+  const importJson = async (file: File) => {
+    if (!store) return;
+    setImportError('');
+    try { const parsed: unknown = JSON.parse(await file.text()); const imported = importBackup(parsed); const saved = await persist(imported, null); setDayId(saved.core.days[0]?.id ?? ''); setFeedback('已导入副本'); }
+    catch (e) { setImportError(`导入失败：${errText(e)}`); }
+  };
+
+  useEffect(() => {
+    if (staticDemo || assistantOpen || !mapAvailable || !clientConfig?.amapJsKey || !doc || !mapHost.current || (mobilePane !== 'map' && !mapHost.current.offsetParent)) return;
+    let alive = true;
+    const start = async () => {
+      if (!window.AMap) await new Promise<void>((resolve, reject) => {
+        const existing = document.querySelector<HTMLScriptElement>('script[data-amap-loader]');
+        const loaded = async () => {
+          if (!window.AMapLoader) { reject(new Error('地图加载器未能初始化。')); return; }
+          try { window.AMap = await window.AMapLoader.load({ key: clientConfig.amapJsKey!, version: '2.0' }); resolve(); }
+          catch { reject(new Error('地图服务暂不可用。请检查地图配置与浏览器网络。')); }
+        };
+        if (existing) {
+          if (window.AMapLoader) { void loaded(); return; }
+          existing.addEventListener('load', () => void loaded(), { once: true }); existing.addEventListener('error', () => reject(new Error('地图服务暂不可用。')), { once: true }); return;
+        }
+        window._AMapSecurityConfig = { serviceHost: clientConfig.amapServiceHost };
+        const script = document.createElement('script'); script.dataset.amapLoader = 'true'; script.src = 'https://webapi.amap.com/loader.js';
+        script.onload = () => void loaded(); script.onerror = () => reject(new Error('地图加载失败。请检查地图配置与浏览器网络。')); document.head.append(script);
+      });
+      if (!alive || !mapHost.current || !window.AMap) return;
+      mapRef.current?.destroy();
+      const amap = window.AMap;
+      if (!amap) throw new Error('地图服务暂不可用。');
+      const map = new amap.Map(mapHost.current, { zoom: 12, viewMode: '2D', resizeEnable: true }); mapRef.current = map;
+      const positions = currentDay?.visitIds.flatMap((visitId) => {
+        const visit = doc.core.visits.find((v) => v.id === visitId);
+        if (!visit) return [];
+        const place = doc.core.places.find((p) => p.id === visit.placeId);
+        return place?.coordinate?.crs === 'GCJ-02' ? [{ position: [place.coordinate.longitude, place.coordinate.latitude], title: place.name }] : [];
+      }) ?? [];
+      if (positions.length) {
+        const markers = positions.map((p) => new amap.Marker({ position: p.position, title: p.title, offset: new amap.Pixel(-8, -20) })); map.add?.(markers); map.setFitView?.(markers);
+      }
+    };
+    setMapStatus('loading');
+    void start().then(() => { if (alive) setMapStatus('ready'); }).catch((e: unknown) => { if (alive) { setMapStatus('error'); setFeedback(`地图不可用：${errText(e)}`); } });
+    return () => { alive = false; mapRef.current?.destroy(); mapRef.current = null; };
+  }, [mapAvailable, clientConfig, doc, currentDay?.id, mobilePane, assistantOpen, view]);
+
+  const sortedIssues = [...(validation?.findings ?? [])]
+    .sort((first, second) => Number(second.severity === 'FAIL') - Number(first.severity === 'FAIL'));
+  const protectedVisits = doc?.core.visits.filter((visit) => isLocked(doc.visitDetails[visit.id]?.protection)) ?? [];
+  const unverifiedVisitCount = doc?.core.visits.filter((visit) => {
+    const source = doc.placeDetails[visit.placeId];
+    return !source || source.estimated || source.coordinate === null || !source.retrievedAt;
+  }).length ?? 0;
+  const anchorConflicts = doc && proposal ? protectedAnchorFindings(doc, proposal.changes).filter(f => !tempUnlocks.includes(f.entityId ?? '')) : [];
+  const issueTarget = (finding: ValidationFinding): FocusTarget & { label: string } => {
+    const visit = doc?.core.visits.find((v) => v.id === finding.entityId);
+    if (visit) return { kind: 'visit', id: visit.id, label: visit.title || '行程地点' };
+    const dayFromLeg = doc?.core.days.find((d) => d.id === finding.entityId?.split(':leg:')[0]);
+    const day = doc?.core.days.find((d) => d.id === finding.entityId) ?? dayFromLeg;
+    if (day) return { kind: 'route', id: day.id, label: `第 ${(doc?.core.days.indexOf(day) ?? 0) + 1} 天路线` };
+    return { kind: 'trip', id: doc?.id ?? '', label: '行程整体' };
+  };
+  const runFocus = useCallback(() => {
+    const target = pendingFocus.current;
+    if (!target) return;
+    pendingFocus.current = null;
+    const selector = target.kind === 'visit' ? `[data-visit-id="${escapeSelector(target.id)}"]` : target.kind === 'route' ? '#route-section' : '.trip-intro';
+    const element = document.querySelector<HTMLElement>(selector);
+    if (!element) return;
+    element.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'center' });
+    element.classList.add('is-highlighted');
+    window.setTimeout(() => element.classList.remove('is-highlighted'), 1800);
+  }, []);
+  useEffect(() => { if (pendingFocus.current) runFocus(); }, [dayId, doc, mobilePane, runFocus]);
+  const focusFinding = (finding: ValidationFinding) => {
+    const target = issueTarget(finding);
+    setIssueOpen(false);
+    pendingFocus.current = target;
+    const targetDayId = target.kind === 'visit' ? doc?.core.visits.find((v) => v.id === target.id)?.dayId : target.kind === 'route' ? target.id : null;
+    const targetPane: Pane = target.kind === 'route' ? 'map' : 'itinerary';
+    if (targetPane === 'map') setRightView('map');
+    if (mobilePane !== targetPane) setMobilePane(targetPane);
+    if (targetDayId && targetDayId !== dayId) setDayId(targetDayId);
+    else requestAnimationFrame(runFocus);
+  };
+  const dayIndex = doc && currentDay ? doc.core.days.findIndex((d) => d.id === currentDay.id) : 0;
+  const dayDate = currentDay?.date ?? doc?.request.startDate ?? '';
+  const legPlaceName = (placeId: string) => doc?.core.places.find((place) => place.id === placeId)?.name ??
+    [currentDayDetails?.anchor, currentDayDetails?.endAnchor].find((place) => place?.id === placeId)?.name ?? '未命名地点';
+
+  const chooseDay = (index: number) => {
+    const day = doc?.core.days[index];
+    if (!day || day.id === dayId) return;
+    if (view === 'classic') tactileSound.play('tick');
+    else tactileSound.perform(view, 'select', index);
+    flashShift(); setDayId(day.id);
+    requestAnimationFrame(() => document.querySelector('.day-tab[aria-pressed="true"]')?.scrollIntoView({ block:'nearest', inline:'nearest' }));
+  };
+  const openPlace = () => {
+    setFeedback('');
+    if (matchMedia('(max-width: 760px)').matches) selectMobilePane('itinerary');
+    requestAnimationFrame(() => document.getElementById(!canSearch ? 'manual-place' : 'place-search')?.focus());
+  };
+  const showSide = (pane: 'map' | 'assistant') => {
+    if (matchMedia('(max-width: 760px)').matches) selectMobilePane(pane);
+    else setRightView(pane);
+    requestAnimationFrame(() => {
+      if (pane === 'assistant') document.getElementById('plan-prompt')?.focus({ preventScroll: true });
+      document.querySelector('.workbench-side')?.scrollIntoView({ block: 'nearest' });
+    });
+  };
+  const locateStop = (id: string) => {
+    setFocusedStop(id);
+    const card = document.querySelector<HTMLElement>(`[data-visit-id="${escapeSelector(id)}"]`);
+    if (!card) return;
+    card.scrollIntoView({ block: 'nearest', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+    card.querySelector<HTMLElement>('.stop-focus')?.focus({ preventScroll: true });
+  };
+  const insertions = (index: number) => previewChanges
+    .filter(change => change.insertAt !== undefined && Math.min(change.insertAt, dayVisits.length) === index)
+    .map((change, i) => <li className="visit-item" key={'new-' + index + '-' + i} data-diff="new">
+      <span className="visit-index"><Plus /></span>
+      <div className="visit-card"><div className="diff-hint"><span>新增</span>{change.after}</div></div>
+    </li>);
+
+  if (loadState === 'loading') return <main className="load-screen" role="status"><Compass /><p>正在打开本地行程…</p></main>;
+  if (loadState === 'error') return <main className="load-screen"><Compass /><h1>行程暂时无法打开</h1><p>{error}</p><Button variant="outline" onClick={() => location.reload()}>重新打开</Button></main>;
+
+  return <div className="app-shell" id="home" data-edition={view} data-pane={mobilePane}>
+    {view === 'film' && <div className="film-landscape" aria-hidden="true" style={{ '--scene-index': dayIndex % 4 } as CSSProperties} />}
+    <CursorLayer />
+    <header className="topbar">
+      <div className="topbar-inner page-width">
+        <a className="brand" href="#home" aria-label="向野首页">
+          <span className="brand-mark"><BrandMark /></span>
+          <span className="brand-name">向野</span>
+          <span className="brand-en">Morrow</span>
+        </a>
+        {!doc && resumeTrip.current && <Button variant="ghost" onClick={() => setDoc(resumeTrip.current)}>返回行程</Button>}
+        {doc && <div className="trip-switcher">
+          <span className="crumb-label">我的行程</span>
+          <Button variant="ghost" className="trip-switch-button" aria-haspopup="menu" aria-expanded={menuOpen} onClick={() => setMenuOpen(!menuOpen)}>
+            <span>{doc.request.city || doc.core.trip.title}</span><ChevronDown data-icon="inline-end" />
+          </Button>
+          {menuOpen && <div className="trip-menu" role="menu" aria-label="已保存行程">
+            {trips.map((trip) => <Button variant="ghost" role="menuitem" disabled={busy || routeBusy} aria-current={trip.id === doc.id ? 'page' : undefined} key={trip.id} onClick={() => { setDoc(trip); setMenuOpen(false); setLastOp(null); setProposal(null); }}>
+              <span>{trip.request.city || trip.core.trip.title}</span><time className="num" dateTime={trip.request.startDate}>{trip.request.startDate}</time>
+            </Button>)}
+            <Button variant="ghost" role="menuitem" className="trip-menu-add" onClick={() => { setCreateTab('blank'); setMenuOpen(false); }}><Plus data-icon="inline-start" />新建行程</Button>
+            {view === 'island' && cityIds.map(city => !sampleFor(city) &&
+              <Button key={city} variant="ghost" role="menuitem" disabled={busy || routeBusy} onClick={() => void loadSample(city)}>
+                {cities[city].city}浮岛示例
+              </Button>)}
+            <Button variant="ghost" role="menuitem" onClick={() => { setFamilyPane('discovery'); setMenuOpen(false); }}>还没想好去哪</Button>
+            <Button variant="ghost" role="menuitem" disabled={busy} onClick={() => void openRepairExample('replay')}>回放一次冲突修正</Button>
+            <Button variant="ghost" role="menuitem" disabled={busy} onClick={() => void openRepairExample()}>试试雨天改程示例</Button>
+          </div>}
+        </div>}
+        <EditionPicker {...edition} />
+        <div className="top-actions">
+          {doc && <>
+            <Button variant="ghost" onClick={() => void undo()} disabled={!lastOp || busy || routeBusy} aria-label="撤销上一项修改" title="撤销上一项修改"><Undo2 data-icon="inline-start" /><span className="undo-label">撤销</span></Button>
+            <Button variant="outline" className="desktop-ai-toggle" onClick={() => showSide('assistant')} aria-controls="trip-assistant">
+              <MessageCircle />打开对话
+            </Button>
+          </>}
+          <Button variant="ghost" className="connection-trigger" aria-label="连接设置" title={'连接设置 · ' + modeLabel} onClick={() => setSettingsOpen(true)}>
+            <Unplug /><span>{modeLabel}</span>
+          </Button>
+          <Button variant="ghost" size="icon-sm" className={`sound-toggle${soundOn ? ' is-on' : ''}`} aria-pressed={soundOn}
+            aria-label={soundOn ? '关闭声效' : '开启声效'} title={soundOn ? '关闭声效' : '开启声效'} onClick={toggleSound}>
+            {soundOn ? <Volume2 /> : <VolumeX />}
+          </Button>
+        </div>
+      </div>
+    </header>
+
+    {settingsOpen && <ConnectionDrawer onClose={() => setSettingsOpen(false)} onChange={config => switchConnections(config)} onTest={testConnections}
+      onGateway={gatewayModel && !useGateway ? () => { switchConnections(connections, true); setSettingsOpen(false); } : undefined} />}
+    <Suspense fallback={<p role="status" className="page-width">正在打开家庭出游工具…</p>}>
+      {familyPane === 'discovery' && <Discovery onCreate={createFromDiscovery} onClose={() => setFamilyPane(null)} />}
+      {familyPane === 'repair' && doc && <Repair key={doc.id} initialDayId={dayId} document={doc} onApply={confirmRepair} onEdit={saveEdits} onClose={() => setFamilyPane(null)} />}
+      {familyPane === 'replay' && doc && <ConflictReplay key={doc.id} document={doc} onConfirm={confirmRepair} onClose={() => setFamilyPane(null)} />}
+    </Suspense>
+    {createTab && <TripSetup initialTab={createTab} onClose={() => setCreateTab(null)} onCreate={createTrip} onImport={importTrip} />}
+    <input ref={fileRef} type="file" accept="application/json,.json" hidden onChange={(e) => { const file = e.target.files?.[0]; if (file) void importJson(file); e.currentTarget.value = ''; }} />
+    {!doc ? <FirstRun view={view} onReplay={() => void openRepairExample('replay')} onCreate={() => setCreateTab('blank')} onPasteTrip={() => setCreateTab('paste')} onDiscover={() => setFamilyPane('discovery')} onRepairSample={() => void openRepairExample()} onSample={loadSample} onImport={() => fileRef.current?.click()} /> : <>
+      <nav className="mobile-nav" aria-label="手机视图">
+        <button aria-pressed={mobilePane === 'itinerary'} onClick={() => selectMobilePane('itinerary')}><CalendarDays />行程</button>
+        <button aria-pressed={mobilePane === 'map'} data-cursor="map" data-cursor-label="路线" onClick={() => selectMobilePane('map')}><MapIcon />路线</button>
+        <button aria-pressed={mobilePane === 'assistant'} onClick={() => selectMobilePane('assistant')}><MessageCircle />对话</button>
+      </nav>
+      <div className={'trip-workspace page-width' + (liveIsland ? ' with-world' : '')}>
+        <section className="trip-intro" aria-labelledby="trip-title">
+          <div className="trip-intro-main">
+            <h1 id="trip-title" className={doc.request.city.length > 6 ? "long-city" : undefined}>{doc.request.city ? `${doc.request.city}行程` : doc.core.trip.title}</h1>
+            <div className="trip-meta">
+              <span><CalendarDays /><time className="num" dateTime={doc.request.startDate}>{doc.request.startDate}</time> · <b className="num">{doc.request.dayCount}</b> 天</span>
+              <span><Users /><b className="num">{doc.request.people}</b> 位同行</span>
+              {doc.request.hotel && <span><MapPin />{doc.request.hotel}</span>}
+            </div>
+          </div>
+          {view === 'rail' && <RailPrint index={dayIndex} total={doc.core.days.length} onNext={() => doc.core.days.length > 1 ? chooseDay((dayIndex + 1) % doc.core.days.length) : showSide('map')} />}
+          <div className="trip-intro-status">
+            <Button variant="outline" size="sm" onClick={() => setFamilyPane('repair')} disabled={busy}><Route data-icon="inline-start" />临时变化，尽量少改</Button>
+            {isSynthetic && <Badge variant="outline">合成示例 · 非实时数据</Badge>}
+            <Badge variant={validation?.status === 'FEASIBLE' ? 'positive' : validation?.status === 'CONFLICT' ? 'warning' : 'secondary'}>
+              {validation?.status === 'FEASIBLE' ? '已检查' : validation?.status === 'CONFLICT' ? '有冲突' : '草案'}
+            </Badge>
+            {protectedVisits.length > 0 && <Badge variant="outline" data-testid="import-protection-summary">
+              已保护 <span className="num">{protectedVisits.length}</span> 项 · <span className="num">{unverifiedVisitCount}</span> 个地点待核实
+            </Badge>}
+            {Boolean(validation?.findings.length) && <div className="issue-popover">
+              <button type="button" className="issue-capsule" aria-expanded={issueOpen} aria-controls="issue-locator" onClick={() => setIssueOpen(!issueOpen)}>
+                <span className="num">{validation?.findings.length}</span> 项待处理<ChevronDown aria-hidden="true" />
+              </button>
+              {issueOpen && <div id="issue-locator" className="issue-locator" role="group" aria-label="待处理事项定位">
+                <p className="issue-locator-head">硬冲突在前 · 点击定位</p>
+                <ol>{sortedIssues.map((finding, index) => {
+                  const target = issueTarget(finding);
+                  return <li key={`${finding.code}-${finding.entityId ?? 'trip'}-${index}`}>
+                    <button type="button" onClick={() => focusFinding(finding)}>
+                      <span className={`issue-severity${finding.severity === 'FAIL' ? ' is-fail' : ''}`}>{finding.severity === 'FAIL' ? '硬冲突' : '待核实'}</span>
+                      <span className="issue-text">{finding.message}</span>
+                      <span className="issue-target">{target.label}</span>
+                    </button>
+                  </li>;
+                })}</ol>
+              </div>}
+            </div>}
+          </div>
+        </section>
+
+        <nav className="day-nav" aria-label="选择出行日期">
+          <div className="day-tabs">{doc.core.days.map((day, index) => <button className="day-tab" key={day.id} data-note={index} data-cursor="ticket" data-cursor-label={day.visitIds.length+' 个地点'} onClick={() => chooseDay(index)} aria-pressed={day.id === currentDay?.id}>
+            {view !== 'classic' && <span aria-hidden="true" className="day-no">{String(index+1).padStart(2,'0')}</span>}<strong>第 <span className="num">{index + 1}</span> 天</strong><time dateTime={day.date}>{dateLabel(day.date)}</time>
+          </button>)}</div>
+          <Button variant="outline" className="constraints-button" aria-label="行程约束" title="行程约束" onClick={() => setShowEdit('constraints')}><Settings2 data-icon="inline-start" /><span>行程约束</span></Button>
+        </nav>
+
+        <main className={`workspace ${assistantOpen ? 'has-assistant' : ''} ${mobilePane === 'map' ? 'mobile-map' : ''} ${mobilePane === 'assistant' ? 'mobile-ai' : ''}`}>
+          {(view === 'film' || view === 'island') && <EditionStage key={liveIsland ? doc.id : currentDay?.id} proposal={busy ? null : proposal} sound={soundOn}
+            onLandmark={name => addPlace({ id: createId('user'), name, coordinate: null, address: null, adcode: null, provenance:'USER', retrievedAt:null, expiresAt:null, applicableDate:null, estimated:true })} view={view} doc={doc} dayIndex={dayIndex} selected={activeStop} setSelected={setFocusedStop}
+            onLock={(id, locked) => void setProtection(id, locked)} onDay={chooseDay} onEdit={id => { setShowEdit(id); setEditTitle(doc.core.visits.find(v => v.id === id)?.title ?? ''); }}
+            onLocate={locateStop} onAdd={openPlace} onRoute={() => showSide('map')} onChat={() => showSide('assistant')} onConstraints={() => setShowEdit('constraints')} />}
+          <section className={'itinerary-pane' + (previewing ? ' is-preview' : '')} aria-label="每日安排">
+            <div className="pane-heading">
+              <div><h2>第 <span className="num">{dayIndex + 1}</span> 天</h2><p>{dayDate ? dateLabel(dayDate) : '日期待定'} · <span className="num">{dayVisits.length}</span> 个地点</p></div>
+              {previewing && <button className="preview-flag" onClick={() => { setPinned(false); setHovered(false); }}><span>变更预览</span><X /></button>}
+              <Button variant="outline" className="add-stop-button" aria-label="添加地点" title="添加地点" onClick={openPlace} data-cursor="ticket" data-cursor-label="加入一站"><Plus data-icon="inline-start" /><span>添加地点</span></Button>
+            </div>
+            <dl className="day-facts">
+              <div><dt><Clock3 />当日时间</dt><dd className="num">{doc.request.dailyStart}–{doc.request.dailyEnd}</dd></div>
+              <div><dt><Footprints />步行上限</dt><dd>{doc.request.maxWalkMeters == null ? '未设置' : <><span className="num">{(doc.request.maxWalkMeters / 1000).toFixed(1)}</span> km</>}</dd></div>
+              <div><dt><Wallet />总预算</dt><dd>{doc.request.totalBudgetMinor == null ? '待核实' : <span className="num">{money(doc.request.totalBudgetMinor)}</span>}</dd></div>
+            </dl>
+
+            {previewChanges.filter(line => !line.visitId && line.insertAt == null).map((line, i) => <p key={i} className="diff-hint" data-diff="change">{line.label}　{line.before && <del>{line.before}</del>} {line.after}</p>)}
+            {(doc.request.hotel || currentDayDetails?.anchor) && <div className="anchor-row">
+              <span className="anchor-icon"><MapPin /></span><span className="anchor-place"><small>每日出发</small><strong>{currentDayDetails?.anchor?.name || doc.request.hotel}</strong></span><span className="anchor-time num">{doc.request.dailyStart}</span>
+            </div>}
+
+            <ol ref={visitListRef} className={`visit-list${entering ? ' is-entering' : ''}${shifting ? ' is-shifting' : ''}`} role="list" aria-label="行程地点">
+              {dayVisits.length === 0 && !previewChanges.some(c => c.insertAt != null) && <li className="itinerary-empty"><MapPin /><div><p>当天还没有安排地点</p></div></li>}
+              {dayVisits.map(({ visit, place }, index) => {
+                const detail = doc.visitDetails[visit.id];
+                const source = doc.placeDetails[place.id];
+                const locked = isLocked(detail?.protection);
+                const lockReason = readProtection(detail?.protection)?.reason ?? 'manual';
+                const visitFindings = (validation?.findings ?? []).filter((finding) => finding.entityId === visit.id);
+                const visitState = visitFindings.some((finding) => finding.severity === 'FAIL') ? 'conflict'
+                  : visitFindings.length > 0 || source?.estimated || !placeFresh(source, dayDate) ? 'unknown' : 'ok';
+                const visitStateLabel = visitState === 'conflict' ? '冲突' : visitState === 'unknown' ? '待核' : '已核';
+                const sourceNote = [placeSourceLabel(source), placeFreshness(source, dayDate), visitFindings[0]?.message].filter(Boolean).join(' · ');
+                const addressLine = [visit.title && visit.title !== place.name ? place.name : null, source?.address ?? null].filter(Boolean).join(' · ');
+                const lines = previewChanges.filter(line => line.visitId === visit.id);
+                const diff = lines.length ? 'change' : locked && previewing ? 'protected' : undefined;
+                return <Fragment key={visit.id}>{insertions(index)}
+                <li data-note={index} data-selected={visit.id === activeStop} data-diff={diff} className={`visit-item${locked ? ' is-locked' : ''}`} data-visit-id={visit.id} style={entering ? { '--enter-index': Math.min(index, 7) } as CSSProperties : undefined}>
+                  <span className="visit-index" aria-hidden="true">{index + 1}</span>
+                  <div className={`visit-card${locked ? ' is-protected' : ''}${pulse?.id === visit.id ? ` just-${pulse.kind}` : ''}`}>
+                    <span className="visit-anchor" aria-hidden="true" />
+                    <div className="visit-topline">
+                      <span className={`visit-time${visit.timing ? ' num' : ''}`}>{visit.timing ? <>{clockLabel(visit.timing.arrival)}<span className="time-end">–{clockLabel(visit.timing.depart)}</span></> : '时间待安排'}</span>
+                      <div className="visit-actions">
+                        <Button variant="ghost" size="icon-sm" className={`lock-toggle${locked ? ' is-locked' : ''}`} data-cursor="stamp" data-cursor-label={locked ? '解锁' : '锁定'} data-cursor-tone={locked ? 'release' : undefined} aria-label={locked ? `解除${place.name}的保护` : `保护${place.name}`} aria-pressed={locked} title={locked ? '解除保护' : '保护'} onClick={() => void setProtection(visit.id, !locked)}>{locked ? <Lock /> : <LockOpen />}</Button>
+                        <Button variant="ghost" size="icon-sm" aria-label={`将${place.name}上移`} title="上移" disabled={locked || index === 0} onClick={() => void edit([{ kind: 'moveVisit', visitId: visit.id, targetDayId: currentDay!.id, atIndex: index - 1 }])}><ArrowUp /></Button>
+                        <Button variant="ghost" size="icon-sm" aria-label={`将${place.name}下移`} title="下移" disabled={locked || index === dayVisits.length - 1} onClick={() => void edit([{ kind: 'moveVisit', visitId: visit.id, targetDayId: currentDay!.id, atIndex: index + 1 }])}><ArrowDown /></Button>
+                        <Button variant="ghost" size="icon-sm" aria-label={`编辑${place.name}`} title="编辑" onClick={() => { setShowEdit(visit.id); setEditTitle(visit.title); }}><Edit3 /></Button>
+                        <Button variant="ghost" size="icon-sm" className="danger-action" aria-label={`删除${place.name}`} title="移除" disabled={locked} onClick={() => { if (window.confirm(`从行程中移除“${place.name}”？`)) { tactileSound.play('tap'); flashShift(); void edit([{ kind: 'removeVisit', visitId: visit.id }]); } }}><Trash2 /></Button>
+                      </div>
+                    </div>
+                    <h3>{view === 'island' || view === 'film' ? <button className="stop-focus" data-cursor="map" data-cursor-label={view === 'film' ? '取景' : '在岛上看'}
+                      onClick={() => { setFocusedStop(visit.id); document.querySelector('.film-stage, .island-stage')?.scrollIntoView({ block: 'nearest' }); }}>{withCodes(visit.title || place.name)}</button> : withCodes(visit.title || place.name)}{diff === 'protected' && <span className="diff-locked"><Lock />已保护未动</span>}</h3>
+                    {lines.map((line, i) => <div key={i} className="diff-hint"><span>{line.label}</span><ArrowRight />{line.after}</div>)}
+                    {addressLine && <p className="visit-address">{addressLine}</p>}
+                    <div className="visit-bottomline">
+                      <span><Clock3 />停留 {visit.minimumStayMinutes == null ? '待定' : <><b className="num">{visit.minimumStayMinutes}</b> 分钟</>}</span>
+                      <span><Wallet />{detail?.costMinor == null ? '待核实' : <b className="num">{money(detail.costMinor)}</b>}</span>
+                      {detail?.mustVisit && <Badge variant="positive">必去</Badge>}
+                      <button type="button" className="booking-trigger" data-cursor="ticket" data-cursor-label={detail?.booking ? '预订详情' : '填回并锁定'} disabled={busy || tempUnlocks.length > 0} onClick={() => setBookingId(visit.id)}>
+                        <Ticket />{detail?.booking ? '查看预订' : '已订？填回信息'}
+                      </button>
+                      <span className={`state-chip state-${visitState}`} title={sourceNote}>{visitStateLabel}</span>
+                    </div>
+                    {locked && <div className="visit-stub">
+                      <span className="protection-tag" data-cursor="stamp" data-cursor-label="解锁" data-cursor-tone="release"><Lock aria-hidden="true" /><b>已锁</b></span>
+                      <label className="lock-reason"><span>原因</span>
+                        <select aria-label={`${place.name}的保护原因`} value={lockReason} onChange={(event) => void setProtection(visit.id, true, event.target.value as ProtectionReason)}>
+                          {(Object.keys(PROTECTION_REASON_LABELS) as ProtectionReason[]).map((reason) => <option key={reason} value={reason}>{PROTECTION_REASON_LABELS[reason]}</option>)}
+                        </select>
+                      </label>
+                    </div>}
+                  </div>
+                </li></Fragment>;
+              })}
+              {insertions(dayVisits.length)}
+            </ol>
+
+            <form className="place-search" onSubmit={(e) => { if (!canSearch || document.activeElement?.id === 'manual-place') { e.preventDefault(); addManualPlace(); } else void searchPlaces(e); }}>
+              <label htmlFor={!canSearch ? 'manual-place' : 'place-search'}>添加地点</label>
+              {canSearch && <div className="search-box">
+                <Search className="search-icon" />
+                <Input id="place-search" value={searchText} onChange={(e) => setSearchText(e.target.value)} placeholder="搜索真实地点" />
+                <Button type="submit" size="icon" aria-label="搜索地点" title="搜索地点" disabled={searching || !searchText.trim()}>{searching ? <span className="status-spinner" /> : <ArrowRight />}</Button>
+              </div>}
+              {places.length > 0 && <div className="search-results" aria-label="地点搜索结果">{places.map((place) => <div className="search-result" key={place.id}>
+                <div className="result-place"><MapPin /><div><strong>{place.name}</strong><small>{place.address || '地址待核'}</small></div></div>
+                <div className="result-actions">
+                  <Button type="button" variant="outline" size="sm" onClick={() => addPlace(place)} aria-label={`添加${place.name}到行程`}><Plus data-icon="inline-start" />加入</Button>
+                  <Button type="button" variant="ghost" size="sm" onClick={() => chooseAnchor(place)} aria-label={`设${place.name}为出发地点`}>设为起点</Button>
+                  <Button type="button" variant="ghost" size="sm" onClick={() => chooseAnchor(place, true)} aria-label={`设${place.name}为返回地点`}>设为返回</Button>
+                </div>
+              </div>)}</div>}
+              <div className="manual-add"><Input id="manual-place" aria-label="手动填写地点名称" value={manualPlace} onChange={(e) => setManualPlace(e.target.value)} placeholder="手动填写地点名称" /><Button type="button" variant="outline" onClick={addManualPlace} disabled={!manualPlace.trim()}><Plus data-icon="inline-start" />加入</Button></div>
+            </form>
+
+            {(doc.request.hotel || currentDayDetails?.endAnchor) && <div className="anchor-row end-anchor">
+              <span className="anchor-icon"><Flag /></span><span className="anchor-place"><small>当日返回</small><strong>{currentDayDetails?.endAnchor?.name || doc.request.hotel}</strong></span><span className="anchor-time">未定</span>
+            </div>}
+          </section>
+
+          <aside className="workbench-side">
+            <div className="side-head">
+              <div className="view-switch" role="group" aria-label="工作台视图">
+                <button aria-pressed={!assistantOpen} onClick={() => setRightView('map')}><Route />路线</button>
+                <button aria-pressed={assistantOpen} onClick={() => setRightView('assistant')}><MessageCircle />对话{(busy || proposal) && !assistantOpen && <i />}</button>
+              </div>
+              <span className="side-caption">{assistantOpen ? directModel ? connections.model : gatewayModel ? '本机网关' : '本地回放' : '第 ' + (dayIndex + 1) + ' 天'} </span>
+            </div>
+          <section className="map-pane" aria-label="路线记录">
+            {canSearch && <div className="pane-heading">
+              <div><h2>路线耗时</h2><p>高德 · 公共交通</p></div>
+              <Button variant="outline" disabled={busy || routeBusy} onClick={() => void estimateDayRoutes()}><Route />{routeBusy ? '查询中…' : '查询当日路线'}</Button>
+            </div>}
+            {mapAvailable && <><div className="map-canvas" data-cursor="map" data-cursor-label="路线" data-status={mapStatus} ref={mapHost} aria-label="高德地图实际地图区域">
+              {mapAvailable && mapStatus === 'loading' && <div className="map-state" role="status"><span className="map-symbol"><span className="status-spinner" /></span><div><h3>载入底图</h3></div></div>}
+              {mapAvailable && mapStatus === 'error' && <div className="map-state" role="status"><span className="map-symbol"><CircleAlert /></span><div><h3>地图未显示</h3><p>{feedback.startsWith('地图不可用：') ? feedback : '可重试'}</p></div></div>}
+            </div>
+            {mapAvailable && mapStatus === 'ready' && <div className="map-legend"><span><i className="legend-pin" />有坐标的地点</span><span><i className="legend-hollow" />缺少坐标</span><span className="map-source">地图来源：高德地图</span></div>}</>}
+
+            <section className="route-section" id="route-section" data-cursor="map" data-cursor-label="路线" aria-labelledby="route-title">
+              {view !== 'classic' && currentLegs.length > 0 && currentLegs.every(leg => leg.durationMinutes !== null) && <div className="route-total" aria-label={'当日交通 ' + currentLegs.reduce((sum, leg) => sum + (leg.durationMinutes ?? 0), 0) + ' 分钟'}>
+                <Count value={currentLegs.reduce((sum, leg) => sum + (leg.durationMinutes ?? 0), 0)} /> <span>分钟</span>
+              </div>}
+              <div className="route-summary">
+                <div><h3 id="route-title">当日路线</h3><span><span className="num">{currentLegs.length}</span> 段</span></div>
+              </div>
+              {currentLegs.length === 0 && <div className="route-empty"><span className="route-empty-rule" aria-hidden="true" /><p>暂无路线</p></div>}
+              {currentLegs.length > 0 && <ol className="route-leg-list" role="list" aria-label="当日交通路线详情">{currentLegs.map((fact, index) => {
+                const expired = !fact.expiresAt || Date.parse(fact.expiresAt) <= Date.now();
+                const dateMismatch = Boolean(fact.applicableDate && fact.applicableDate !== dayDate);
+                const retrievedLabel = fact.retrievedAt ? new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(fact.retrievedAt)) : null;
+                return <li className="route-leg" data-note={index} key={`${fact.fromPlaceId}-${fact.toPlaceId}-${index}`}>
+                  <div className="route-leg-title">
+                    <h4>{legPlaceName(fact.fromPlaceId)} <ArrowRight /><span className="sr-only">到</span> {legPlaceName(fact.toPlaceId)}</h4>
+                    <Badge variant={expired || dateMismatch ? 'warning' : 'positive'}>{dateMismatch ? '日期不匹配' : expired ? '时效未知' : '有效'}</Badge>
+                  </div>
+                  <div className="route-leg-metrics"><span>{fact.mode === 'walk' ? '步行' : fact.mode === 'transit' ? '公共交通' : fact.mode === 'drive' ? '驾车' : '方式未知'}</span><span>{fact.durationMinutes == null ? '耗时未知' : <><span className="num">{fact.durationMinutes}</span> 分钟</>}</span><span>{fact.distanceMeters == null ? '距离未知' : <><span className="num">{(fact.distanceMeters / 1000).toFixed(1)}</span> km</>}</span></div>
+                  <div className="route-leg-metrics secondary"><span>步行 {fact.walkingMeters == null ? '未知' : <><span className="num">{fact.walkingMeters}</span> m</>}</span><span>换乘 {fact.transfers == null ? '未知' : <><span className="num">{fact.transfers}</span> 次</>}</span><span>车费 {fact.fareMinor == null ? '待核实' : <span className="num">{money(fact.fareMinor)}</span>}</span></div>
+                  <p className="route-leg-source">{fact.provenance === 'AMAP' ? '高德' : fact.provenance === 'USER' ? '手动' : '合成'} · {fact.applicableDate ? <span className="num">{fact.applicableDate}</span> : '日期未知'} · {retrievedLabel ? <span className="num">{retrievedLabel}</span> : '时间未知'}</p>
+                </li>;
+              })}</ol>}
+            </section>
+          </section>
+
+          {currentDay && <Conversation doc={doc} day={currentDay} turns={turns} busy={busy} routeBusy={routeBusy} status={runStatus}
+            prompt={prompt} setPrompt={setPrompt} onSend={question => void runPlan(question)} onStop={cancelPlan}
+            proposal={proposal} changes={changes} previewing={previewing} trace={trace} protectedNames={protectedVisits.map(v => v.title)}
+            conflicts={anchorConflicts} temporary={tempUnlocks.length} onPreview={selectPreview} onUnlock={id => void unlockOnceAndRecompute(id)}
+            onApply={() => void applyPlanProposal()} onDiscard={discardKeepingProtection} />}
+          </aside>
+        </main>
+
+        <footer className="workspace-footer">
+          <span className="save-indicator" role="status"><HardDrive />{feedback || '行程保存在此设备'}</span>
+          <div className="export-actions">
+            <Button variant="ghost" size="sm" onClick={exportMd}><Download data-icon="inline-start" />导出 Markdown</Button>
+            <Button variant="ghost" size="sm" onClick={exportJson}><Download data-icon="inline-start" />备份 JSON</Button>
+            <Button variant="ghost" size="sm" onClick={() => fileRef.current?.click()}><Upload data-icon="inline-start" />导入副本</Button>
+          </div>
+        </footer>
+      </div>
+
+      {bookingId && <BookingDialog doc={doc} visitId={bookingId} onClose={() => setBookingId(null)} onSave={async changes => {
+        await saveEdits(changes);
+        flashPulse(bookingId, 'lock'); if (view === 'classic') tactileSound.play('lock'); else tactileSound.perform(view, 'lock'); setBookingId(null); setFeedback('已保存预订并锁定');
+      }} />}
+      {showEdit && <EditDialog doc={doc} target={showEdit} title={editTitle} setTitle={setEditTitle} onClose={() => setShowEdit(null)} onSave={(changes) => { if (showEdit !== 'constraints') setFocusedStop(showEdit); void edit(changes); setShowEdit(null); }} />}
+    </>}
+    {error && <Alert variant="destructive" className="toast-message"><span>{error}
+      {offerGateway && <Button size="sm" variant="outline" onClick={() => switchConnections(connections, true)}>改用本机网关</Button>}</span><Button variant="ghost" size="icon-sm" aria-label="关闭错误提示" onClick={() => { setError(''); setOfferGateway(false); }}><X /></Button></Alert>}
+    {importError && <Alert variant="destructive" className="toast-message"><span>{importError}</span><Button variant="ghost" size="icon-sm" aria-label="关闭导入错误" onClick={() => setImportError('')}><X /></Button></Alert>}
+  </div>;
+}
+
+async function apiMessage(response: Response): Promise<string> {
+  try { const payload = await response.json() as ApiError; return payload.error?.message ?? `请求未完成（${response.status}）。`; }
+  catch { return `请求未完成（${response.status}）。`; }
+}
+
+function FirstRun({ view, onCreate, onPasteTrip, onSample, onImport, onDiscover, onRepairSample, onReplay }: {
+  view: Edition; onCreate: () => void; onPasteTrip: () => void; onSample: (city: City) => void; onImport: () => void;
+  onDiscover: () => void; onRepairSample: () => void; onReplay: () => void;
+}) {
+  const root = useRef<HTMLElement>(null);
+  const [island,setIsland] = useState<City>(()=>islandCity(new URL(location.href).searchParams.get('city') ?? '') ?? 'hangzhou');
+  const sample = () => onSample(view === 'island' ? island : 'hangzhou');
+  useEffect(() => observeReveal(root.current), [view]);
+  return <main ref={root} className="first-run page-width">
+    <div className="first-run-copy">
+      <p className="first-run-kicker" data-reveal="title"><span>杭州 · 12 月</span><span><span className="num">20</span> 日 · <span className="num">2</span> 人</span></p>
+      <h1 data-reveal="title" style={{ '--reveal-delay': '40ms' } as CSSProperties}><span>行程常变，</span><span>已订不变</span></h1>
+      <p className="first-run-lede" data-reveal="title" style={{ '--reveal-delay': '80ms' } as CSSProperties}>锁住车票与预约，其余随时微调。</p>
+      <div className="first-run-actions" data-reveal="title" style={{ '--reveal-delay': '120ms' } as CSSProperties}>
+        <Button size="lg" onClick={onCreate}><FilePlus2 data-icon="inline-start" />新建行程</Button>
+        <Button variant="outline" size="lg" onClick={onImport}><Upload data-icon="inline-start" />导入行程备份</Button>
+      </div>
+      <div className="first-run-scenarios" data-reveal="entry" style={{ '--reveal-delay': '60ms' } as CSSProperties}>
+        <button type="button" className="first-run-scenario" onClick={onPasteTrip}>
+          <span className="scenario-icon"><Ticket aria-hidden="true" /></span>
+          <span className="scenario-copy"><strong>已有行程临时有变？</strong><small>车票 · 粘贴即锁</small></span>
+          <ArrowRight className="scenario-arrow" aria-hidden="true" />
+        </button>
+        <button type="button" className="first-run-scenario" onClick={onDiscover}>
+          <span className="scenario-icon"><Compass aria-hidden="true" /></span>
+          <span className="scenario-copy"><strong>还没想好去哪？</strong><small>候选 · 先比再选</small></span>
+          <ArrowRight className="scenario-arrow" aria-hidden="true" />
+        </button>
+      </div>
+      <div className="first-run-example" data-reveal="entry" style={{ '--reveal-delay': '120ms' } as CSSProperties}>
+        <Button variant="link" onClick={sample} aria-describedby="sample-note">查看合成示例 <ArrowRight data-icon="inline-end" /></Button>
+        <Button variant="link" onClick={onReplay}>回放一次冲突修正 <ArrowRight data-icon="inline-end" /></Button>
+        <p id="sample-note">示例数据</p>
+      </div>
+    </div>
+    <EditionCover view={view} sample={sample} city={island} setCity={setIsland}><div className="first-run-stage">
+      <figure className="stage-card stage-ticket" data-cursor="ticket" data-cursor-label="试试改行程" data-reveal="art" style={{ '--reveal-delay': '80ms' } as CSSProperties}>
+        <TicketStubArt />
+        <figcaption><span>存根</span><span className="num">G100 · 08:15</span></figcaption>
+      </figure>
+      <figure className="stage-card stage-route" data-cursor="ticket" data-cursor-label="试试改行程" data-reveal="art" style={{ '--reveal-delay': '180ms' } as CSSProperties}>
+        <RouteSliceArt />
+        <figcaption><span>改道</span><span className="num">15:45 → 16:30</span></figcaption>
+      </figure>
+      <div className="stage-stamp" aria-hidden="true" data-reveal="art" style={{ '--reveal-delay': '260ms' } as CSSProperties}><StampArt /></div>
+    </div></EditionCover>
+  </main>;
+}
+
+function EditDialog({ doc, target, title, setTitle, onClose, onSave }: { doc: TripDocument; target: string; title: string; setTitle: (title: string) => void; onClose: () => void; onSave: (changes: PlanChange[]) => void }) {
+  const visit = doc.core.visits.find((v) => v.id === target);
+  const [mustVisit, setMustVisit] = useState(Boolean(doc.visitDetails[target]?.mustVisit));
+  if (target === 'constraints') return <NativeDialog labelledBy="constraint-title" className="compact-dialog" onClose={onClose}><header><div><h2 id="constraint-title">行程约束</h2></div><Button variant="ghost" size="icon" onClick={onClose} aria-label="关闭"><X /></Button></header><ConstraintsForm doc={doc} onClose={onClose} onSave={onSave} /></NativeDialog>;
+  if (!visit) return null;
+  const dayDate = doc.core.days.find((d) => d.id === visit.dayId)?.date ?? doc.request.startDate;
+  const toClock = (value: string | undefined) => value ? new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(value)) : '';
+  const [arrival, setArrival] = useState(toClock(visit.timing?.arrival));
+  const [depart, setDepart] = useState(toClock(visit.timing?.depart));
+  const [stay, setStay] = useState(visit.minimumStayMinutes?.toString() ?? '');
+  const details = doc.visitDetails[target];
+  const source = doc.placeDetails[visit.placeId];
+  const locked = isLocked(details?.protection);
+  const [cost, setCost] = useState(details?.costMinor == null ? '' : String(details.costMinor / 100));
+  const [walk, setWalk] = useState(details?.internalWalkMeters?.toString() ?? '');
+  const [openingStart, setOpeningStart] = useState(details?.openingWindow?.start ?? '');
+  const [openingEnd, setOpeningEnd] = useState(details?.openingWindow?.end ?? '');
+  const save = () => {
+    if (locked) return;
+    const timing = arrival && depart ? { arrival: `${dayDate}T${arrival}:00+08:00`, depart: `${dayDate}T${depart}:00+08:00` } : null;
+    const openingWindow = openingStart && openingEnd ? { start: openingStart, end: openingEnd } : null;
+    onSave([{ kind: 'updateVisit', visitId: visit.id, title: title.trim() || visit.title, mustVisit, timing,
+      minimumStayMinutes: stay ? Number(stay) : null, costMinor: cost ? Math.round(Number(cost) * 100) : null,
+      internalWalkMeters: walk ? Number(walk) : null, openingWindow }]);
+  };
+  return <NativeDialog labelledBy="edit-title" className="compact-dialog" onClose={onClose}><header><div><h2 id="edit-title">编辑地点安排</h2><p>{doc.core.places.find((p) => p.id === visit.placeId)?.name}</p></div><Button variant="ghost" size="icon" onClick={onClose} aria-label="关闭"><X /></Button></header><div className="form-grid">
+      <label className="wide-field">行程中显示的名称<Input data-initial-focus value={title} disabled={locked} onChange={(e) => setTitle(e.target.value)} /></label>
+      <label>到达时间<Input type="time" value={arrival} disabled={locked} onChange={(e) => setArrival(e.target.value)} /></label>
+      <label>离开时间<Input type="time" value={depart} disabled={locked} onChange={(e) => setDepart(e.target.value)} /></label>
+      <label>停留时长（分钟）<Input type="number" min="0" value={stay} disabled={locked} onChange={(e) => setStay(e.target.value)} placeholder="未安排" /></label>
+      <label>费用（元）<Input type="number" min="0" value={cost} disabled={locked} onChange={(e) => setCost(e.target.value)} placeholder="待核实" /></label>
+      <label>场馆步行（米）<Input type="number" min="0" value={walk} disabled={locked} onChange={(e) => setWalk(e.target.value)} placeholder="待核实" /></label>
+      <label className="check-field"><input type="checkbox" checked={mustVisit} disabled={locked} onChange={(e) => setMustVisit(e.target.checked)} />设为必去</label>
+      <label>开放时间开始<Input type="time" value={openingStart} disabled={locked} onChange={(e) => setOpeningStart(e.target.value)} /></label>
+      <label>开放时间结束<Input type="time" value={openingEnd} disabled={locked} onChange={(e) => setOpeningEnd(e.target.value)} /></label>
+    </div>
+    <BookingLinks doc={doc} visitId={visit.id} />
+    <div className="edit-status">
+      {locked
+        ? <span className="protection-tag"><Lock aria-hidden="true" /><b>已锁</b></span>
+        : <span className={`state-chip state-${placeFresh(source, dayDate) && !source?.estimated ? 'ok' : 'unknown'}`}>{placeFresh(source, dayDate) && !source?.estimated ? '已核' : '待核'}</span>}
+      <span className="edit-status-note">{placeSourceLabel(source)} · {placeFreshness(source, dayDate)}</span>
+    </div>
+    <footer><Button variant="outline" onClick={onClose}>取消</Button><Button onClick={save} disabled={locked}><Check data-icon="inline-start" />保存</Button></footer></NativeDialog>;
+}
+
+function ConstraintsForm({ doc, onClose, onSave }: { doc: TripDocument; onClose: () => void; onSave: (changes: PlanChange[]) => void }) {
+  const [transfers, setTransfers] = useState(doc.request.maxTransfers?.toString() ?? '');
+  const [requiredPlaces, setRequiredPlaces] = useState(doc.request.mustVisit.join('，'));
+  const [maxWalk, setMaxWalk] = useState(doc.request.maxWalkMeters?.toString() ?? ''); const [budget, setBudget] = useState(doc.request.totalBudgetMinor == null ? '' : String(doc.request.totalBudgetMinor / 100)); const [dailyStart, setDailyStart] = useState(doc.request.dailyStart); const [dailyEnd, setDailyEnd] = useState(doc.request.dailyEnd); const [people, setPeople] = useState(String(doc.request.people));
+  return <><div className="form-grid">
+      <label>最多步行（米）<Input data-initial-focus type="number" min="0" value={maxWalk} onChange={(e) => setMaxWalk(e.target.value)} /></label>
+      <label>总预算（元）<Input type="number" min="0" value={budget} onChange={(e) => setBudget(e.target.value)} /></label>
+      <label>每日最多换乘次数<Input type="number" min="0" value={transfers} onChange={(e) => setTransfers(e.target.value)} /></label>
+      <label>必去地点<Input value={requiredPlaces} onChange={(e) => setRequiredPlaces(e.target.value)} placeholder="用逗号分开；清空可取消整体要求" /></label>
+      <label>同行人数<Input type="number" min="1" max="100" value={people} onChange={(e) => setPeople(e.target.value)} /></label>
+      <label>每日开始时间<Input type="time" value={dailyStart} onChange={(e) => setDailyStart(e.target.value)} /></label>
+      <label>每日结束时间<Input type="time" value={dailyEnd} onChange={(e) => setDailyEnd(e.target.value)} /></label>
+    </div><footer><Button variant="outline" onClick={onClose}>取消</Button><Button onClick={() => onSave([{ kind: 'setConstraints', request: { maxWalkMeters: maxWalk ? Number(maxWalk) : null, totalBudgetMinor: budget ? Math.round(Number(budget) * 100) : null, maxTransfers: transfers ? Number(transfers) : null, mustVisit: requiredPlaces.split(/[，,、\n]/).map(v=>v.trim()).filter(Boolean), dailyStart, dailyEnd, people: Number(people) } }])}><Check data-icon="inline-start" />保存约束</Button></footer></>;
+}

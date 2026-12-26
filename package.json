@@ -1,0 +1,35 @@
+{
+  "name": "morrow-web",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.25.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "web:dev": "node scripts/dev-web.mjs",
+    "web:build": "pnpm --filter @morrow/web build",
+    "web:start": "node scripts/start-web.mjs",
+    "web:trial": "node scripts/try-family.mjs",
+    "web:build:demo": "pnpm --filter @morrow/web exec vite build --mode demo --base=/morrow-web/ --outDir dist-demo",
+    "web:demo": "node scripts/serve-demo.mjs",
+    "web:e2e:demo": "playwright test --config playwright.demo.config.ts",
+    "web:cases": "vitest run packages/web-core/test/alpha-cases.test.ts --reporter=verbose",
+    "web:test": "vitest run && node --import ./scripts/no-external-network.mjs --experimental-strip-types --test services/planner-api/test/*.test.mjs",
+    "web:typecheck": "tsc --noEmit -p tsconfig.web.json",
+    "web:e2e": "playwright test",
+    "web:eval": "node scripts/web-eval.ts",
+    "web:check": "pnpm web:typecheck && pnpm web:test && pnpm web:build"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "vitest": "5.1.0",
+    "@playwright/test": "1.65.0",
+    "fake-indexeddb": "^6.2.4"
+  },
+  "version": "0.1.0-alpha",
+  "license": "MIT"
+}

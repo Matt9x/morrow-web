@@ -1,0 +1,127 @@
+@import './fonts/fonts.css';
+@import './rail.css';
+@import './film.css';
+@import './island.css';
+
+.edition-picker, .edition-picker button, .cover-board, .cover-pin, .scene-arrows, .frame-readout, .film-caption button, .rail-billet, .island-caption {
+  display: flex; align-items: center; gap: 8px;
+}
+.edition-picker { gap: 2px; margin-inline: auto; position: absolute; left: 50%; translate: -50% 0; }
+.edition-picker button { padding: 7px 13px; background: transparent; border: 0; color: var(--secondary-ink); font-size: 13px; font-weight: 500; cursor: pointer; border-radius: 6px; }
+.edition-picker button[aria-pressed="true"] { color: var(--paper); background: var(--forest); }
+.edition-picker button:not([aria-pressed=true]):hover { background: var(--surface); }
+.edition-picker button svg { stroke-width: 1.8; }
+.app-shell:not([data-edition="classic"]) {
+  background: var(--canvas); color: var(--ink); isolation: isolate;
+  & ::selection { background: var(--forest-soft); color: var(--forest-hover); }
+  & .edition-cover, & .rail-print, & .stop-focus, & .film-stage button, & .island-stage button { cursor: pointer; }
+  & .first-run-kicker, & .first-run-lede, & .first-run-example p, & .first-run-scenario small { display: none; }
+  & .first-run-actions { margin-top: 32px; }
+  & .first-run-copy { position: relative; z-index: 1; }
+  & .first-run-example { border: 0; margin-top: 4px; }
+  & .first-run-example [data-slot=button] { padding-inline: 0; }
+  & .first-run-scenario { padding-block: 12px; }
+  & .edition-cover { position: relative; align-self: stretch; min-height: 360px; }
+  & .cover-image { position: absolute; inset: 0; pointer-events: none; }
+  & .cover-board { position: absolute; font-size: 15px; font-family: var(--font-mono); bottom: 6%; right: 6%; }
+  & .trip-intro h1.long-city { font-size: clamp(22px, 3vw, 42px); }
+  & .trip-intro-main, & .trip-intro-status, & .trip-meta span, & .view-switch, & .visit-card { min-width: 0; }
+  & .day-tab strong { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  & .day-tab[aria-pressed=true] { box-shadow: none; }
+  & .route-total { display: flex; align-items: baseline; gap: 6px; font-size: 12px; float: right; }
+  & .route-total span:first-child { font-family: var(--edition-display); font-size: 32px; line-height: 1; }
+  & .route-summary { min-height: 42px; }
+  & .route-summary > div { justify-content: flex-start; }
+  & .route-leg { position: relative; }
+  & .route-leg-source { margin-top: 0; font-size: 11px; }
+  & .visit-list [data-focus="dimmed"] { opacity: .9; }
+  & .day-facts { font-family: var(--font-sans); }
+  & .visit-bottomline { gap: 4px 10px; }
+  & .visit-actions { max-width: 100%; flex-wrap: wrap; }
+  & .visit-item .visit-anchor { display: none; }
+  & .lock-toggle[aria-pressed=true] { color: var(--forest); }
+  & .trip-intro-status { z-index: 3; }
+  & .trip-menu { z-index: 7; }
+  & .day-no { font: var(--edition-weight) 28px/1 var(--edition-display); }
+  & .place-search { margin-top: 16px; }
+  & .stop-focus { color: inherit; text-align: left; overflow-wrap: anywhere; max-width: 100%; }
+  & .stop-focus:focus-visible, & .stop-focus:hover { text-decoration: underline; text-underline-offset: 4px; }
+  & .chat-view { min-height: 395px; }
+  & .map-pane, & .route-section, & .chat-view { clear: both; }
+  & .map-canvas { min-height: 200px; }
+  & .workspace-footer { padding-top: 24px; }
+  & .trip-meta > span { gap: 5px; }
+  & .visit-list.is-entering .visit-card { animation: none; opacity: 1; }
+  & .day-tabs { scrollbar-width: thin; }
+}
+@media (min-width: 761px) and (max-width: 1150px) {
+  .app-shell .topbar-inner { gap: 10px; }
+  .app-shell .topbar .crumb-label, .app-shell .topbar .undo-label, .app-shell .topbar .connection-trigger span { display: none; }
+  .app-shell .trip-switcher { padding-left: 6px; }
+  .app-shell .trip-switcher .trip-switch-button { max-width: 128px; }
+  .app-shell .edition-picker button { padding: 8px; gap: 5px; }
+}
+@media (min-width: 761px) and (max-width: 940px) {
+  .app-shell .edition-picker button span, .app-shell .brand-en { display: none; }
+  .app-shell .topbar-inner .edition-picker button { padding: 10px 12px; }
+}
+@media (max-width: 760px) {
+  .app-shell .topbar-inner { flex-wrap: wrap; align-content: center; row-gap: 0; padding-block: 5px 6px; }
+  .app-shell .edition-picker { order: 9; width: 100%; position: static; translate: none; justify-content: space-between; margin-top: 3px; }
+  .app-shell .edition-picker button { justify-content: center; flex: 1; font-size: 12px; padding: 6px 3px; gap: 4px; }
+  .app-shell .edition-picker svg.lucide { width: 14px; height: 14px; }
+
+  .app-shell .topbar .trip-switcher { flex: 1; }
+  .app-shell .topbar .trip-menu { top: 50px; }
+  .app-shell:not([data-edition="classic"]) {
+    & .first-run { gap: 12px; padding-top: 4px; }
+    & .edition-cover { min-height: 218px; order: -1; }
+    & .first-run-copy { max-width: none; }
+    & .first-run h1 { font-size: clamp(32px, 9vw, 58px); }
+    & .first-run-actions { margin-top: 16px; }
+    & .first-run-scenarios { margin-top: 20px; }
+    & .first-run-example { margin-top: 4px; }
+    & .trip-workspace { padding-bottom: calc(84px + env(safe-area-inset-bottom)); }
+    & .workspace:is(.mobile-ai, .mobile-map) :is(.island-stage,.film-stage) { display: none; }
+    & .workspace.mobile-ai .chat-view { min-height: 350px; height: calc(100dvh - 316px - env(safe-area-inset-bottom)); }
+    & .trip-intro-status { gap: 6px; }
+    & .trip-intro-status > [data-slot=badge] { white-space: normal; }
+    & .visit-card { overflow-wrap: anywhere; }
+    & .visit-actions [data-slot=button] { width: 33px; }
+    & .day-facts > div { padding-inline: 6px; }
+    & .day-facts dd { font-size: 12px; }
+    & .day-tab { min-width: 78px; }
+    & .workspace-footer { padding-top: 16px; }
+    & .export-actions { flex-wrap: wrap; }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .app-shell[data-edition] *, .app-shell[data-edition] *::before, .app-shell[data-edition] *::after {
+    animation: none !important; transition: none !important; scroll-behavior: auto !important;
+  }
+}
+
+.app-shell:not([data-edition=classic]) {
+  & .visit-card h3 { overflow-wrap:anywhere; }
+  & .trip-switcher .trip-switch-button { max-width:clamp(104px, 10vw, 148px); }
+  & .visit-card.just-lock .protection-tag { animation:stamp-ink .48s var(--ease-out); }
+  & .route-leg-list { clear:both; }
+  & .topbar .edition-picker button:active { transform:translateY(1px); }
+  & .visit-item[data-diff="change"] .visit-card { border:1px dashed var(--forest); }
+  & .trip-intro-status [data-slot=button], & .issue-capsule { white-space:nowrap; }
+  & [data-arrived=true].workspace-footer { animation:slide-footer .5s var(--ease-out) both; }
+}
+@keyframes slide-footer { from { translate:0 8px; opacity:.6; } }
+@media(max-width:760px) {
+  .app-shell:not([data-edition=classic]) {
+    & .itinerary-pane .pane-heading { gap:6px; flex-wrap:wrap; }
+    & .itinerary-pane .pane-heading > div { display:block; }
+    & .itinerary-pane .pane-heading > div > p { display:none; }
+    & .itinerary-pane .preview-flag, & .itinerary-pane .pane-heading h2 { flex:none; white-space:nowrap; }
+    & .itinerary-pane .add-stop-button { margin-left:auto; }
+    & .side-head .side-caption { max-width:100%; }
+    & .issue-locator { max-height:55dvh; overflow:auto; }
+    & .day-facts dd { font-size:12px; overflow-wrap:anywhere; }
+    & .execution { font-size:11px; }
+  }
+}

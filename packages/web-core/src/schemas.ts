@@ -1,0 +1,107 @@
+import { z } from 'zod';
+import { validateTripSnapshot } from '@morrow/domain';
+import type { TripSnapshot } from '@morrow/domain';
+import { readProtection } from './protection.ts';
+
+const nonempty = z.string().trim().min(1);
+const money = z.number().int().safe().nonnegative().nullable();
+const protectionReason = z.enum(['booking', 'transit', 'appointment', 'completed', 'manual']);
+const protectionRecord = z.object({ locked: z.boolean(), reason: protectionReason.optional() }).strict();
+const legacyProtection = z.enum(['fixed', 'completed']);
+const localDateTime = z.string().regex(/^\d{4}-\d{2}-\d{2}T([01]\d|2[0-3]):[0-5]\d$/)
+  .refine((value) => z.iso.date().safeParse(value.slice(0, 10)).success);
+/** Accepts the canonical record and the v1 string form, always emitting the canonical record. */
+export const ProtectionSchema = z.union([protectionRecord, legacyProtection]).transform((value) => readProtection(value)!);
+const protection = ProtectionSchema;
+const bufferMinutes = z.number().int().min(0).max(1440);
+const fact = z.object({ provenance: z.enum(['AMAP', 'USER', 'SYNTHETIC']), retrievedAt: z.string().nullable(),
+  expiresAt: z.string().nullable(), applicableDate: z.string().nullable(), estimated: z.boolean() });
+export const TripRequestSchema = z.object({ city: nonempty, startDate: z.iso.date(), dayCount: z.number().int().min(1).max(7),
+  people: z.number().int().min(1).max(100), hotel: z.string().nullable(), hotelCostMinor: money, totalBudgetMinor: money,
+  dailyStart: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/), dailyEnd: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+  maxWalkMeters: z.number().int().nonnegative().nullable(), maxTransfers: z.number().int().nonnegative().nullable(),
+  mustVisit: z.array(nonempty), preferences: z.array(z.string()), naturalLanguage: z.string() }).strict();
+export const PlaceCandidateSchema = z.object({ id: nonempty, name: nonempty,
+  coordinate: z.object({ latitude: z.number().min(-90).max(90), longitude: z.number().min(-180).max(180), crs: z.literal('GCJ-02') }).nullable(),
+  address: z.string().nullable(), adcode: z.string().nullable(), citycode: z.string().regex(/^\d{2,6}$/).optional(), ...fact.shape }).strict();
+export const RouteFactSchema = z.object({ fromPlaceId: nonempty, toPlaceId: nonempty, mode: z.enum(['walk', 'transit', 'drive', 'unknown']),
+  departureTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
+  distanceMeters: z.number().int().nonnegative().nullable(), durationMinutes: z.number().int().nonnegative().nullable(),
+  walkingMeters: z.number().int().nonnegative().nullable(), transfers: z.number().int().nonnegative().nullable(), fareMinor: money,
+  segments: z.array(z.object({ mode: z.enum(['walk', 'bus', 'subway', 'unknown']), name: nonempty,
+    distanceMeters: z.number().int().nonnegative().nullable(), durationMinutes: z.number().int().nonnegative().nullable() }).strict()).optional(),
+  ...fact.shape }).strict();
+export const VisitDetailsSchema = z.object({ mustVisit: z.boolean(), protection: protection.optional(), bufferBeforeMinutes: bufferMinutes.optional(), costMinor: money,
+  internalWalkMeters: z.number().int().nonnegative().nullable(),
+  booking: z.object({ category: z.enum(['lodging', 'transit', 'activity', 'other']),
+    confirmedAt: localDateTime.nullable(),
+    trainCode: z.string().max(40).nullable(), remark: z.string().max(1000).nullable() }).strict().optional(),
+  openingWindow: z.object({ start: z.string(), end: z.string() }).nullable() }).strict();
+const changeSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('replaceVisit'), visitId: nonempty, place: PlaceCandidateSchema, title: nonempty,
+    timing: z.object({ arrival: z.string(), depart: z.string() }).nullable(), minimumStayMinutes: z.number().int().nonnegative().nullable(),
+    costMinor: money, internalWalkMeters: z.number().int().nonnegative().nullable().optional(), openingWindow: VisitDetailsSchema.shape.openingWindow.optional() }).strict(),
+  z.object({ kind: z.literal('addVisit'), dayId: nonempty, atIndex: z.number().int().nonnegative().optional(), place: PlaceCandidateSchema, title: nonempty,
+    timing: z.object({ arrival: z.string(), depart: z.string() }).nullable(), minimumStayMinutes: z.number().int().nonnegative().nullable(), costMinor: money,
+    mustVisit: z.boolean().optional(), internalWalkMeters: z.number().int().nonnegative().nullable().optional(),
+    openingWindow: z.object({ start: z.string(), end: z.string() }).nullable().optional() }).strict(),
+  z.object({ kind: z.literal('updateVisit'), visitId: nonempty, title: nonempty.optional(), protection: protection.nullable().optional(), bufferBeforeMinutes: bufferMinutes.optional(), timing: z.object({ arrival: z.string(), depart: z.string() }).nullable().optional(),
+    minimumStayMinutes: z.number().int().nonnegative().nullable().optional(), costMinor: money.optional(), mustVisit: z.boolean().optional(),
+    internalWalkMeters: z.number().int().nonnegative().nullable().optional(), openingWindow: z.object({ start: z.string(), end: z.string() }).nullable().optional(),
+    booking: VisitDetailsSchema.shape.booking }).strict(),
+  z.object({ kind: z.literal('removeVisit'), visitId: nonempty }).strict(),
+  z.object({ kind: z.literal('moveVisit'), visitId: nonempty, targetDayId: nonempty, atIndex: z.number().int().nonnegative().optional() }).strict(),
+  z.object({ kind: z.literal('setConstraints'), request: TripRequestSchema.partial() }).strict(),
+  z.object({ kind: z.literal('setAnchor'), dayId: nonempty, anchor: PlaceCandidateSchema.nullable(), endAnchor: PlaceCandidateSchema.nullable().optional() }).strict(),
+  z.object({ kind: z.literal('replaceDayRoutes'), dayId: nonempty, legs: z.array(RouteFactSchema) }).strict(),
+]);
+const commonDocumentShape = { schemaVersion: z.literal(1), id: nonempty, revision: z.number().int().nonnegative(), updatedAt: z.string(),
+  confirmedDecisions: z.array(z.string()), core: z.unknown(), request: TripRequestSchema,
+  dayDetails: z.record(z.string(), z.object({ anchor: PlaceCandidateSchema.nullable(), endAnchor: PlaceCandidateSchema.nullable().optional(), legs: z.array(RouteFactSchema) }).strict()),
+  visitDetails: z.record(z.string(), VisitDetailsSchema), placeDetails: z.record(z.string(), PlaceCandidateSchema).default({}), facts: z.array(RouteFactSchema),
+  events: z.array(z.object({ kind: z.enum(['travel', 'stay', 'buffer']), start: z.string(), end: z.string(), visitId: z.string().nullable() }).strict()) };
+const coreSnapshotSchema = z.custom<TripSnapshot>((value) => {
+  try {
+    if (!value || typeof value !== 'object' || !('trip' in value) || !value.trip || typeof value.trip !== 'object' || !('creatorId' in value.trip)) return false;
+    validateTripSnapshot(value, { actorId: String(value.trip.creatorId), operationLedger: [], currencyDefinitions: [{ code: 'CNY', minorUnitExponent: 2 }] });
+    return true;
+  } catch { return false; }
+});
+export const TripDocumentSchema = z.object({ ...commonDocumentShape, core: coreSnapshotSchema }).strict().superRefine((document, context) => {
+  const placeIds = new Set(document.core.places.map((place) => place.id));
+  for (const [key, candidate] of Object.entries(document.placeDetails)) {
+    if (key !== candidate.id || !placeIds.has(key)) context.addIssue({ code: 'custom', path: ['placeDetails', key], message: 'Place candidate must match a core place ID.' });
+  }
+});
+const backupCoreSchema = z.object({
+  trip: z.object({ id: nonempty, title: nonempty, budget: z.object({ amountMinor: z.number().int().safe(), currency: nonempty, minorUnitExponent: z.number().int().nonnegative() }).strict().nullable() }).strict(),
+  days: z.array(z.object({ id: nonempty, date: z.iso.date(), visitIds: z.array(nonempty) }).strict()),
+  places: z.array(z.object({ id: nonempty, name: nonempty,
+    coordinate: z.object({ latitude: z.number().min(-90).max(90), longitude: z.number().min(-180).max(180), crs: z.enum(['WGS84', 'GCJ-02', 'BD-09']) }).strict().nullable(),
+    timeZone: nonempty }).strict()),
+  visits: z.array(z.object({ id: nonempty, dayId: nonempty, placeId: nonempty, title: nonempty,
+    timing: z.object({ arrival: z.string(), depart: z.string() }).strict().nullable(), minimumStayMinutes: z.number().int().nonnegative().nullable() }).strict()),
+}).strict().superRefine((core, context) => {
+  const days = new Map(core.days.map((entry) => [entry.id, entry])); const places = new Set(core.places.map((entry) => entry.id));
+  const visits = new Map(core.visits.map((entry) => [entry.id, entry]));
+  if (days.size !== core.days.length || places.size !== core.places.length || visits.size !== core.visits.length) context.addIssue({ code: 'custom', message: 'Duplicate itinerary IDs.' });
+  for (const day of core.days) for (const visitId of day.visitIds) {
+    const visit = visits.get(visitId);
+    if (!visit || visit.dayId !== day.id) context.addIssue({ code: 'custom', message: 'Invalid day-to-visit reference.' });
+  }
+  const orderedVisits = core.days.flatMap(day => day.visitIds);
+  const ordered = new Set(orderedVisits);
+  if (ordered.size !== orderedVisits.length) context.addIssue({ code: 'custom', message: 'Duplicate scheduled visit.' });
+  for (const visit of core.visits) if (!days.has(visit.dayId) || !places.has(visit.placeId) || !ordered.has(visit.id))
+    context.addIssue({ code: 'custom', message: 'Invalid visit reference.' });
+});
+const backupDocumentSchema = z.object({ ...commonDocumentShape, core: backupCoreSchema }).strict().superRefine((document, context) => {
+  const placeIds = new Set(document.core.places.map((place) => place.id));
+  for (const [key, candidate] of Object.entries(document.placeDetails)) {
+    if (key !== candidate.id || !placeIds.has(key)) context.addIssue({ code: 'custom', path: ['placeDetails', key], message: 'Place candidate must match a backup place ID.' });
+  }
+});
+export const ProposalSchema = z.object({ id: nonempty, baseRevision: z.number().int().nonnegative(), createdAt: z.string(), expiresAt: z.string(),
+  summary: z.string(), changes: z.array(changeSchema), sources: z.array(RouteFactSchema),
+  validation: z.object({ status: z.enum(['FEASIBLE', 'DRAFT', 'CONFLICT']), findings: z.array(z.object({ code: z.string(), severity: z.enum(['FAIL', 'UNKNOWN']), message: z.string(), entityId: z.string().nullable() })) }) }).strict();
+export const BackupSchema = z.object({ format: z.literal('morrow-trip-backup'), version: z.literal(1), document: backupDocumentSchema }).strict();

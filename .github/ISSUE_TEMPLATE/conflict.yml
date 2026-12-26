@@ -1,0 +1,33 @@
+name: 行程冲突案例
+description: 提交一份能复现的精简行程与变化
+title: "[行程冲突] "
+body:
+  - type: textarea
+    id: original
+    attributes:
+      label: 原行程和固定安排
+      description: 使用虚构地点或公开景点。写明时区、活动起止、已订时间、最低停留与交通/进站余量。省略姓名、住址、票据和密钥。
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: 临时变化
+      description: 说明新增要求、可放弃的偏好与已经确认的底线。
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: 实际结果与预期结果
+      description: 标出违反的条件、额外改动或应标待核实的事实；有多种可行解时列出任何一种。
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本与运行方式
+      placeholder: 例如 v0.1.0-alpha，静态回放或自托管；浏览器版本
+    validations:
+      required: true
+

@@ -1,0 +1,17 @@
+**/node_modules
+**/.pnpm-store
+**/.cache
+**/dist
+.git
+.agents
+work
+outputs
+reference
+.env
+.env.*
+!.env.example
+**/*.db
+**/*.keystore
+**/*.jks
+test-results
+playwright-report

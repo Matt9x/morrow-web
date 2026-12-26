@@ -1,0 +1,122 @@
+/* The camera and the itinerary share the day. The secondary panel never covers the lake. */
+.app-shell[data-edition=island] {
+  & .edition-menu { margin-left:auto; position:relative; color:var(--secondary-ink); }
+  & .edition-menu + .top-actions { margin-left:0; }
+  & .edition-menu summary { display:flex; align-items:center; gap:7px; padding:9px 10px; cursor:pointer; font-weight:600; }
+  & .edition-menu .edition-picker { position:absolute; top:100%; width:max-content; right:0; left:auto; translate:0; background:var(--paper); box-shadow:var(--panel-shadow); }
+  & .edition-menu:not([open]) .edition-picker { display:none; }
+  & .lake-cover { aspect-ratio:1.12; overflow:visible; }
+  & .lake-cover .cover-board { z-index:2; right:8%; bottom:5%; padding:13px 20px; rotate:4deg; color:var(--ink); cursor:pointer; white-space:nowrap; }
+  & .city-picker { position:absolute; z-index:2; display:flex; bottom:5%; left:8%; align-items:center; border-radius:26px; background:#ffffffad; padding:4px; box-shadow:var(--floating-shadow); }
+  & .city-picker button { padding:9px clamp(8px,1vw,16px); white-space:nowrap; font-size:15px; border:0; border-radius:22px; background:transparent; color:var(--ink); font-weight:700; cursor:pointer; }
+  & .city-picker button:hover { background:var(--forest-soft); }
+  & .city-picker button[aria-pressed=true] { background:var(--forest); color:var(--paper); }
+  & .lake-cover .cover-board:hover { rotate:0deg; }
+  & .lake-cover .lake-world { position:absolute; inset:0; height:100%; }
+  & .with-world { grid-template-columns:minmax(0,1.32fr) minmax(435px,1fr); column-gap:clamp(20px,3.4vw,52px); padding-top:14px; }
+  & .with-world .trip-intro h1 { font-size:clamp(36px,4vw,58px); }
+  & .with-world .trip-intro { padding-bottom:12px; }
+  & .with-world:has(.has-assistant) { grid-template-areas:'intro intro' 'dates side' 'model side' 'agenda side' 'foot foot'; }
+  & .with-world:has(.has-assistant) .workbench-side { position:sticky; top:16px; margin-top:4px; }
+  & .with-world:has(.has-assistant) .chat-view { height:clamp(426px,calc(100svh - 302px),760px); }
+  & .with-world .island-stage { min-width:0; }
+  & .with-world .island-caption { bottom:13px; left:7px; z-index:2; }
+  & .with-world .tool-orbit { bottom:10px; right:8px; z-index:3; }
+  & .with-world .more-pins { top:auto; bottom:28px; left:68%; }
+  & .with-world .island-stage.is-live { isolation:isolate; }
+  & .is-live .island-marker { animation:none; }
+  & .is-live .island-marker:not(.empty) { width:33px; height:33px; font-size:16px; border-width:2px; border-radius:50% 50% 50% 8px; }
+  & .lake-world .island-marker:not(.empty) { visibility:hidden; z-index:1; transform:translateY(0); }
+  & .lake-world .island-marker[aria-pressed=true] { transform:translateY(0) scale(1.12); }
+  & .lake-world .island-marker:hover { transform:translateY(-3px) scale(1.15); }
+  & .lake-world .island-marker.empty { left:50%; top:auto; bottom:0; translate:-50% -30%; }
+  & .lake-world .island-marker svg { width:16px; height:16px; }
+  & .world-controls { position:absolute; right:0; top:9px; display:flex; flex-direction:column; align-items:center; padding:4px; background:#ffffffb5; border-radius:28px; box-shadow:var(--floating-shadow); }
+  & .world-controls button, & .landmark-choice button { display:grid; place-items:center; width:36px; height:36px; border-radius:50%; box-shadow:none; color:var(--ink); }
+  & .world-controls button:hover, & .world-controls button[aria-pressed=true], & .landmark-choice button:hover { background:var(--forest-soft); }
+  & .world-controls button:disabled { opacity:.35; }
+  & .world-controls svg { width:18px; height:18px; stroke-width:2; }
+  & .landmark-choice, & .world-diff, & .world-fallback { position:absolute; top:8px; left:4px; z-index:2; display:flex; align-items:center; max-width:calc(100% - 60px); border-radius:22px; font-size:13px; background:var(--paper); box-shadow:var(--floating-shadow); }
+  & .landmark-choice { top:auto; bottom:71px; padding:4px; }
+  & .landmark-choice button:first-child { display:flex; gap:4px; width:auto; padding-inline:10px; border-radius:22px; font-weight:600; }
+  & .world-diff, & .world-fallback { gap:8px; padding:9px 15px; background:#cdfff3; color:#114945; font-weight:600; }
+  & .world-fallback { top:auto; bottom:57px; background:var(--paper); color:var(--secondary-ink); }
+  & .world-diff i { flex:none; width:9px; height:9px; border:1px dashed #137e83; border-radius:50%; background:#80eee4; }
+  & .world-diff { max-height:70px; overflow:auto; }
+  & [data-city=shanghai] :is(.cover-image, .island-art) { background-image:url('./assets/shanghai.webp'); }
+  & [data-city=chongqing] :is(.cover-image, .island-art) { background-image:url('./assets/chongqing.webp'); }
+  & [data-city=guangzhou] :is(.cover-image, .island-art) { background-image:url('./assets/guangzhou.webp'); }
+  & [data-city=chengdu] :is(.cover-image, .island-art) { background-image:url('./assets/chengdu.webp'); }
+  & [data-city=suzhou] :is(.cover-image, .island-art) { background-image:url('./assets/suzhou.webp'); }
+  & .world-loading { pointer-events:none; opacity:.46; }
+  & .lake-world[data-state=loading] button { visibility:hidden; }
+}
+.lake-world { position:relative; height:clamp(440px,min(46vw,60svh),665px); width:100%; isolation:isolate; }
+.lake-world canvas { touch-action:none; cursor:grab; outline:none; }
+.lake-world canvas:active { cursor:grabbing; }
+.islet-shadow { position:absolute; z-index:-1; width:68%; height:23%; border-radius:100%; background:radial-gradient(ellipse closest-side,#34228959,transparent); left:16%; bottom:0; pointer-events:none; }
+.lake-world[data-phase=night] .islet-shadow { background:radial-gradient(ellipse closest-side,#2b267a77,transparent); }
+@media(min-width:761px) and (max-width:1010px) {
+  .app-shell[data-edition=island] .lake-cover .cover-board { right:1%; padding:11px 12px; font-size:13px; }
+  .app-shell[data-edition=island] .city-picker { left:1%; }
+  .app-shell[data-edition=island] .city-picker button { padding:8px 7px; font-size:13px; }
+  .app-shell[data-edition=island] .with-world { grid-template-columns:minmax(0,1.12fr) minmax(345px,1fr); column-gap:16px; }
+  .lake-world { height:420px; }
+}
+@media(max-width:760px) {
+  .app-shell[data-edition=island] {
+    & .edition-menu summary span { display:none; }
+    & .edition-menu .edition-picker { position:fixed; right:10px; top:52px; }
+    & .edition-menu summary { padding:8px; }
+    & .with-world:has(.has-assistant) .workbench-side { position:static; }
+    & .with-world .trip-intro { padding-bottom:6px; }
+    & .with-world .trip-intro h1 { font-size:34px; }
+    & .with-world .day-tabs { padding-block:7px; }
+    & .with-world .day-tab { min-height:52px; }
+    & .with-world .day-no { font-size:23px; }
+    & .with-world .lake-world { height:clamp(312px,94vw,450px); }
+    & .with-world .island-caption { left:0; bottom:0; }
+    & .with-world .tool-orbit { bottom:0; right:0; }
+    & .world-controls { right:-5px; padding:3px; top:1px; }
+    & .world-controls button { width:30px; height:33px; }
+    & .world-controls svg { width:16px; height:16px; }
+    & .is-live .island-marker:not(.empty) { width:29px; height:29px; font-size:13px; }
+    & .lake-cover { max-height:340px; }
+    & .lake-cover .cover-board { padding:8px 10px; font-size:12px; right:2%; bottom:0; }
+    & .city-picker { bottom:0; left:2%; padding:3px; }
+    & .city-picker button { padding:8px clamp(5px,calc(6vw - 16px),10px); font-size:13px; }
+    & .lake-cover .cover-board { gap:5px; padding-inline:10px; }
+    & .lake-cover .cover-board svg { width:17px; height:17px; }
+    & .with-world:has(.has-assistant) .chat-view { height:calc(100svh - 287px); min-height:360px; }
+  }
+}
+
+@media(max-width:420px) {
+  .app-shell[data-edition=island] .lake-cover .cover-board { padding-inline:9px; gap:4px; }
+  .app-shell[data-edition=island] .city-picker button { padding-inline:clamp(4px,calc(8vw - 22px),9px); }
+  .app-shell[data-edition=island] .lake-cover .cover-board svg:first-child { display:none; }
+}
+@media(max-width:355px) {
+  .app-shell[data-edition=island] .city-picker button { padding-inline:4px; font-size:12px; }
+  .app-shell[data-edition=island] .lake-cover .cover-board { padding-inline:7px; }
+  .app-shell[data-edition=island] .lake-cover .cover-board svg { display:none; }
+}
+@media (max-width:545px), (min-width:761px) and (max-width:930px) {
+  .app-shell[data-edition=island] .lake-cover .cover-water,
+  .app-shell[data-edition=island] .lake-cover .cover-board svg:first-child { display:none; }
+  .app-shell[data-edition=island] .lake-cover .cover-board { gap:3px; padding-inline:8px; }
+}
+@media (min-width:1011px) and (max-width:1170px) {
+  .app-shell[data-edition=island] .lake-cover .cover-board { right:2%; }
+  .app-shell[data-edition=island] .city-picker { left:2%; }
+}
+.app-shell[data-edition=island] .first-run:has(.lake-cover) {
+  & h1 { font-size:clamp(36px,5.16vw,76px); }
+  & h1 span { white-space:nowrap; }
+}
+@media(min-width:761px) {
+  .app-shell[data-edition=island] .first-run:has(.lake-cover) { grid-template-columns:minmax(0, .85fr) minmax(0, 1.45fr); }
+}
+@media(max-width:760px) {
+  .app-shell[data-edition=island] .first-run:has(.lake-cover) h1 { font-size:clamp(34px,9vw,48px); }
+}

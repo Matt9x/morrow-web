@@ -1,0 +1,5 @@
+import { defineConfig } from 'vitest/config';
+export default defineConfig({ envDir: false, test: {
+  include: ['packages/web-core/test/**/*.test.ts', 'packages/web-store/test/**/*.test.ts', 'services/planner-api/test/**/*.test.ts', 'apps/web/src/**/*.test.ts', 'apps/web/src/**/*.test.tsx'],
+  environment: 'node', testTimeout: 15000, pool: 'forks', maxWorkers: 3,
+}});

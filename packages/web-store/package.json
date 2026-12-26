@@ -1,0 +1,1 @@
+{"name":"@morrow/web-store","private":true,"type":"module","exports":"./src/index.ts","engines":{"node":">=24"},"dependencies":{"@morrow/web-core":"workspace:*"},"scripts":{"test":"vitest run"}}

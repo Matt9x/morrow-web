@@ -1,0 +1,6 @@
+export * from './types.ts';
+export { canRepairConflict } from './repair-policy.ts';
+export { PROTECTION_REASONS, canonicalProtection, isLocked, readProtection, requiresDepartureSlot } from './protection.ts';
+export { TripRequestSchema, TripDocumentSchema, ProposalSchema, BackupSchema, ProtectionSchema } from './schemas.ts';
+export { createTripDocument, validatePlan, applyChanges, applyProposal, reviewWithExceptions, protectedAnchorFindings, setStopProtection,
+  exportBackup, importBackup, exportMarkdown, createSampleTrip, restoreDocument, createId } from './web-core.ts';

@@ -1,0 +1,203 @@
+import { expect, test, type Page } from '@playwright/test';
+
+async function trip(page: Page) {
+  return page.evaluate(() => new Promise<any>((resolve, reject) => {
+    const open = indexedDB.open('morrow-web-v1');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const get = db.transaction('trips').objectStore('trips').getAll();
+      get.onsuccess = () => { db.close(); resolve(get.result[0]); };
+      get.onerror = () => reject(get.error);
+    };
+  }));
+}
+const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
+
+test.beforeEach(async ({ page, baseURL }) => {
+  await page.route('**/*', route => route.request().url().startsWith(baseURL!) ? route.continue() : route.abort());
+  await page.goto('./');
+  await button(page, '查看合成示例').click();
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('杭州行程');
+});
+
+test('static booking, linked preview, atomic apply and undo without network', async ({ page }, info) => {
+  const requests: string[] = [];
+  page.on('request', request => requests.push(new URL(request.url()).pathname));
+  const original = await trip(page);
+  await button(page, '已订？填回信息').first().click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByRole('link', { name: '高德搜索' })).toHaveAttribute('target', '_blank');
+  await expect(dialog.getByRole('link', { name: '携程酒店' })).toHaveAttribute('href', /checkin=2027-05-01/);
+  await dialog.getByLabel('费用（元）').fill('98.50');
+  await dialog.getByLabel('确认时间').fill('2027-05-01T10:00');
+  await dialog.getByLabel('私人备注').fill('回填本地验证');
+  await button(page, '保存并保护安排').click();
+  await expect(dialog).toBeHidden();
+  const booked = await trip(page);
+  expect(booked.revision).toBe(original.revision + 1);
+  const first = booked.core.days[0].visitIds[0];
+  expect(booked.visitDetails[first]).toMatchObject({ costMinor: 9850, protection: { locked: true }, booking: { remark: '回填本地验证' } });
+  await button(page, '对话').click();
+  await button(page, '下午下雨换室内').click();
+  await expect(page.locator('.stream-caret')).toBeVisible();
+  const card = page.locator('.proposal-review');
+  await expect(card).toContainText('杭州博物馆');
+  await expect(page.locator('.execution')).toContainText('0 硬冲突');
+  await card.hover();
+  await expect(page.locator('[data-diff="change"]')).toContainText('杭州博物馆');
+  await expect(page.locator('[data-diff="protected"]')).toContainText('已保护未动');
+  await button(page, '预览').click();
+  await page.mouse.move(8, 8);
+  await expect(page.locator('[data-diff="change"]')).toBeVisible();
+  expect(await trip(page)).toEqual(booked);
+  await page.evaluate(() => { window.scrollTo(0, 0); return document.fonts.ready; });
+  await page.screenshot({ path: info.outputPath('diff.png'), animations: 'disabled' });
+  await button(page, '连接设置').click();
+  await expect(dialog.getByText('仅保存在当前浏览器 localStorage，不上传任何服务器')).toBeVisible();
+  await page.mouse.move(8, 8);
+  await page.screenshot({ path: info.outputPath('connections.png'), animations: 'disabled' });
+  await page.keyboard.press('Escape');
+  await button(page, '路线').click();
+  await expect(page.locator('.proposal-review')).toBeHidden();
+  await button(page, '打开对话').click();
+  await button(page, '确认应用').click();
+  await expect(card).toBeHidden();
+  const after = await trip(page);
+  expect(after.revision).toBe(booked.revision + 1);
+  expect(after.visitDetails[first]).toEqual(booked.visitDetails[first]);
+  expect(after.core.visits[1].title).toBe('杭州博物馆');
+  await button(page, '撤销上一项修改').click();
+  await expect(page.locator('.visit-list')).toContainText('西湖文化广场');
+  await page.reload();
+  await button(page, '查看预订').click();
+  await expect(dialog.getByLabel('私人备注')).toHaveValue('回填本地验证');
+  expect(requests.filter(path => !path.startsWith('/morrow-web/') || path.includes('/api/'))).toEqual([]);
+});
+
+test('mobile navigation stays fixed, cancel is inert, added stop previews before apply', async ({ page }, info) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const mobile = page.getByRole('navigation', { name: '手机视图' });
+  await expect(mobile.getByRole('button')).toHaveText(['行程', '路线', '对话']);
+  const original = await trip(page);
+  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+  expect((await mobile.boundingBox())!.y).toBeGreaterThan(760);
+  await button(page, '对话').click();
+  await button(page, '下午下雨换室内').click();
+  await button(page, '停止').click();
+  await expect(page.locator('.proposal-review')).toHaveCount(0);
+  await button(page, '查顺路晚饭').click();
+  await button(page, '预览').click();
+  await expect(page.locator('[data-diff="new"]')).toContainText('晚餐');
+  expect(await trip(page)).toEqual(original);
+  await button(page, '对话').click();
+  await expect(page.locator('.proposal-review')).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await page.screenshot({ path: info.outputPath('mobile.png'), animations: 'disabled' });
+  await button(page, '确认应用').click();
+  await button(page, '行程').click();
+  await expect(page.locator('.visit-list')).toContainText('晚餐');
+});
+
+test('BYOK model uses actual browser SDK against a streamed fixture, handles errors and clears locally', async ({ page }) => {
+  const original = await trip(page);
+  const dialog = page.getByRole('dialog');
+  await button(page, '连接设置').click();
+  await dialog.getByLabel('OpenAI 兼容 Base URL').fill('https://model.example.test/v1');
+  await dialog.getByLabel('OpenAI 兼容 Model').fill('test-model');
+  await dialog.getByLabel('OpenAI 兼容 API Key').fill('model-fixture');
+  let calls = 0;
+  await page.route('https://model.example.test/v1/chat/completions', async route => {
+    calls++;
+    const request = route.request().postDataJSON();
+    expect(request.model).toBe('test-model');
+    if (!request.stream) return route.fulfill({ status: 401, json: { error: 'hidden-provider-detail' } });
+    const args = { summary: '改一个显示名称', changes: [{ kind: 'updateVisit', visitId: original.core.visits[0].id, title: '湖边散步' }] };
+    const events = [
+      { role: 'assistant', content: '仅修改第一站名称。' },
+      { tool_calls: [{ index: 0, id: 'call-1', type: 'function', function: { name: 'submit_plan', arguments: JSON.stringify(args) } }] },
+      {},
+    ].map((delta, i) => 'data: ' + JSON.stringify({ id: 'fixture', created: 1, model: 'test-model', object: 'chat.completion.chunk',
+      choices: [{ index: 0, delta, finish_reason: i === 2 ? 'tool_calls' : null }] }) + '\n\n');
+    return route.fulfill({ contentType: 'text/event-stream', body: events.join('') + 'data: [DONE]\n\n' });
+  });
+  await button(page, '手动测试连接').click();
+  await expect(dialog.getByRole('alert')).toContainText('鉴权失败');
+  await expect(dialog).not.toContainText('hidden-provider-detail');
+  await button(page, '保存配置').click();
+  await page.keyboard.press('Escape');
+  await page.reload();
+  await button(page, '打开对话').click();
+  await page.getByLabel('描述你想怎么安排').fill('改第一站名称');
+  await button(page, '生成调整建议').click();
+  await expect(page.locator('.proposal-review')).toContainText('湖边散步');
+  await expect(page.locator('.answer')).toContainText('仅修改第一站名称');
+  expect(calls).toBe(2);
+  expect(await trip(page)).toEqual(original);
+  await button(page, '连接设置').click();
+  await button(page, '清空本地密钥').click();
+  await page.keyboard.press('Escape');
+  await expect(page.getByText('本地演示')).toBeVisible();
+  expect(await page.evaluate(() => localStorage.getItem('morrow.connections.v1'))).toBeNull();
+});
+
+test('direct AMap fixture survives reload and returns time-bound legs without a gateway', async ({ page }) => {
+  await page.locator('.trip-switch-button').click();
+  await page.getByRole('menuitem', { name: '新建行程' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('城市', { exact: true }).fill('杭州');
+  await dialog.getByLabel('出发日期').fill('2027-05-01');
+  await dialog.locator('.setup-core select').selectOption('1');
+  await dialog.getByLabel('同行人数').fill('1');
+  await button(page, '创建行程').click();
+  await expect(dialog).toBeHidden();
+  await button(page, '连接设置').click();
+  await dialog.getByLabel('高德 Web 服务 Key').fill('map-fixture');
+  await button(page, '保存配置').click();
+  await page.keyboard.press('Escape');
+  let legs = 0;
+  await page.route('https://restapi.amap.com/**', route => {
+    const url = new URL(route.request().url());
+    const name = url.searchParams.get('keywords');
+    if (name) {
+      const position = ['起点','公园','终点'].indexOf(name);
+      return route.fulfill({ json: { status: '1', pois: [{ id: 'poi' + position, name, citycode: '0571', location: '120.1' + position + ',30.26' }] } });
+    }
+    expect(url.pathname).toBe('/v5/direction/transit/integrated');
+    expect(url.searchParams.get('city1')).toBe('0571');
+    expect(url.searchParams.get('city2')).toBe('0571');
+    legs++;
+    return route.fulfill({ json: { status: '1', route: { transits: [{ distance: '2520', cost: { duration: '1080', transit_fee: '3.50' } }] } } });
+  });
+  for (const [name,action] of [['起点','设起点为出发地点'], ['终点','设终点为返回地点'], ['公园','添加公园到行程']]) {
+    await page.getByPlaceholder('搜索真实地点').fill(name);
+    await button(page, '搜索地点').click();
+    await button(page, action).click();
+    await expect(page.locator('.itinerary-pane')).toContainText(name);
+  }
+  await page.reload();
+  await button(page, '路线').click();
+  await button(page, '查询当日路线').click();
+  await expect(page.locator('.route-leg')).toHaveCount(2);
+  await expect(page.locator('.route-leg').first()).toContainText('18 分钟');
+  expect(legs).toBe(2);
+  await page.reload();
+  await expect(page.locator('.route-leg')).toHaveCount(2);
+});
+
+test('a stale conversation in a second tab cannot overwrite a booking', async ({ page, context }) => {
+  const other = await context.newPage();
+  await other.goto('./');
+  await button(other, '打开对话').click();
+  await button(other, '下午下雨换室内').click();
+  await expect(other.locator('.proposal-review')).toBeVisible();
+  await button(page, '已订？填回信息').nth(1).click();
+  await page.getByLabel('车次 / 交通编号').fill('G123');
+  await button(page, '保存并保护安排').click();
+  await expect(page.getByRole('dialog')).toBeHidden();
+  const saved = await trip(page);
+  await button(other, '确认应用').click();
+  await expect(other.getByRole('alert')).toContainText(/STALE_REVISION|版本/);
+  expect(await trip(other)).toEqual(saved);
+  await other.close();
+});

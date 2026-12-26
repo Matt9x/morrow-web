@@ -1,0 +1,252 @@
+import { expect, test, type Locator, type Page } from '@playwright/test';
+
+const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
+
+async function interceptExternal(page: Page, baseURL: string | undefined) {
+  expect(baseURL).toBeTruthy();
+  const localOrigin = new URL(baseURL!).origin;
+  const outside: string[] = [];
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  page.on('request', (request) => {
+    if (new URL(request.url()).origin !== localOrigin) outside.push(request.url());
+  });
+  await page.route('**/*', (route) => new URL(route.request().url()).origin === localOrigin
+    ? route.continue()
+    : route.abort());
+  return { outside, errors };
+}
+
+async function openHangzhouSample(page: Page) {
+  await page.goto('./');
+  await expect(page.locator('.app-shell[data-edition="island"]')).toBeVisible();
+  await button(page, '查看合成示例').click();
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('杭州行程');
+  const world = page.locator('.island-stage .lake-world[data-state="ready"]');
+  await expect(world).toBeVisible({ timeout: 30_000 });
+  return world;
+}
+
+async function storedTrip(page: Page): Promise<any> {
+  return page.evaluate(() => new Promise((resolve, reject) => {
+    const open = indexedDB.open('morrow-web-v1');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const request = db.transaction('trips', 'readonly').objectStore('trips').getAll();
+      request.onsuccess = () => {
+        db.close();
+        if (!request.result[0]) reject(new Error('No stored sample trip'));
+        else resolve(request.result[0]);
+      };
+      request.onerror = () => { db.close(); reject(request.error); };
+    };
+  }));
+}
+
+async function sceneNumber(world: Locator, attribute: 'data-zoom' | 'data-angle' | 'data-ghosts' | 'data-flags') {
+  return Number(await world.getAttribute(attribute));
+}
+
+test('Hangzhou island canvas responds to camera, markers, protection, reorder and manual add/remove', async ({ page, baseURL }) => {
+  test.setTimeout(45_000);
+  const runtime = await interceptExternal(page, baseURL);
+  const world = await openHangzhouSample(page);
+  const canvas = world.locator('canvas');
+  await expect(canvas).toHaveCount(1);
+  const bounds = await canvas.boundingBox();
+  expect(bounds).not.toBeNull();
+  expect(bounds!.width).toBeGreaterThan(100);
+  expect(bounds!.height).toBeGreaterThan(100);
+
+  const initialZoom = await sceneNumber(world, 'data-zoom');
+  const initialAngle = await sceneNumber(world, 'data-angle');
+  await page.mouse.move(bounds!.x + bounds!.width * 0.50, bounds!.y + bounds!.height * 0.52);
+  await page.mouse.down();
+  await page.mouse.move(bounds!.x + bounds!.width * 0.72, bounds!.y + bounds!.height * 0.56, { steps: 5 });
+  await page.mouse.up();
+  await expect.poll(() => sceneNumber(world, 'data-angle')).not.toBe(initialAngle);
+
+  await button(page, '放大浮岛').click();
+  await expect.poll(() => sceneNumber(world, 'data-zoom')).toBeGreaterThan(initialZoom);
+  await button(page, '复位视角').click();
+  await expect.poll(() => sceneNumber(world, 'data-zoom')).toBe(initialZoom);
+  await expect.poll(() => sceneNumber(world, 'data-angle')).toBe(initialAngle);
+
+  const markers = world.locator('.island-marker[data-visit]');
+  await expect(markers).toHaveCount(2);
+  const secondMarker = markers.nth(1);
+  const secondId = await secondMarker.getAttribute('data-visit');
+  expect(secondId).toBeTruthy();
+  await secondMarker.click();
+  await expect(secondMarker).toHaveAttribute('aria-pressed', 'true');
+  const protectedRow = page.locator('.visit-item[data-visit-id="' + secondId + '"]');
+  const flagsBefore = await sceneNumber(world, 'data-flags');
+  await protectedRow.locator('.lock-toggle').click();
+  await expect(protectedRow.locator('.lock-toggle')).toHaveAttribute('aria-pressed', 'true');
+  await expect.poll(() => sceneNumber(world, 'data-flags')).toBeGreaterThan(flagsBefore);
+
+  const routeBefore = await world.getAttribute('data-route');
+  const firstRow = page.locator('.visit-item').first();
+  await firstRow.getByRole('button', { name: /下移/ }).click();
+  await expect.poll(() => world.getAttribute('data-route')).not.toBe(routeBefore);
+
+  const placeInput = page.getByLabel('手动填写地点名称');
+  await placeInput.fill('手动测试站');
+  await page.locator('.place-search').getByRole('button', { name: '加入', exact: true }).click();
+  await expect(markers).toHaveCount(3);
+  const addedRow = page.locator('.visit-item[data-visit-id]').filter({ hasText: '手动测试站' });
+  page.once('dialog', (dialog) => dialog.accept());
+  await addedRow.getByRole('button', { name: '删除手动测试站', exact: true }).click();
+  await expect(markers).toHaveCount(2);
+  await expect(protectedRow.locator('.lock-toggle')).toHaveAttribute('aria-pressed', 'true');
+  expect(runtime.errors).toEqual([]);
+  expect(runtime.outside).toEqual([]);
+});
+
+test('AI route preview shows ghosts without saving, then applies while retaining a protected stop', async ({ page, baseURL }) => {
+  test.setTimeout(45_000);
+  const runtime = await interceptExternal(page, baseURL);
+  const world = await openHangzhouSample(page);
+  const marker = world.locator('.island-marker[data-visit]').first();
+  const protectedId = await marker.getAttribute('data-visit');
+  expect(protectedId).toBeTruthy();
+  const row = page.locator('.visit-item[data-visit-id="' + protectedId + '"]');
+  await row.locator('.lock-toggle').click();
+  await expect(row.locator('.lock-toggle')).toHaveAttribute('aria-pressed', 'true');
+  const beforePreview = await storedTrip(page);
+  await button(page,'切换光照').click();
+  await button(page,'切换光照').click();
+  await expect(world).toHaveAttribute('data-phase','night');
+
+  await button(page, '对话').click();
+  await button(page, '下午下雨换室内').click();
+  await expect(page.locator('.proposal-review')).toBeVisible();
+  await button(page, '预览').click();
+  await expect.poll(() => sceneNumber(world, 'data-ghosts'), { timeout: 15_000 }).toBeGreaterThan(0);
+  await expect(world.locator('.world-diff')).toContainText('杭州博物馆');
+  await expect(world).toHaveAttribute('data-candidates','museum');
+  await expect(world).toHaveAttribute('data-phase','night');
+  await expect(world).toHaveAttribute('data-models','home,Pavilion');
+  expect(await storedTrip(page)).toEqual(beforePreview);
+
+  await button(page, '确认应用').click();
+  await expect(page.locator('.proposal-review')).toBeHidden();
+  await expect.poll(() => sceneNumber(world, 'data-ghosts')).toBe(0);
+  await expect(row.locator('.lock-toggle')).toHaveAttribute('aria-pressed', 'true');
+  await expect(world).toHaveAttribute('data-models','home,museum');
+  await expect(world).toHaveAttribute('data-phase','night');
+  const afterApply = await storedTrip(page);
+  expect(afterApply.visitDetails[protectedId!].protection.locked).toBe(true);
+  expect(afterApply.revision).toBe(beforePreview.revision + 1);
+  expect(runtime.errors).toEqual([]);
+  expect(runtime.outside).toEqual([]);
+});
+
+test('mesh hit tests, saved lens, day camera and time lighting', async ({page,baseURL}) => {
+  test.setTimeout(45000);
+  const runtime=await interceptExternal(page,baseURL);
+  const world=await openHangzhouSample(page);
+  const canvas=world.locator('canvas');
+  await expect(world).toHaveAttribute('data-phase','day');
+  const second=world.locator('[data-visit]').nth(1);
+  await expect(second).toBeVisible();
+  await page.waitForTimeout(750);
+  const markerBox=(await second.boundingBox())!;
+  // Click the pavilion under its pin, not the HTML pin itself.
+  const px=markerBox.x+markerBox.width/2, py=markerBox.y+markerBox.height+42;
+  expect(await page.evaluate(([x,y])=>document.elementFromPoint(x,y)?.tagName,[px,py])).toBe('CANVAS');
+  await page.mouse.click(px,py);
+  await expect(second).toHaveAttribute('aria-pressed','true');
+  await page.locator('.island-caption').click();
+  await page.getByLabel('到达时间').fill('17:30');
+  await page.getByLabel('离开时间').fill('19:30');
+  await button(page,'保存').click();
+  await expect(world).toHaveAttribute('data-phase','sunset');
+  await button(page,'放大浮岛').click();
+  await expect.poll(()=>sceneNumber(world,'data-zoom')).toBeGreaterThan(1);
+  const zoom=await sceneNumber(world,'data-zoom');
+  await page.reload();
+  await expect(world).toBeVisible({timeout:20000});
+  await expect.poll(()=>sceneNumber(world,'data-zoom')).toBe(zoom);
+  const angle=await sceneNumber(world,'data-angle');
+  const originalSize=await canvas.boundingBox();
+  await page.locator('.day-tab').nth(1).click();
+  await expect.poll(()=>sceneNumber(world,'data-angle')).toBeLessThan(angle-.5);
+  await expect(world).toHaveAttribute('data-zoom','1.000');
+  await page.locator('.day-tab').first().click();
+  await expect.poll(()=>sceneNumber(world,'data-zoom')).toBe(zoom);
+  expect((await canvas.boundingBox())!.width).toBe(originalSize!.width);
+  await expect(page.locator('.world-fallback')).toHaveCount(0);
+  expect(runtime.errors).toEqual([]);
+  expect(runtime.outside).toEqual([]);
+});
+
+test('loss of WebGL support falls back to a usable 2D itinerary',async({page,baseURL})=>{
+  const runtime=await interceptExternal(page,baseURL);
+  await page.addInitScript(()=>{
+    const original=HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext=function(this:HTMLCanvasElement, type:string,...args:unknown[]) {
+      return type==='webgl2' ? null : Reflect.apply(original,this,[type,...args]);
+    } as typeof original;
+  });
+  await page.goto('./');
+  await button(page,'查看合成示例').click();
+  await expect(page.locator('.island-stage')).toContainText('平面示意');
+  await page.locator('.island-marker').nth(1).click();
+  await expect(page.locator('.island-caption')).toContainText('西湖文化广场');
+  await page.locator('.lock-toggle').first().click();
+  await expect(page.locator('.lock-toggle').first()).toHaveAttribute('aria-pressed','true');
+  expect(runtime.errors).toEqual([]);
+});
+
+test('a direct hit on the pagoda adds one real stop and never duplicates the landmark',async({page,baseURL})=>{
+  test.setTimeout(45000);
+  const runtime=await interceptExternal(page,baseURL);
+  const world=await openHangzhouSample(page);
+  const before=await storedTrip(page);
+  await page.waitForTimeout(900);
+  const canvas=world.locator('canvas');
+  const box=(await canvas.boundingBox())!;
+  await canvas.click({position:{x:box.width*.70,y:box.height*.29}});
+  await world.getByRole('button',{name:'雷峰塔 · 加入当天'}).click();
+  await expect(world).toHaveAttribute('data-models','home,Pavilion,Leifeng');
+  await expect(page.locator('.island-caption')).toContainText('雷峰塔');
+  const after=await storedTrip(page);
+  expect(after.revision).toBe(before.revision+1);
+  expect(after.core.days[0].visitIds.length).toBe(3);
+  await button(page,'撤销上一项修改').click();
+  await expect(world).toHaveAttribute('data-models','home,Pavilion');
+  expect(runtime.errors).toEqual([]);
+});
+
+test('mobile Chrome profile supports touch rotation, pinch and tap on a projected stop',async({browser,baseURL})=>{
+  test.setTimeout(45000);
+  const page=await browser.newPage({baseURL,viewport:{width:390,height:844},isMobile:true,hasTouch:true,deviceScaleFactor:3});
+  try {
+    const runtime=await interceptExternal(page,baseURL);
+    const world=await openHangzhouSample(page);
+    const cdp=await page.context().newCDPSession(page);
+    await page.waitForTimeout(950);
+    const box=(await world.locator('canvas').boundingBox())!;
+    const x=box.x+box.width/2, y=box.y+box.height/2;
+    const send=(type:'touchStart'|'touchMove'|'touchEnd',positions:number[])=>
+      cdp.send('Input.dispatchTouchEvent',{type,touchPoints:positions.map((dx,id)=>({id,x:x+dx,y}))});
+    const angle=await sceneNumber(world,'data-angle');
+    await send('touchStart',[0]);
+    for(const dx of [12,28,45,62]) await send('touchMove',[dx]);
+    await send('touchEnd',[]);
+    await expect.poll(()=>sceneNumber(world,'data-angle')).not.toBe(angle);
+    await send('touchStart',[-25,25]);
+    for(const dx of [33,42,50]) await send('touchMove',[-dx,dx]);
+    await send('touchEnd',[]);
+    await expect.poll(()=>sceneNumber(world,'data-zoom')).toBeGreaterThan(1.1);
+    await button(page,'复位视角').tap();
+    await expect.poll(()=>sceneNumber(world,'data-zoom')).toBe(1);
+    await world.locator('[data-visit]').nth(1).tap();
+    await expect(page.locator('.island-caption')).toContainText('西湖文化广场');
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+    expect(runtime.errors).toEqual([]);
+    expect(runtime.outside).toEqual([]);
+  } finally { await page.close(); }
+});

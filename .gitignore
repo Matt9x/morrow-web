@@ -1,0 +1,14 @@
+node_modules/
+.pnpm-store/
+.cache/
+dist/
+dist-demo/
+outputs/
+test-results/
+playwright-report/
+.env
+.env.*
+!.env.example
+*.log
+*.tsbuildinfo
+__pycache__/

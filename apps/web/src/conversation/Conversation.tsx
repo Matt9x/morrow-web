@@ -1,0 +1,108 @@
+import { useEffect, useRef } from 'react';
+import { ArrowRight, Check, ChevronDown, Eye, Lock, Send, Square, X } from 'lucide-react';
+import type { PlanProposal, TripDocument, ValidationFinding } from '@morrow/web-core';
+import { BrandMark } from '../components/brand-mark';
+import { Button } from '../components/ui/button';
+import { Textarea } from '../components/ui/textarea';
+import { shortcuts } from './suggestions';
+import type { DiffLine } from './diff';
+
+export type Turn = { question: string; reply: string; detail: string; status?: string };
+type Props = {
+  doc: TripDocument; day: TripDocument['core']['days'][number]; turns: Turn[];
+  busy: boolean; routeBusy: boolean; prompt: string; setPrompt: (text: string) => void; onSend: (text: string) => void; onStop: () => void;
+  proposal: PlanProposal | null; changes: DiffLine[]; previewing: boolean; status: string; trace: string[];
+  protectedNames: string[]; conflicts: ValidationFinding[]; temporary: number;
+  onPreview: (mode: 'hover' | 'pin' | 'leave', dayId?: string) => void; onUnlock: (id: string) => void;
+  onApply: () => void; onDiscard: () => void;
+};
+
+export function Conversation({ doc, day, turns, busy, routeBusy, prompt, setPrompt, onSend, onStop, proposal, changes, previewing,
+  protectedNames, conflicts, temporary, onPreview, onUnlock, onApply, onDiscard, trace, status }: Props) {
+  const feed = useRef<HTMLDivElement>(null);
+  const current = turns.at(-1);
+  const validation = proposal?.validation;
+  const conflict = Boolean(conflicts.length || validation?.status === 'CONFLICT');
+  const findings = Array.from(new Set(validation?.findings.map(finding => finding.message)));
+  const renderChanges = (rows: DiffLine[]) => <ul className="changes">{rows.map((change, i) => <li key={i}>
+    <button type="button" onClick={() => onPreview('pin', change.dayId)}>
+      <span className="change-kind">{change.label}</span>
+      {change.before && <><span className="change-from">{change.before}</span><ArrowRight /></>}
+      <strong>{change.after}</strong>
+    </button>
+  </li>)}</ul>;
+  const firstDay = changes.find(change => change.dayId)?.dayId;
+  useEffect(() => {
+    if (!feed.current) return;
+    feed.current.scrollTop = feed.current.scrollHeight;
+  }, [current, proposal?.id, busy]);
+
+  return <section id="trip-assistant" className="chat-view" aria-label="向野助手">
+    <h2 className="sr-only">向野助手</h2>
+    <div className="chat-feed" ref={feed} role="log" aria-live="polite">
+      {!turns.length && <div className="chat-welcome"><BrandMark />
+        <h3>{day.visitIds.length ? '今天，想改哪一段？' : '从哪里开始逛？'}</h3>
+        <p>{protectedNames.length ? '已锁定的 ' + protectedNames.length + ' 项会保留。' : '可以先锁住车票和预约。'}先看变化，再决定是否应用。</p>
+      </div>}
+      {turns.map((turn, index) => <div className="turn" key={index}>
+        <div className="question">{turn.question}</div>
+        <div className="answer">
+          <BrandMark />
+          <div><strong>向野</strong>
+            <p>{turn.reply || (index === turns.length - 1 && busy ? status : '')}{index === turns.length - 1 && busy && <span className="stream-caret" />}</p>
+            {turn.detail && <div className="execution">{turn.detail}{turn.status && <span> · {turn.status}</span>}</div>}
+          </div>
+        </div>
+      </div>)}
+      {busy && current?.reply && <p className="stream-status">{status}</p>}
+      {trace.length > 0 && <details className="chat-trace"><summary>本次修正记录</summary><ol className="agent-trace">{trace.map((message,i) => <li key={i}>{message}</li>)}</ol></details>}
+      {proposal && <article className="proposal-review"
+        onMouseEnter={() => { if (matchMedia('(hover: hover)').matches) onPreview('hover', firstDay); }}
+        onMouseLeave={() => onPreview('leave')}>
+        <div className="proposal-titleline">
+          <span className="proposal-version">变更提案　<span className="num">v{proposal.baseRevision}</span></span>
+          <span className={'verdict ' + (conflict ? 'fail' : validation?.status === 'FEASIBLE' ? 'pass' : 'draft')}>
+            {conflict ? '硬冲突 · 不可应用' : validation?.status === 'FEASIBLE' ? '可行' : '草案 · 待核实'}
+          </span>
+          <button className="discard" aria-label="保留原安排" title="保留原安排" disabled={busy} onClick={onDiscard}><X /></button>
+        </div>
+        <h3>{proposal.summary.length > 70 ? proposal.summary.slice(0, 70) + '…' : proposal.summary}</h3>
+        {renderChanges(changes.slice(0, 3))}
+        {changes.length > 3 && <details className="proposal-notes">
+          <summary><ChevronDown />另有 {changes.length - 3} 项变动</summary>
+          {renderChanges(changes.slice(3))}
+        </details>}
+        <div className={'protection-summary' + (conflicts.length ? ' has-conflict' : '')}>
+          <Lock /><span>已保护 {protectedNames.length} 项{protectedNames.length > 0 && '（' + protectedNames.slice(0, 3).join('、') + (protectedNames.length > 3 ? '等' : '') + '）'} · {conflicts.length ? '本次改动 ' + conflicts.length + ' 项' : '本次未改动'}</span>
+          {temporary > 0 && <span className="protection-temp">仅本次允许调整 {temporary} 项，原保护状态保留</span>}
+        </div>
+        {conflicts.length > 0 ? <div className="protection-conflicts" role="alert">
+          <h4>触碰保护项的硬冲突</h4>
+          {conflicts.map((finding, index) => <div key={index}><p>{finding.message}</p>
+            {finding.entityId && !proposal.changes.some(c => (c.kind === 'removeVisit' || c.kind === 'replaceVisit') && c.visitId === finding.entityId) && <Button size="sm" variant="outline" disabled={busy} onClick={() => onUnlock(finding.entityId!)}>仅本次解锁该项并重算</Button>}
+          </div>)}
+          <Button size="sm" variant="outline" disabled={busy} onClick={onDiscard}>保留原保护项，放弃修改</Button>
+        </div> : findings.length > 0 && <details className="proposal-notes">
+          <summary><ChevronDown />{conflict ? findings[0] : '查看待核实事项（' + findings.length + ' 类）'}</summary>
+          {findings.slice(conflict ? 1 : 0).map(note => <p key={note}>{note}</p>)}
+        </details>}
+        <div className="proposal-actions">
+          <Button variant="outline" size="sm" onClick={() => onPreview('pin', firstDay)} aria-pressed={previewing}><Eye />预览</Button>
+          <Button size="sm" disabled={busy || routeBusy || conflict || proposal.baseRevision !== doc.revision || !changes.length}
+            onClick={onApply}><Check />确认应用</Button>
+        </div>
+      </article>}
+    </div>
+    <div className="assistant-composer">
+      <div className="quick-prompts">{shortcuts(doc, day).map(item =>
+        <button type="button" disabled={busy || routeBusy || temporary > 0} key={item} onClick={() => onSend(item)}>{item}</button>)}</div>
+      <div className="compose-field">
+        <Textarea id="plan-prompt" aria-label="描述你想怎么安排" value={prompt} rows={2} maxLength={1800}
+          onChange={e => setPrompt(e.target.value)} placeholder="告诉向野，想怎么调整这一天…"
+          onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); if (!busy && !temporary) onSend(prompt); } }} />
+        {busy ? <Button size="icon" aria-label="停止" title="停止" onClick={onStop}><Square /></Button> :
+          <Button disabled={routeBusy || !prompt.trim() || temporary > 0} size="icon" aria-label="生成调整建议" title="发送" onClick={() => onSend(prompt)}><Send /></Button>}
+      </div>
+    </div>
+  </section>;
+}
