@@ -12,6 +12,41 @@ function withVisit(){
   if(!result.ok)throw new Error(result.code);return result.document;
 }
 describe('product IndexedDB transaction receipts',()=>{
+  it('reads pre-locale rows, keeps stored bytes until a write, and preserves opId fingerprints on undo', async () => {
+    const store = await openTripStore();
+    const original = withVisit();
+    const visitId = original.core.visits[0]!.id;
+    original.visitDetails[visitId]!.protection = { locked: true, reason: 'booking' };
+    const raw = JSON.parse(JSON.stringify(original));
+    delete raw.core.trip.currency;
+    delete raw.core.trip.timeZone;
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open('morrow-web-v1');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const trips = () => db.transaction('trips', 'readwrite').objectStore('trips');
+    const read = () => new Promise<unknown>((resolve, reject) => {
+      const request = trips().get(original.id);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    trips().put(raw);
+    expect(await store.get(original.id)).toEqual(original);
+    expect((await store.list())[0]!.core.trip).toMatchObject({ currency: 'CNY', timeZone: 'Asia/Shanghai' });
+    expect(await read()).toEqual(raw);
+    const options = { expectedRevision: original.revision, opId: 'update-after-upgrade' };
+    const changes = [{ kind: 'setConstraints' as const, request: { people: 3 } }];
+    const updated = await store.apply(original.id, changes, options);
+    expect(await store.apply(original.id, changes, options)).toEqual(updated);
+    await expect(store.apply(original.id, [{ kind: 'setConstraints', request: { people: 4 } }], options)).rejects.toThrow('OP_ID_CONFLICT');
+    const restored = await store.undo(original.id, 'undo-after-upgrade');
+    expect(restored.request).toEqual(original.request);
+    expect(restored.visitDetails[visitId]).toEqual(original.visitDetails[visitId]);
+    expect(restored.core.trip.currency).toBe('CNY');
+    db.close();
+    store.close();
+  });
   it('returns a saved document only after it can be reopened',async()=>{
     const store=await openTripStore();const original=doc();
     const saved=await store.save(original,{expectedRevision:null,opId:'create-1'});

@@ -1,12 +1,12 @@
-import type { PlanChange, TripDocument } from '@morrow/web-core';
+import { displayMoney, tripClock, type PlanChange, type TripDocument } from '@morrow/web-core';
 
 export type DiffLine = { dayId?: string; visitId?: string; label: string; before?: string; after: string; insertAt?: number };
-const money = (value?: number | null) => value == null ? '未设置' : '¥' + (value / 100).toLocaleString('zh-CN');
-const clock = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-const range = (timing?: { arrival: string; depart: string } | null) => timing && Number.isFinite(Date.parse(timing.arrival)) && Number.isFinite(Date.parse(timing.depart))
-  ? clock.format(new Date(timing.arrival)) + '–' + clock.format(new Date(timing.depart)) : '时间待定';
 
 export function describeChanges(doc: TripDocument, changes: PlanChange[]): DiffLine[] {
+  const { currency, timeZone } = doc.core.trip;
+  const money = (value: number | null) => value == null ? '未设置' : displayMoney(value, currency);
+  const range = (timing?: { arrival: string; depart: string } | null) => timing && Number.isFinite(Date.parse(timing.arrival)) && Number.isFinite(Date.parse(timing.depart))
+    ? tripClock(timing.arrival, timeZone) + '–' + tripClock(timing.depart, timeZone) : '时间待定';
   return changes.flatMap<DiffLine>(change => {
     const visit = 'visitId' in change ? doc.core.visits.find(v => v.id === change.visitId) : undefined;
     const dayId = 'dayId' in change ? change.dayId : visit?.dayId;

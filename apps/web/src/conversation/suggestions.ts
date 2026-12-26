@@ -1,15 +1,17 @@
-import { applyProposal, createId, isLocked, type PlanChange, type PlanProposal, type TripDocument } from '@morrow/web-core';
+import { applyProposal, createId, isLocked, tripClock, type PlanChange, type PlanProposal, type TripDocument } from '@morrow/web-core';
 
 type Day = TripDocument['core']['days'][number];
 type Visit = TripDocument['core']['visits'][number];
 
-const clock = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 function targets(doc: TripDocument, day: Day) {
   const visits = day.visitIds.map(id => doc.core.visits.find(v => v.id === id)!);
   const flexible = visits.filter(v => !isLocked(doc.visitDetails[v.id]?.protection));
   const replaceable = flexible.filter(v => !doc.visitDetails[v.id]?.mustVisit &&
     !doc.request.mustVisit.includes(doc.placeDetails[v.placeId]?.name ?? v.title));
-  const afternoon = replaceable.find(v => v.timing && Number.isFinite(Date.parse(v.timing.arrival)) && clock.format(new Date(v.timing.arrival)) >= '12:00' && clock.format(new Date(v.timing.arrival)) < '18:00');
+  const afternoon = replaceable.find(v => {
+    const arrival = tripClock(v.timing?.arrival, doc.core.trip.timeZone);
+    return arrival >= '12:00' && arrival < '18:00';
+  });
   return { visits, flexible, afternoon, replaceable };
 }
 

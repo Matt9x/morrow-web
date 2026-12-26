@@ -59,7 +59,7 @@ export type TripDocument = { schemaVersion: 1; id: string; revision: number; upd
 export type ApplyErrorCode = 'STALE_REVISION' | 'MALFORMED' | 'BATCH_FAILED' | 'PROPOSAL_REJECTED' | 'STRUCTURAL_CHANGE_UNSUPPORTED';
 export type ApplyResult = { ok: true; document: TripDocument; validation: ValidationResult } |
   { ok: false; document: TripDocument; code: ApplyErrorCode; findings: ValidationFinding[]; validation: ValidationResult };
-export type BackupCore = { trip: { id: string; title: string; budget: TripSnapshot['trip']['budget'] };
+export type BackupCore = { trip: Pick<TripSnapshot['trip'], 'id' | 'title' | 'budget' | 'currency' | 'timeZone'>;
   days: Array<{ id: string; date: string; visitIds: string[] }>;
   places: Array<{ id: string; name: string; coordinate: TripSnapshot['places'][number]['coordinate']; timeZone: string }>;
   visits: Array<{ id: string; dayId: string; placeId: string; title: string; timing: TripSnapshot['visits'][number]['timing']; minimumStayMinutes: number | null }> };

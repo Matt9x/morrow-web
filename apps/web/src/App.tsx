@@ -8,6 +8,7 @@ import {
 import {
   applyChanges, reviewWithExceptions, createId, createSampleTrip, createTripDocument, exportBackup, exportMarkdown,
   importBackup, isLocked, protectedAnchorFindings, readProtection, validatePlan,
+  amountText, currencyUnit, DEFAULT_CURRENCY, DEFAULT_TIME_ZONE, displayMoney, localInstant, parseAmount, tripClock,
 } from '@morrow/web-core';
 import type { PlanChange, PlanProposal, PlaceCandidate, ProtectionReason, TripDocument, TripRequest, ValidationFinding, ValidationResult } from '@morrow/web-core';
 import { openTripStore } from '@morrow/web-store';
@@ -52,7 +53,6 @@ type MapSdk = { Map: new (el: HTMLElement, options: Record<string, unknown>) => 
 declare global { interface Window { AMap?: MapSdk; AMapLoader?: { load(options: { key: string; version: string }): Promise<MapSdk> }; _AMapSecurityConfig?: { serviceHost: string }; } }
 
 const opId = () => createId('op');
-const money = (minor: number | null | undefined) => minor == null ? '待核实' : `¥${(minor / 100).toLocaleString('zh-CN', { minimumFractionDigits: minor % 100 ? 2 : 0, maximumFractionDigits: 2 })}`;
 const CODE_EXACT = /^[A-Z]{1,3}\d{1,4}$/;
 const withCodes = (text: string) => text.split(/([A-Z]{1,3}\d{1,4})/g).map((part, index) => CODE_EXACT.test(part)
   ? <span key={index} className="num title-code">{part}</span>
@@ -64,7 +64,6 @@ const placeFreshness = (source: PlaceCandidate | undefined, dayDate: string) => 
     : !source.retrievedAt || !source.expiresAt ? '时效未知' : placeFresh(source, dayDate) ? '有效' : '已过期';
 const itineraryDate = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', weekday: 'short' });
 const dateLabel = (date: string) => itineraryDate.format(new Date(`${date}T12:00:00`));
-const clockLabel = (value: string) => new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(value));
 function errText(error: unknown) {
   if (!(error instanceof Error)) return '暂时无法完成，请重试。';
   if (error.message === 'STALE_REVISION' || error.message === 'CONFLICT') return '行程版本已更新或建议已过期，请刷新后重试。';
@@ -223,6 +222,8 @@ export default function App() {
     try { localStorage.setItem('morrow.last-open-trip', doc.id); } catch { /* Optional last-open preference. */ }
   }, [doc?.id]);
   const currentDay = doc?.core.days.find((d) => d.id === dayId) ?? doc?.core.days[0];
+  const money = (minor: number) => displayMoney(minor, doc?.core.trip.currency ?? DEFAULT_CURRENCY);
+  const clockLabel = (value: string) => tripClock(value, doc?.core.trip.timeZone ?? DEFAULT_TIME_ZONE);
   useReadingProgress(view, doc, dayId, mobilePane);
   useEffect(() => setFocusedStop(''), [doc?.id, dayId]);
   const activeStop = currentDay?.visitIds.includes(focusedStop) ? focusedStop : currentDay?.visitIds[0] ?? '';
@@ -1001,14 +1002,14 @@ export default function App() {
               {currentLegs.length > 0 && <ol className="route-leg-list" role="list" aria-label="当日交通路线详情">{currentLegs.map((fact, index) => {
                 const expired = !fact.expiresAt || Date.parse(fact.expiresAt) <= Date.now();
                 const dateMismatch = Boolean(fact.applicableDate && fact.applicableDate !== dayDate);
-                const retrievedLabel = fact.retrievedAt ? new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(fact.retrievedAt)) : null;
+                const retrievedLabel = fact.retrievedAt ? new Intl.DateTimeFormat('zh-CN', { timeZone: doc.core.trip.timeZone, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(fact.retrievedAt)) : null;
                 return <li className="route-leg" data-note={index} key={`${fact.fromPlaceId}-${fact.toPlaceId}-${index}`}>
                   <div className="route-leg-title">
                     <h4>{legPlaceName(fact.fromPlaceId)} <ArrowRight /><span className="sr-only">到</span> {legPlaceName(fact.toPlaceId)}</h4>
                     <Badge variant={expired || dateMismatch ? 'warning' : 'positive'}>{dateMismatch ? '日期不匹配' : expired ? '时效未知' : '有效'}</Badge>
                   </div>
                   <div className="route-leg-metrics"><span>{fact.mode === 'walk' ? '步行' : fact.mode === 'transit' ? '公共交通' : fact.mode === 'drive' ? '驾车' : '方式未知'}</span><span>{fact.durationMinutes == null ? '耗时未知' : <><span className="num">{fact.durationMinutes}</span> 分钟</>}</span><span>{fact.distanceMeters == null ? '距离未知' : <><span className="num">{(fact.distanceMeters / 1000).toFixed(1)}</span> km</>}</span></div>
-                  <div className="route-leg-metrics secondary"><span>步行 {fact.walkingMeters == null ? '未知' : <><span className="num">{fact.walkingMeters}</span> m</>}</span><span>换乘 {fact.transfers == null ? '未知' : <><span className="num">{fact.transfers}</span> 次</>}</span><span>车费 {fact.fareMinor == null ? '待核实' : <span className="num">{money(fact.fareMinor)}</span>}</span></div>
+                  <div className="route-leg-metrics secondary"><span>步行 {fact.walkingMeters == null ? '未知' : <><span className="num">{fact.walkingMeters}</span> m</>}</span><span>换乘 {fact.transfers == null ? '未知' : <><span className="num">{fact.transfers}</span> 次</>}</span><span>车费 {fact.fareMinor == null ? '待核实' : <span className="num">{fact.provenance === 'AMAP' ? displayMoney(fact.fareMinor, DEFAULT_CURRENCY) : money(fact.fareMinor)}</span>}</span></div>
                   <p className="route-leg-source">{fact.provenance === 'AMAP' ? '高德' : fact.provenance === 'USER' ? '手动' : '合成'} · {fact.applicableDate ? <span className="num">{fact.applicableDate}</span> : '日期未知'} · {retrievedLabel ? <span className="num">{retrievedLabel}</span> : '时间未知'}</p>
                 </li>;
               })}</ol>}
@@ -1105,23 +1106,30 @@ function EditDialog({ doc, target, title, setTitle, onClose, onSave }: { doc: Tr
   if (target === 'constraints') return <NativeDialog labelledBy="constraint-title" className="compact-dialog" onClose={onClose}><header><div><h2 id="constraint-title">行程约束</h2></div><Button variant="ghost" size="icon" onClick={onClose} aria-label="关闭"><X /></Button></header><ConstraintsForm doc={doc} onClose={onClose} onSave={onSave} /></NativeDialog>;
   if (!visit) return null;
   const dayDate = doc.core.days.find((d) => d.id === visit.dayId)?.date ?? doc.request.startDate;
-  const toClock = (value: string | undefined) => value ? new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(value)) : '';
+  const { currency, timeZone } = doc.core.trip;
+  const toClock = (value: string | undefined) => tripClock(value, timeZone);
   const [arrival, setArrival] = useState(toClock(visit.timing?.arrival));
   const [depart, setDepart] = useState(toClock(visit.timing?.depart));
   const [stay, setStay] = useState(visit.minimumStayMinutes?.toString() ?? '');
   const details = doc.visitDetails[target];
   const source = doc.placeDetails[visit.placeId];
   const locked = isLocked(details?.protection);
-  const [cost, setCost] = useState(details?.costMinor == null ? '' : String(details.costMinor / 100));
+  const [cost, setCost] = useState(amountText(details?.costMinor, currency));
+  const [error, setError] = useState('');
   const [walk, setWalk] = useState(details?.internalWalkMeters?.toString() ?? '');
   const [openingStart, setOpeningStart] = useState(details?.openingWindow?.start ?? '');
   const [openingEnd, setOpeningEnd] = useState(details?.openingWindow?.end ?? '');
   const save = () => {
     if (locked) return;
-    const timing = arrival && depart ? { arrival: `${dayDate}T${arrival}:00+08:00`, depart: `${dayDate}T${depart}:00+08:00` } : null;
+    const costMinor = parseAmount(cost, currency);
+    if (costMinor === undefined) { setError('请检查费用金额和小数位数。'); return; }
+    const start = localInstant(dayDate, arrival, timeZone);
+    const end = localInstant(dayDate, depart, timeZone);
+    if (arrival && depart && (!start || !end)) { setError('所选时刻在行程时区内不存在。'); return; }
+    const timing = start && end ? { arrival: start, depart: end } : null;
     const openingWindow = openingStart && openingEnd ? { start: openingStart, end: openingEnd } : null;
     onSave([{ kind: 'updateVisit', visitId: visit.id, title: title.trim() || visit.title, mustVisit, timing,
-      minimumStayMinutes: stay ? Number(stay) : null, costMinor: cost ? Math.round(Number(cost) * 100) : null,
+      minimumStayMinutes: stay ? Number(stay) : null, costMinor,
       internalWalkMeters: walk ? Number(walk) : null, openingWindow }]);
   };
   return <NativeDialog labelledBy="edit-title" className="compact-dialog" onClose={onClose}><header><div><h2 id="edit-title">编辑地点安排</h2><p>{doc.core.places.find((p) => p.id === visit.placeId)?.name}</p></div><Button variant="ghost" size="icon" onClick={onClose} aria-label="关闭"><X /></Button></header><div className="form-grid">
@@ -1129,12 +1137,13 @@ function EditDialog({ doc, target, title, setTitle, onClose, onSave }: { doc: Tr
       <label>到达时间<Input type="time" value={arrival} disabled={locked} onChange={(e) => setArrival(e.target.value)} /></label>
       <label>离开时间<Input type="time" value={depart} disabled={locked} onChange={(e) => setDepart(e.target.value)} /></label>
       <label>停留时长（分钟）<Input type="number" min="0" value={stay} disabled={locked} onChange={(e) => setStay(e.target.value)} placeholder="未安排" /></label>
-      <label>费用（元）<Input type="number" min="0" value={cost} disabled={locked} onChange={(e) => setCost(e.target.value)} placeholder="待核实" /></label>
+      <label>费用（{currencyUnit(currency)}）<Input type="number" min="0" value={cost} disabled={locked} onChange={(e) => setCost(e.target.value)} placeholder="待核实" /></label>
       <label>场馆步行（米）<Input type="number" min="0" value={walk} disabled={locked} onChange={(e) => setWalk(e.target.value)} placeholder="待核实" /></label>
       <label className="check-field"><input type="checkbox" checked={mustVisit} disabled={locked} onChange={(e) => setMustVisit(e.target.checked)} />设为必去</label>
       <label>开放时间开始<Input type="time" value={openingStart} disabled={locked} onChange={(e) => setOpeningStart(e.target.value)} /></label>
       <label>开放时间结束<Input type="time" value={openingEnd} disabled={locked} onChange={(e) => setOpeningEnd(e.target.value)} /></label>
     </div>
+    {error && <p role="alert">{error}</p>}
     <BookingLinks doc={doc} visitId={visit.id} />
     <div className="edit-status">
       {locked
@@ -1148,14 +1157,18 @@ function EditDialog({ doc, target, title, setTitle, onClose, onSave }: { doc: Tr
 function ConstraintsForm({ doc, onClose, onSave }: { doc: TripDocument; onClose: () => void; onSave: (changes: PlanChange[]) => void }) {
   const [transfers, setTransfers] = useState(doc.request.maxTransfers?.toString() ?? '');
   const [requiredPlaces, setRequiredPlaces] = useState(doc.request.mustVisit.join('，'));
-  const [maxWalk, setMaxWalk] = useState(doc.request.maxWalkMeters?.toString() ?? ''); const [budget, setBudget] = useState(doc.request.totalBudgetMinor == null ? '' : String(doc.request.totalBudgetMinor / 100)); const [dailyStart, setDailyStart] = useState(doc.request.dailyStart); const [dailyEnd, setDailyEnd] = useState(doc.request.dailyEnd); const [people, setPeople] = useState(String(doc.request.people));
+  const { currency } = doc.core.trip;
+  const [budget, setBudget] = useState(amountText(doc.request.totalBudgetMinor, currency));
+  const totalBudgetMinor = parseAmount(budget, currency);
+  const [maxWalk, setMaxWalk] = useState(doc.request.maxWalkMeters?.toString() ?? ''); const [dailyStart, setDailyStart] = useState(doc.request.dailyStart); const [dailyEnd, setDailyEnd] = useState(doc.request.dailyEnd); const [people, setPeople] = useState(String(doc.request.people));
   return <><div className="form-grid">
       <label>最多步行（米）<Input data-initial-focus type="number" min="0" value={maxWalk} onChange={(e) => setMaxWalk(e.target.value)} /></label>
-      <label>总预算（元）<Input type="number" min="0" value={budget} onChange={(e) => setBudget(e.target.value)} /></label>
+      <label>总预算（{currencyUnit(currency)}）<Input type="number" min="0" value={budget} onChange={(e) => setBudget(e.target.value)} />
+        {totalBudgetMinor === undefined && <span role="alert">请检查金额和小数位数。</span>}</label>
       <label>每日最多换乘次数<Input type="number" min="0" value={transfers} onChange={(e) => setTransfers(e.target.value)} /></label>
       <label>必去地点<Input value={requiredPlaces} onChange={(e) => setRequiredPlaces(e.target.value)} placeholder="用逗号分开；清空可取消整体要求" /></label>
       <label>同行人数<Input type="number" min="1" max="100" value={people} onChange={(e) => setPeople(e.target.value)} /></label>
       <label>每日开始时间<Input type="time" value={dailyStart} onChange={(e) => setDailyStart(e.target.value)} /></label>
       <label>每日结束时间<Input type="time" value={dailyEnd} onChange={(e) => setDailyEnd(e.target.value)} /></label>
-    </div><footer><Button variant="outline" onClick={onClose}>取消</Button><Button onClick={() => onSave([{ kind: 'setConstraints', request: { maxWalkMeters: maxWalk ? Number(maxWalk) : null, totalBudgetMinor: budget ? Math.round(Number(budget) * 100) : null, maxTransfers: transfers ? Number(transfers) : null, mustVisit: requiredPlaces.split(/[，,、\n]/).map(v=>v.trim()).filter(Boolean), dailyStart, dailyEnd, people: Number(people) } }])}><Check data-icon="inline-start" />保存约束</Button></footer></>;
+    </div><footer><Button variant="outline" onClick={onClose}>取消</Button><Button disabled={totalBudgetMinor === undefined} onClick={() => onSave([{ kind: 'setConstraints', request: { maxWalkMeters: maxWalk ? Number(maxWalk) : null, totalBudgetMinor, maxTransfers: transfers ? Number(transfers) : null, mustVisit: requiredPlaces.split(/[，,、\n]/).map(v=>v.trim()).filter(Boolean), dailyStart, dailyEnd, people: Number(people) } }])}><Check data-icon="inline-start" />保存约束</Button></footer></>;
 }

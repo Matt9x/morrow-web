@@ -3,7 +3,10 @@ export type Member = { actorId: string; role: Role; active: boolean };
 export type Timing = { arrival: string; depart: string };
 export type Money = { amountMinor: number; currency: string; minorUnitExponent: number };
 export type Coordinate = { latitude: number; longitude: number; crs: 'WGS84' | 'GCJ-02' | 'BD-09' };
-export type Trip = { id: string; creatorId: string; ownerId: string; title: string;
+export const DEFAULT_CURRENCY = 'CNY';
+export const DEFAULT_TIME_ZONE = 'Asia/Shanghai';
+export type TripLocale = { currency: string; timeZone: string };
+export type Trip = TripLocale & { id: string; creatorId: string; ownerId: string; title: string;
   planningVersion: number; membershipVersion: number; members: Member[]; budget: Money | null };
 export type Day = { id: string; tripId: string; version: number; date: string; timeZone: string; visitIds: string[] };
 export type Place = { id: string; tripId: string; version: number; name: string;
@@ -59,7 +62,7 @@ export type TripSnapshot = { schemaVersion: 2; localRevision: number; trip: Trip
 export type CommandBase = { opId: string; tripId: string; expectedMembershipVersion: number };
 export type PublicBase = CommandBase & { expectedPlanningVersion: number };
 export type ManualCommand =
-  | (CommandBase & { kind: 'createTrip'; title: string; budget: Money | null })
+  | (CommandBase & Partial<TripLocale> & { kind: 'createTrip'; title: string; budget: Money | null })
   | (PublicBase & { kind: 'addDay'; dayId: string; date: string; timeZone: string })
   | (PublicBase & { kind: 'upsertPlace'; placeId: string; expectedEntityVersion: number; name: string;
       coordinate: Coordinate | null; timeZone: string })

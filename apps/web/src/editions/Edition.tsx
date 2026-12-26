@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { Aperture, ArrowDown, ArrowLeft, ArrowRight, ArrowUpRight, Blocks, CalendarDays, Compass, Focus, Layers, Lock, MapPinned, MessageCircle, Pencil, Plus, Route, SlidersHorizontal, Ticket, TrainFront, X } from 'lucide-react';
-import { isLocked, type TripDocument, type PlanProposal } from '@morrow/web-core';
+import { isLocked, tripClock, type TripDocument, type PlanProposal } from '@morrow/web-core';
 import { cities, cityIds, islandCity, type City } from '../island3d/cities';
 import { tactileSound } from '../ui/tactile-sound';
 
@@ -140,8 +140,6 @@ type StageProps = {
   onRoute: () => void; onChat: () => void; onLock: (id: string, locked: boolean) => void; onDay: (index: number) => void;
 };
 
-const time = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-const formatTime = (iso?: string) => iso && Number.isFinite(Date.parse(iso)) ? time.format(new Date(iso)) : '— : —';
 
 export function RailPrint({ index, total, onNext }: { index: number; total: number; onNext: () => void }) {
   return <button className="rail-print" data-cursor="ticket" data-cursor-label={total > 1 ? '下一天' : '当日路线'}
@@ -155,6 +153,7 @@ const spots = [[27,42],[81,20],[66,60],[37,69],[43,26],[84,49],[14,57],[48,48]];
 export function EditionStage(props: StageProps) {
   const { doc, dayIndex, view, selected, setSelected, onAdd, onEdit, onLock, onRoute, onChat, onDay, onLocate, onConstraints } = props;
   const day = doc.core.days[dayIndex];
+  const formatTime = (iso?: string) => tripClock(iso, doc.core.trip.timeZone) || '— : —';
   const ids = day.visitIds;
   const index = Math.max(0, ids.indexOf(selected));
   const visit = doc.core.visits.find(v => v.id === ids[index]);

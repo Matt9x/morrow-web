@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import { expect, test, type Page } from '@playwright/test';
 
 async function trip(page: Page) {
@@ -19,6 +20,26 @@ test.beforeEach(async ({ page, baseURL }) => {
   await page.goto('./');
   await button(page, '查看合成示例').click();
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('杭州行程');
+});
+
+test('a foreign-currency backup keeps local visit hours and integer booking prices after reload', async ({ page }) => {
+  const downloading = page.waitForEvent('download');
+  await button(page, '备份 JSON').click();
+  const backup = JSON.parse(await readFile(await (await downloading).path(), 'utf8'));
+  Object.assign(backup.document.core.trip, { currency: 'JPY', timeZone: 'Asia/Tokyo' });
+  await page.locator('input[type=file]').setInputFiles({
+    name: 'sample.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(backup)),
+  });
+  await expect(page.locator('.visit-time').first()).toContainText('11:00');
+  await button(page, '已订？填回信息').first().click();
+  const cost = page.getByLabel('费用（JPY）', { exact: true });
+  await expect(cost).toHaveValue('12000');
+  await cost.fill('980');
+  await button(page, '保存并保护安排').click();
+  await expect(page.getByRole('dialog')).toBeHidden();
+  await page.reload();
+  await expect(page.locator('.visit-list')).toContainText('JPY 980');
+  await expect(page.locator('.visit-time').first()).toContainText('11:00');
 });
 
 test('static booking, linked preview, atomic apply and undo without network', async ({ page }, info) => {

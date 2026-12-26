@@ -1,6 +1,6 @@
 import type { ActorTripView, ActorPreference, Day, DomainErrorCode, EntityKind, EntityRef, Evaluation, EvaluationContext, ManualCommand,
   OperationReceipt, PrivateChecklistItem, PrivateNote, SavedBefore, SharedChecklistItem, StoredOperation, TripPreference, TripSnapshot, UnscheduledPlace } from './types.ts';
-import { PRIVATE_SCOPED_KINDS } from './types.ts';
+import { DEFAULT_CURRENCY, DEFAULT_TIME_ZONE, PRIVATE_SCOPED_KINDS } from './types.ts';
 import { canonicalJson, cloneJson, DomainValidationError, validateCommand, validateContext, validateTripSnapshot } from './validation.ts';
 
 const rejected = (code: DomainErrorCode): Evaluation => ({ status: 'REJECTED', code });
@@ -156,6 +156,7 @@ export function evaluateCommand(snapshotInput: TripSnapshot | null, commandInput
   if (command.kind === 'createTrip') {
     if (snapshot !== null) return rejected('CONFLICT');
     const trip = { id: command.tripId, creatorId: actorId, ownerId: actorId, title: command.title,
+      currency: command.currency ?? command.budget?.currency ?? DEFAULT_CURRENCY, timeZone: command.timeZone ?? DEFAULT_TIME_ZONE,
       planningVersion: 0, membershipVersion: 0, members: [{ actorId, role: 'owner' as const, active: true }], budget: cloneJson(command.budget) };
     const next: TripSnapshot = { schemaVersion: 2, localRevision: 1, trip, days: [], places: [], visits: [], privateNotes: [],
       unscheduledPlaces: [], tripPreferences: [], actorPreferences: [], sharedChecklistItems: [], privateChecklistItems: [],
