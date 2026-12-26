@@ -1,7 +1,26 @@
 import { describe, expect, it } from 'vitest';
-import { monitorFrameRate } from './quality';
+import { lowerQuality, monitorFrameRate } from './quality';
 
 describe('island adaptive quality', () => {
+  it('reacts to two consecutive half-second stalls before a full window elapses', () => {
+    const frame = monitorFrameRate();
+    expect(frame(.55, true)).toBe(false);
+    expect(frame(.03, true)).toBe(false);
+    expect(frame(.55, true)).toBe(false);
+    expect(frame(.52, true)).toBe(true);
+    expect(lowerQuality('auto', .52)).toBe('basic');
+    expect(lowerQuality('full', .52)).toBe('full');
+  });
+
+  it('retains compact effects near 20 fps but simplifies them below 14 fps', () => {
+    const frame = monitorFrameRate(.07);
+    expect(lowerQuality('auto', .06)).toBe('compact');
+    for (let i = 0; i < 32; i++) expect(frame(.05, true)).toBe(false);
+    for (let i = 0; i < 15; i++) expect(frame(.09, true)).toBe(false);
+    expect(frame(.09, true)).toBe(true);
+    expect(lowerQuality('compact', .09)).toBe('basic');
+  });
+
   it('detects two full slow windows regardless of the number of preceding healthy frames', () => {
     for (let prefix = 0; prefix < 8; prefix++) {
       const frame = monitorFrameRate();

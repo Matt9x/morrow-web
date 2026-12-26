@@ -287,6 +287,28 @@ test('sustained slow rendering allows manual recovery without losing the itinera
   expect({ outside, errors }).toEqual({ outside: [], errors: [] });
 });
 
+test('two extreme stalls simplify effects and retain the live canvas, markers and manual quality control', async ({page,baseURL}) => {
+  const runtime = await interceptExternal(page,baseURL);
+  const world = await openHangzhouSample(page);
+  await world.scrollIntoViewIfNeeded();
+  const before = await storedTrip(page);
+  await world.evaluate(async node => {
+    for (let frame = 0; frame < 8 && node.getAttribute('data-quality') !== 'basic'; frame++) {
+      await new Promise(requestAnimationFrame);
+      const until = performance.now() + 525;
+      while (performance.now() < until) { /* reproduce a sustained renderer stall */ }
+    }
+  });
+  await expect(world).toHaveAttribute('data-quality', 'basic');
+  await expect(world.locator('canvas')).toBeVisible();
+  await world.locator('.island-marker[data-visit]').nth(1).click();
+  await expect(page.locator('.island-caption')).toContainText('西湖文化广场');
+  await world.getByRole('button', { name: /恢复完整画质/ }).click();
+  await expect(world).toHaveAttribute('data-quality','full');
+  expect(await storedTrip(page)).toEqual(before);
+  expect(runtime).toEqual({ outside: [], errors: [] });
+});
+
 test('loss of WebGL support falls back to a usable 2D itinerary',async({page,baseURL})=>{
   const runtime=await interceptExternal(page,baseURL);
   await page.addInitScript(()=>{

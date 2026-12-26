@@ -34,7 +34,7 @@ const place: PlaceSite = (site, i, landmarks) => {
 };
 
 function PearlRiverCity({kit,solid,future,select,inspect,reduced}:SceneryProps) {
-  const { regular }=usePaint();
+  const { regular, basic }=usePaint();
   const car=useRef<Group>(null);
   const blossoms=useRef<InstancedMesh>(null);
   const transform=useMemo(()=>new Object3D(),[]);
@@ -72,8 +72,8 @@ function PearlRiverCity({kit,solid,future,select,inspect,reduced}:SceneryProps) 
     {delta.trees.map(({x,z,yaw,size},i)=><group key={i} position={[x,.368,z]} scale={size} rotation-y={yaw}>
       <Piece kit={kit} name="Kapok" onPick={()=>inspect('木棉花道')}/>
     </group>)}
-    <instancedMesh ref={blossoms} args={[kit.Blossom.geometry,regular,blossomCount]}
-      frustumCulled={false} raycast={()=>{}}/>
+    {!basic && <instancedMesh ref={blossoms} args={[kit.Blossom.geometry,regular,blossomCount]}
+      frustumCulled={false} raycast={()=>{}}/>}
     <group ref={car}><Piece kit={kit} name="Tram" moving onPick={()=>pick('TramStop')}/></group>
     {delta.plots.map((p,i)=>p.model && !lots.has(i) && <group key={i} position={[p.x,.31,p.z]} rotation-y={p.yaw}>
       <Piece kit={kit} name={p.model} onPick={()=>inspect(p.name!)}/>

@@ -8,6 +8,7 @@ import { highlightDay } from './projection/highlight';
 import type { ReviewTarget } from '../conversation/diff';
 import { cities, type City } from './cities';
 import { arrange, PLOTS_PER_PAGE } from './layout';
+import { lowerQuality, type Quality } from './quality';
 import Scene, { type CityScene, type Controls } from './Scene';
 
 // Keep every model, layout and animation behind the active city's import.
@@ -57,9 +58,10 @@ export default function LakeWorld({city, doc, dayIndex=0, proposal=null, review,
   const controls = useRef<Controls>(null);
   const [state,setState] = useState<'loading'|'ready'|'fallback'>(()=>(supported ??= webglAvailable())?'loading':'fallback');
   const [spec, setSpec] = useState<CityScene | null>(null);
-  const [quality, setQuality] = useState<'auto' | 'compact' | 'full'>('auto');
-  const economy = quality === 'compact';
-  const lowerLoad = useCallback(() => setQuality(value => value === 'auto' ? 'compact' : value), []);
+  const [quality, setQuality] = useState<Quality>('auto');
+  const basic = quality === 'basic';
+  const economy = quality === 'compact' || basic;
+  const lowerLoad = useCallback((dt: number) => setQuality(value => lowerQuality(value, dt)), []);
   useEffect(() => {
     if (!supported) return;
     let current = true;
@@ -144,16 +146,16 @@ export default function LakeWorld({city, doc, dayIndex=0, proposal=null, review,
   if(state==='fallback') return <>{fallback}<span className="world-fallback">3D 不可用 · 平面示意</span></>;
 
   return <div ref={surface} className={'lake-world'+(!doc?' cover-world':'')} data-state={state}
-    data-quality={economy?"compact":"full"} data-phase={phase} data-ghosts={ghosts.length} data-models={solid.map(s=>s.model).join(',')} data-candidates={ghosts.map(s=>s.model).join(',')} data-flags={solid.filter(s=>s.locked).length}
+    data-quality={economy ? quality : 'full'} data-phase={phase} data-ghosts={ghosts.length} data-models={solid.map(s=>s.model).join(',')} data-candidates={ghosts.map(s=>s.model).join(',')} data-flags={solid.filter(s=>s.locked).length}
     data-route={solid.map(s=>s.id).join('|')} data-draft={changes.length+removals.length>0}
     data-active={visible} data-city={city} aria-label={name+' · '+water+'微缩世界'}>
     <div className="islet-shadow" aria-hidden="true"/>
     {spec && <RendererBoundary onFail={onLoss}>
-      <Canvas orthographic shadows={!economy} flat dpr={economy ? .60 : [1,1.6]} frameloop="demand"
+      <Canvas orthographic shadows={!economy} flat dpr={basic ? .5 : economy ? .60 : [1,1.6]} frameloop="demand"
         gl={{antialias:true,alpha:true,powerPreference:'default'}} camera={{position:[3,10,13],near:.1,far:55}}
         onPointerMissed={()=>inspect('')}>
         <Suspense fallback={null}>
-          <Scene spec={spec} city={city} economy={economy} lowerLoad={quality === 'auto' ? lowerLoad : undefined}
+          <Scene spec={spec} city={city} economy={economy} basic={basic} lowerLoad={quality === 'full' || basic ? undefined : lowerLoad}
             solid={solid} future={future} selected={selected} select={choose} inspect={doc?inspect:()=>{}}
             surface={surface} controls={controls} active={visible} reduced={reduced} hour={hour} day={dayIndex}
             storageKey={key} onReady={onReady} onLoss={onLoss} onStorageError={onStorageError}/>
@@ -162,7 +164,7 @@ export default function LakeWorld({city, doc, dayIndex=0, proposal=null, review,
     </RendererBoundary>}
     {quality !== 'auto' && <button type="button" className="world-quality"
       onClick={() => setQuality(economy ? 'full' : 'auto')}>
-      {economy ? '流畅模式 · 恢复完整画质' : '恢复自动画质'}
+      {basic ? '精简特效 · 恢复完整画质' : economy ? '流畅模式 · 恢复完整画质' : '恢复自动画质'}
     </button>}
     {state==='loading' && <div className="island-art world-loading" aria-label={'正在打开'+name+'浮岛'} />}
     {doc && <>

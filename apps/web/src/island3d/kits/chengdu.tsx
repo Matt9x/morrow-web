@@ -36,10 +36,10 @@ const place: PlaceSite = (site, i, landmarks) => {
 };
 
 function TeaGarden({kit,solid,select,inspect,reduced}:SceneryProps) {
-  const {regular,compact,air}=usePaint();
+  const {regular,compact,basic,air}=usePaint();
   const clock=useMemo(()=>({value:0}),[]);
-  const bamboo=useMemo(()=>bambooMaterial(clock,compact),[clock,compact]);
-  const steam=useMemo(()=>teaVapor(clock,air.pixelHeight),[clock,air]);
+  const bamboo=useMemo(()=>basic ? null : bambooMaterial(clock,compact),[clock,compact,basic]);
+  const steam=useMemo(()=>basic ? null : teaVapor(clock,air.pixelHeight),[clock,air,basic]);
   const eyes=useRef<Mesh>(null);
   const lantern=useRef<PointLight>(null);
   const tableLight=useRef<PointLight>(null);
@@ -49,8 +49,8 @@ function TeaGarden({kit,solid,select,inspect,reduced}:SceneryProps) {
     if(stop) select(stop.id);
     else inspect(garden.landmarks[model as keyof typeof garden.landmarks].name);
   };
-  useEffect(()=>()=>bamboo.dispose(),[bamboo]);
-  useEffect(()=>()=>{steam.material.dispose();steam.geometry.dispose();},[steam]);
+  useEffect(()=>()=>bamboo?.dispose(),[bamboo]);
+  useEffect(()=>()=>{steam?.material.dispose();steam?.geometry.dispose();},[steam]);
   useFrame((_,dt)=>{
     if(!reduced) clock.value+=Math.min(.09,dt);
     if(eyes.current) eyes.current.scale.y=reduced?1:blinkScale(clock.value);
@@ -61,15 +61,15 @@ function TeaGarden({kit,solid,select,inspect,reduced}:SceneryProps) {
     <pointLight ref={lantern} position={[-1.84,3.33,1.42]} distance={5.23} intensity={0} color="#ffdaa1"/>
     <pointLight ref={tableLight} position={[2.61,2.37,3.05]} distance={2.9} intensity={0} color="#ffca78"/>
     <Piece kit={kit} name="Garden" />
-    <mesh geometry={kit.Bamboo.geometry} material={bamboo} receiveShadow
+    <mesh geometry={kit.Bamboo.geometry} material={bamboo ?? regular} receiveShadow
       onClick={e=>hit(e,()=>inspect('竹林步道'))}/>
     {gardenLandmarks.map(p=><group key={p.model} position={[p.x,p.y,p.z]} rotation-y={p.yaw} scale={p.scale}>
       <Piece kit={kit} name={p.model} onPick={()=>pick(p.model)}/>
       {p.model==='Panda' && <mesh ref={eyes} geometry={kit.Eyes.geometry} material={regular}
         position={[0,pivot.y,pivot.z]} rotation-x={pivot.pitch} onClick={e=>hit(e,()=>pick('Panda'))}/>}
     </group>)}
-    <points geometry={steam.geometry} material={steam.material} position={steamOrigin}
-      frustumCulled={false} raycast={()=>{}}/>
+    {steam && <points geometry={steam.geometry} material={steam.material} position={steamOrigin}
+      frustumCulled={false} raycast={()=>{}}/>}
   </>;
 }
 

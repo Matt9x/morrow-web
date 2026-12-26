@@ -3,7 +3,7 @@ import { useFrame, useLoader, useThree, type ThreeEvent } from '@react-three/fib
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { lakeMaterial } from './water';
-import { makeAtmosphere, paintMaterial, glowGeometry, glowMaterial } from './finishes';
+import { makeAtmosphere, paintMaterial, basicPaint, glowGeometry, glowMaterial } from './finishes';
 import { lightAt } from './light';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { Color, Vector3, Spherical, QuadraticBezierCurve3, TubeGeometry, type OrthographicCamera, type Mesh, type Group, type DirectionalLight, type HemisphereLight } from 'three';
@@ -29,10 +29,11 @@ export type CityScene = {
   ferryPose?: typeof import('./river').ferryPose;
   canal?: { shape: typeof import('./suzhou.json').canal; scale: number; boat: string; pose: typeof import('./suzhou').wupengPose };
 };
-function createPaint(compact: boolean, air: ReturnType<typeof makeAtmosphere>, city: City, spec: CityScene) {
-  return { compact, air, rings: spec.rings, lights: spec.lights,
-    regular:paintMaterial(air,compact,false,city,false,spec.panda), landscape:paintMaterial(air,compact,true,city,false,spec.panda),
-    canton:city==='guangzhou' ? paintMaterial(air,compact,false,city,true) : null, halo:glowMaterial(air) };
+function createPaint(compact: boolean, basic: boolean, air: ReturnType<typeof makeAtmosphere>, city: City, spec: CityScene) {
+  const paint = (landscape: boolean) => basic ? basicPaint(air) : paintMaterial(air,compact,landscape,city,false,spec.panda);
+  return { compact, basic, air, rings: spec.rings, lights: spec.lights,
+    regular:paint(false), landscape:paint(true),
+    canton:!basic && city==='guangzhou' ? paintMaterial(air,compact,false,city,true) : null, halo:glowMaterial(air) };
 }
 const Palette=createContext<ReturnType<typeof createPaint> | null>(null);
 export const usePaint=()=>useContext(Palette)!;
@@ -45,7 +46,7 @@ type Content = {
 export type Props = Content & {
   spec: CityScene;
   surface: Ref<HTMLDivElement>; controls: Ref<Controls>; day: number; storageKey: string;
-  onReady: () => void; onLoss: () => void; onStorageError: () => void; active: boolean; economy: boolean; lowerLoad?: () => void;
+  onReady: () => void; onLoss: () => void; onStorageError: () => void; active: boolean; economy: boolean; basic: boolean; lowerLoad?: (seconds: number) => void;
 };
 const useKit = (url: string) => {
   const { nodes } = useLoader(GLTFLoader, url, loader=>loader.setMeshoptDecoder(MeshoptDecoder));
@@ -214,8 +215,8 @@ function Light({hour,reduced}:Pick<Props,'hour'|'reduced'>) {
 
 function Harbor({kit,inspect,reduced,city,spec}: Pick<Props,'inspect'|'reduced'|'city'|'spec'> & {kit:Kit}) {
   const river=city!=='hangzhou';
-  const { air, compact }=usePaint();
-  const lake=useMemo(()=>lakeMaterial(air,compact,city,spec.canal?.shape),[air,compact,city,spec]);
+  const { air, compact, basic }=usePaint();
+  const lake=useMemo(()=>lakeMaterial(air,compact,city,spec.canal?.shape,basic),[air,compact,basic,city,spec]);
   const water=useRef<Mesh>(null);
   useEffect(()=>()=>lake.dispose(),[lake]);
   const ship=useRef<Group>(null);
@@ -416,7 +417,7 @@ export default function Scene(props: Props) {
   const {invalidate,gl}=useThree();
   const {onReady,onLoss,active,reduced,inspect,economy,lowerLoad}=props;
   const air=useMemo(makeAtmosphere,[]);
-  const paint=useMemo(()=>createPaint(economy,air,props.city,spec),[economy,air,props.city,spec]);
+  const paint=useMemo(()=>createPaint(economy,props.basic,air,props.city,spec),[economy,props.basic,air,props.city,spec]);
   const lampPositions=useMemo(()=>glowGeometry(kit.Ground.geometry, .29),[kit]);
   useLayoutEffect(()=>{
     const position=lampPositions.getAttribute('position');
@@ -436,9 +437,9 @@ export default function Scene(props: Props) {
     paint.halo.visible=air.lanterns.value>.05;
   },-1);
   const pier = props.solid.find(site=>site.landmark==='Pier'||site.landmark==='Quay');
-  const sampleFrame = useMemo(monitorFrameRate, [active, reduced, lowerLoad]);
+  const sampleFrame = useMemo(()=>monitorFrameRate(economy ? .07 : .046), [active, reduced, economy, lowerLoad]);
   useFrame((_,dt)=>{
-    if (lowerLoad && sampleFrame(dt, active && !reduced)) lowerLoad();
+    if (lowerLoad && sampleFrame(dt, active && !reduced)) lowerLoad(dt);
   });
   useLayoutEffect(()=>{
     gl.shadowMap.autoUpdate=false; gl.shadowMap.needsUpdate=true;

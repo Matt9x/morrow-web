@@ -20,6 +20,31 @@ export function makeAtmosphere(): Atmosphere {
   };
 }
 
+// On severe stalls use the model's baked occlusion and vertex lighting. Keep
+// day/night contrast and illuminated windows without per-pixel lighting loops.
+export function basicPaint(air: Atmosphere) {
+  return new ShaderMaterial({
+    vertexColors: true, uniforms: { uLamps: air.lanterns },
+    vertexShader: `
+      uniform float uLamps;
+      varying vec3 vPaint;
+      void main() {
+        vec3 n = normalize(mat3(modelMatrix) * normal);
+        float sun = max(0., dot(n, normalize(vec3(-.7,1.,.4))));
+        vec3 sky = mix(vec3(.54,.56,.60), vec3(.10,.14,.27), uLamps);
+        vPaint = color.rgb * (sky + sun * mix(vec3(.98,.89,.72),vec3(.25,.27,.48),uLamps));
+        vPaint += uLamps * step(.77,uv.y) * mix(vec3(1.,.07,.01),vec3(1.6,.64,.14),step(.85,uv.y));
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.);
+      }`,
+    fragmentShader: `
+      varying vec3 vPaint;
+      void main() {
+        gl_FragColor = vec4(vPaint, 1.);
+        #include <colorspace_fragment>
+      }`,
+  });
+}
+
 // Each vertex carries roughness and a discrete finish in UV0. The original paint and baked
 // occlusion stay in COLOR_0, so a whole building still shares one indexed geometry and draw.
 export function paintMaterial(air: Atmosphere, compact: boolean, landscape = false, city: City = 'hangzhou', canton = false, panda?: { x: number; z: number }) {
