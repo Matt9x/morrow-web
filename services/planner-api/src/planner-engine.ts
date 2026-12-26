@@ -2,7 +2,7 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { generateText, streamText, tool, type LanguageModelUsage } from 'ai';
 import { z } from 'zod';
 import { departureTimeSchema, queryKey, transitDeparture } from './route-utils.ts';
-import { createId, applyChanges, applyProposal, canRepairConflict, currencyDefinition, isLocked, localInstant, readProtection, type PlaceCandidate, type PlanChange, type PlanProposal, type RouteFact, type TripDocument, type ValidationResult } from '@morrow/web-core';
+import { createId, applyChanges, applyProposal, canRepairConflict, currencyDefinition, isLocked, localInstant, readProtection, routeLegAt, type PlaceCandidate, type PlanChange, type PlanProposal, type RouteFact, type TripDocument, type ValidationResult } from '@morrow/web-core';
 
 export type PlannerInput = {
   document: TripDocument; prompt: string; mode: 'generate' | 'adjust'; places: Map<string, PlaceCandidate>;
@@ -62,10 +62,10 @@ function repairContext(document: TripDocument, changes: PlanChange[], failures: 
     const details = candidate.dayDetails[day.id];
     const connections = visits.flatMap((v, i) => {
       const previous = visits[i - 1];
-      const leg = details?.legs[i];
+      const leg = routeLegAt(details, i);
       const minutes = leg?.durationMinutes;
       const previousId = previous?.placeId ?? details?.anchor?.id;
-      if (!v.timing || minutes == null || leg.fromPlaceId !== previousId || leg.toPlaceId !== v.placeId) return [];
+      if (!v.timing || !leg || minutes == null || leg.fromPlaceId !== previousId || leg.toPlaceId !== v.placeId) return [];
       const departure = previous?.timing?.depart ?? localInstant(day.date, document.request.dailyStart, timeZone);
       if (!departure) return [];
       const arrival = Date.parse(departure) + minutes * 60000;

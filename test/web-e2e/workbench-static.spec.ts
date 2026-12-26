@@ -184,7 +184,7 @@ test('direct AMap fixture survives reload and returns time-bound legs without a 
     const url = new URL(route.request().url());
     const name = url.searchParams.get('keywords');
     if (name) {
-      const position = ['起点','公园','终点'].indexOf(name);
+      const position = ['起点','公园','终点','博物院','茶社','古街','书屋'].indexOf(name);
       return route.fulfill({ json: { status: '1', pois: [{ id: 'poi' + position, name, citycode: '0571', location: '120.1' + position + ',30.26' }] } });
     }
     expect(url.pathname).toBe('/v5/direction/transit/integrated');
@@ -207,6 +207,27 @@ test('direct AMap fixture survives reload and returns time-bound legs without a 
   expect(legs).toBe(2);
   await page.reload();
   await expect(page.locator('.route-leg')).toHaveCount(2);
+
+  for (const name of ['博物院', '茶社', '古街', '书屋']) {
+    await page.getByPlaceholder('搜索真实地点').fill(name);
+    await button(page, '搜索地点').click();
+    await button(page, '添加' + name + '到行程').click();
+    await expect(page.locator('.visit-list')).toContainText(name);
+  }
+  await button(page, '查询当日路线').click();
+  await expect(page.locator('.route-leg')).toHaveCount(6);
+  const baseline = legs;
+  await button(page, '编辑茶社').click();
+  await dialog.getByLabel('到达时间').fill('13:00');
+  await dialog.getByLabel('离开时间').fill('14:00');
+  await button(page, '保存').click();
+  await expect(page.locator('.route-leg')).toHaveCount(4);
+  await expect(page.locator('.route-total')).toHaveCount(0);
+  await page.reload();
+  await expect(page.locator('.route-leg')).toHaveCount(4);
+  await button(page, '查询当日路线').click();
+  await expect(page.locator('.route-leg')).toHaveCount(6);
+  expect(legs - baseline).toBe(2);
 });
 
 test('a stale conversation in a second tab cannot overwrite a booking', async ({ page, context }) => {

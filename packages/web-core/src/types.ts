@@ -26,7 +26,9 @@ export type VisitDetails = { mustVisit: boolean; costMinor: number | null; inter
   openingWindow: { start: string; end: string } | null };
 export type BookingDetails = { category: 'lodging' | 'transit' | 'activity' | 'other';
   confirmedAt: string | null; trainCode: string | null; remark: string | null };
-export type DayDetails = { anchor: PlaceCandidate | null; endAnchor?: PlaceCandidate | null; legs: RouteFact[] };
+export type DayDetails = { anchor: PlaceCandidate | null; endAnchor?: PlaceCandidate | null; legs: RouteFact[];
+  /** Positions in the full itinerary for a partially invalidated route. Omitted for dense legs. */
+  legSlots?: number[] };
 export type PlanEvent = { kind: 'travel' | 'stay' | 'buffer'; start: string; end: string; visitId: string | null };
 
 export type PlanChange =

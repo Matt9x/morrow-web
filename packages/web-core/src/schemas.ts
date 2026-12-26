@@ -57,7 +57,10 @@ const changeSchema = z.discriminatedUnion('kind', [
 ]);
 const commonDocumentShape = { schemaVersion: z.literal(1), id: nonempty, revision: z.number().int().nonnegative(), updatedAt: z.string(),
   confirmedDecisions: z.array(z.string()), core: z.unknown(), request: TripRequestSchema,
-  dayDetails: z.record(z.string(), z.object({ anchor: PlaceCandidateSchema.nullable(), endAnchor: PlaceCandidateSchema.nullable().optional(), legs: z.array(RouteFactSchema) }).strict()),
+  dayDetails: z.record(z.string(), z.object({ anchor: PlaceCandidateSchema.nullable(), endAnchor: PlaceCandidateSchema.nullable().optional(),
+    legs: z.array(RouteFactSchema), legSlots: z.array(z.number().int().nonnegative()).optional(),
+  }).strict().refine(day => !day.legSlots || (day.legSlots.length === day.legs.length &&
+    day.legSlots.every((slot, i, slots) => i === 0 || slot > slots[i - 1]!)))),
   visitDetails: z.record(z.string(), VisitDetailsSchema), placeDetails: z.record(z.string(), PlaceCandidateSchema).default({}), facts: z.array(RouteFactSchema),
   events: z.array(z.object({ kind: z.enum(['travel', 'stay', 'buffer']), start: z.string(), end: z.string(), visitId: z.string().nullable() }).strict()) };
 // Web rows and undo snapshots are migrated in memory before validating.

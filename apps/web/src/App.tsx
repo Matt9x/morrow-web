@@ -7,7 +7,7 @@ import {
 } from 'lucide-react';
 import {
   applyChanges, reviewWithExceptions, createId, createSampleTrip, createTripDocument, exportBackup, exportMarkdown,
-  importBackup, isLocked, protectedAnchorFindings, readProtection, validatePlan,
+  importBackup, isLocked, protectedAnchorFindings, readProtection, reusableTransit, routeLegAt, validatePlan,
   amountText, currencyUnit, DEFAULT_CURRENCY, DEFAULT_TIME_ZONE, displayMoney, localInstant, parseAmount, tripClock,
 } from '@morrow/web-core';
 import type { PlanChange, PlanProposal, PlaceCandidate, ProtectionReason, TripDocument, TripRequest, ValidationFinding, ValidationResult } from '@morrow/web-core';
@@ -229,6 +229,7 @@ export default function App() {
   const activeStop = currentDay?.visitIds.includes(focusedStop) ? focusedStop : currentDay?.visitIds[0] ?? '';
   const currentDayDetails = currentDay && doc ? doc.dayDetails[currentDay.id] : undefined;
   const currentLegs = currentDayDetails?.legs ?? [];
+  const missingLegs = (currentDay?.visitIds.length ?? 0) + 1 - currentLegs.length;
   const dayVisits = useMemo(() => currentDay ? currentDay.visitIds.map((id) => ({ visit: doc?.core.visits.find((v) => v.id === id), place: doc?.core.places.find((p) => p.id === doc.core.visits.find((v) => v.id === id)?.placeId) })).filter((v): v is { visit: NonNullable<typeof v.visit>; place: NonNullable<typeof v.place> } => Boolean(v.visit && v.place)) : [], [currentDay, doc]);
   const validation = doc ? validatePlan(doc) : null;
   const isSynthetic = Boolean(doc?.request.preferences.includes('SYNTHETIC PUBLIC SAMPLE'));
@@ -597,9 +598,13 @@ export default function App() {
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
     setRouteBusy(true); setError(''); setFeedback('正在按需查询当日路线…');
     try {
+      const now = Date.now();
       const legs = await Promise.all(stops.slice(1).map(async (to, index) => {
         const from = stops[index]!;
         const departureTime = index === 0 ? doc.request.dailyStart : dayVisits[index - 1]?.visit.timing?.depart ? clockLabel(dayVisits[index - 1]!.visit.timing!.depart) : undefined;
+        // Fill gaps after an edit. An explicit refresh of a complete day still fetches fresh evidence.
+        const cached = missingLegs > 0 && reusableTransit(routeLegAt(details, index), from.id, to!.id, currentDay.date, departureTime, now);
+        if (cached) return cached;
         if (directMap) return estimateRoute(connections.amapKey, from, to!, 'transit', currentDay.date, departureTime, doc.request.city, signal);
         const response = await gatewayRequest('routes/estimate', csrfToken, { city: doc.request.city, from, to, mode: 'transit', date: currentDay.date, departureTime }, signal);
         const data = await response.json() as { routes?: TripDocument['facts'] };
@@ -992,11 +997,11 @@ export default function App() {
             {mapAvailable && mapStatus === 'ready' && <div className="map-legend"><span><i className="legend-pin" />有坐标的地点</span><span><i className="legend-hollow" />缺少坐标</span><span className="map-source">地图来源：高德地图</span></div>}</>}
 
             <section className="route-section" id="route-section" data-cursor="map" data-cursor-label="路线" aria-labelledby="route-title">
-              {view !== 'classic' && currentLegs.length > 0 && currentLegs.every(leg => leg.durationMinutes !== null) && <div className="route-total" aria-label={'当日交通 ' + currentLegs.reduce((sum, leg) => sum + (leg.durationMinutes ?? 0), 0) + ' 分钟'}>
+              {view !== 'classic' && missingLegs === 0 && currentDayDetails?.anchor && currentDayDetails.endAnchor && currentLegs.every(leg => leg.durationMinutes !== null) && <div className="route-total" aria-label={'当日交通 ' + currentLegs.reduce((sum, leg) => sum + (leg.durationMinutes ?? 0), 0) + ' 分钟'}>
                 <Count value={currentLegs.reduce((sum, leg) => sum + (leg.durationMinutes ?? 0), 0)} /> <span>分钟</span>
               </div>}
               <div className="route-summary">
-                <div><h3 id="route-title">当日路线</h3><span><span className="num">{currentLegs.length}</span> 段</span></div>
+                <div><h3 id="route-title">当日路线</h3><span><span className="num">{currentLegs.length}</span> 段{currentLegs.length > 0 && missingLegs > 0 && ` · 缺 ${missingLegs} 段`}</span></div>
               </div>
               {currentLegs.length === 0 && <div className="route-empty"><span className="route-empty-rule" aria-hidden="true" /><p>暂无路线</p></div>}
               {currentLegs.length > 0 && <ol className="route-leg-list" role="list" aria-label="当日交通路线详情">{currentLegs.map((fact, index) => {
