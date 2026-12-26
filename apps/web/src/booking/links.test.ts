@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createTripDocument, applyChanges } from '@morrow/web-core';
+import { createSampleTrip, createTripDocument, applyChanges } from '@morrow/web-core';
 import { buildBookingLinks } from './links.ts';
 
 function fixture() {
@@ -14,6 +14,32 @@ function fixture() {
 }
 
 describe('booking external links', () => {
+  it.each(Object.entries({ 杭州: 17, 上海: 2, 重庆: 4, 广州: 32, 成都: 28, 苏州: 14 }))('opens the Ctrip hotel list for %s', (city, id) => {
+    const { doc, visitId } = fixture();
+    for (const value of [city, ` ${city}市 `]) {
+      doc.request.city = value;
+      const hotel = buildBookingLinks(doc, visitId).find(link => link.label === '携程酒店')!;
+      expect(new URL(hotel.href).searchParams.get('city')).toBe(String(id));
+    }
+  });
+
+  it.each([['walk', 'walk'], ['transit', 'bus'], ['drive', 'car'], ['unknown', 'car']] as const)(
+    'uses the incoming %s leg for AMap, including partial routes', (mode, expected) => {
+      const doc = createSampleTrip('杭州', 1);
+      const day = doc.core.days[0]!;
+      const { legs } = doc.dayDetails[day.id]!;
+      const visitId = day.visitIds[1]!;
+      doc.core.places[1]!.coordinate = { latitude: 30.28, longitude: 120.16, crs: 'GCJ-02' };
+      legs[1]!.mode = mode;
+      legs[2]!.mode = 'walk';
+      const navigation = () => new URL(buildBookingLinks(doc, visitId).find(link => link.label === '高德导航')!.href);
+      expect(navigation().searchParams.get('mode')).toBe(expected);
+      legs.shift();
+      expect(navigation().searchParams.get('mode')).toBe(expected);
+      legs[0]!.fromPlaceId = 'unrelated';
+      expect(navigation().searchParams.get('mode')).toBe('car');
+    });
+
   it('encodes city, place, date and coordinates into Amap and Ctrip links', () => {
     const { doc, visitId } = fixture();
     const links = buildBookingLinks(doc, visitId);

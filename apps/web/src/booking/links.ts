@@ -1,7 +1,8 @@
 import type { TripDocument } from '@morrow/web-core';
 
 // IDs for the sample destinations and common gateways from https://hotels.ctrip.com/citylist
-const hotelCities = new Map(Object.entries({ 北京: 1, 上海: 2, 杭州: 17, 成都: 28, 深圳: 30, 南京: 12, 苏州: 14, 广州: 32, 宁波: 375 }));
+const hotelCities = new Map(Object.entries({ 北京: 1, 上海: 2, 重庆: 4, 杭州: 17, 成都: 28, 深圳: 30, 南京: 12, 苏州: 14, 广州: 32, 宁波: 375 }));
+const navigationModes = { walk: 'walk', transit: 'bus', drive: 'car', unknown: 'car' } as const;
 
 export type BookingLink = { label: string; href: string };
 
@@ -30,8 +31,14 @@ export function buildBookingLinks(doc: TripDocument, visitId: string): BookingLi
 
   if (coordinate) {
     const position = coordinate.longitude + ',' + coordinate.latitude;
+    const details = doc.dayDetails[day.id];
+    const index = day.visitIds.indexOf(visitId);
+    const from = index === 0 ? details?.anchor?.id : doc.core.visits.find(v => v.id === day.visitIds[index - 1])?.placeId;
+    const incoming = details?.legs.find(leg => leg.toPlaceId === place.id && (!from || leg.fromPlaceId === from)
+      && (!leg.applicableDate || leg.applicableDate === day.date));
+    const mode = navigationModes[incoming?.mode ?? 'unknown'];
     links.push({ label: '高德地点', href: 'https://uri.amap.com/marker?position=' + encodeURIComponent(position) + '&name=' + encodeURIComponent(locationName) + '&coordinate=gaode&callnative=1' });
-    links.push({ label: '高德导航', href: 'https://uri.amap.com/navigation?to=' + encodeURIComponent(position + ',' + locationName) + '&mode=car&coordinate=gaode&callnative=1' });
+    links.push({ label: '高德导航', href: 'https://uri.amap.com/navigation?to=' + encodeURIComponent(position + ',' + locationName) + '&mode=' + mode + '&coordinate=gaode&callnative=1' });
   }
   links.push({ label: '高德搜索', href: 'https://uri.amap.com/search?keyword=' + encodedQuery + '&city=' + encodedCity + '&callnative=1' });
   links.push({ label: '携程酒店', href: 'https://hotels.ctrip.com/hotels/list?' + (cityId ? 'city=' + cityId + '&' : '') + 'cityName=' + encodedCity + '&checkin=' + encodedDate + '&checkout=' + encodeURIComponent(nextDate(day.date)) });
