@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { expect, test, type Page } from '@playwright/test';
 
 async function trip(page: Page) {
@@ -78,7 +79,7 @@ test('static booking, linked preview, atomic apply and undo without network', as
   await page.evaluate(() => { window.scrollTo(0, 0); return document.fonts.ready; });
   await page.screenshot({ path: info.outputPath('diff.png'), animations: 'disabled' });
   await button(page, '连接设置').click();
-  await expect(dialog.getByText('仅保存在当前浏览器 localStorage，不上传任何服务器')).toBeVisible();
+  await expect(dialog.getByText('默认保存到当前浏览器的 localStorage。')).toBeVisible();
   await page.mouse.move(8, 8);
   await page.screenshot({ path: info.outputPath('connections.png'), animations: 'disabled' });
   await page.keyboard.press('Escape');
@@ -121,6 +122,112 @@ test('mobile navigation stays fixed, cancel is inert, added stop previews before
   await button(page, '确认应用').click();
   await button(page, '行程').click();
   await expect(page.locator('.visit-list')).toContainText('晚餐');
+});
+
+test('session-only connections survive reload, stay in this tab and clear without touching trips', async ({page, context}, info) => {
+  const before = await trip(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const saved = () => page.evaluate(() => {
+    const key = 'morrow.connections.v1';
+    return {session: !!sessionStorage.getItem(key), local: !!localStorage.getItem(key)};
+  });
+  const outside: string[] = [];
+  page.on('request', request => {
+    if (new URL(request.url()).origin !== new URL(page.url()).origin) outside.push(request.method());
+  });
+  const dialog = page.getByRole('dialog');
+  await button(page,'连接设置').click();
+  const session = dialog.getByRole('checkbox', {name:/仅本次会话保存/});
+  await expect(session).not.toBeChecked();
+  await dialog.getByLabel('高德 Web 服务 Key').fill('local-placeholder');
+  await button(page,'保存配置').click();
+  expect(await saved()).toEqual({session:false,local:true});
+  await session.check();
+  expect(await saved()).toEqual({session:false,local:true});
+  await button(page,'保存配置').click();
+  expect(await saved()).toEqual({session:true,local:false});
+  await page.reload();
+  await button(page,'连接设置').click();
+  await expect(session).toBeChecked();
+  await expect(dialog.getByLabel('高德 Web 服务 Key')).not.toHaveValue('');
+  await expect(button(page,'清空本地密钥')).toBeInViewport();
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await dialog.screenshot({path:info.outputPath('session.png')});
+  const other = await context.newPage();
+  try {
+    await other.goto('./');
+    expect(await other.evaluate(() => !sessionStorage.getItem('morrow.connections.v1'))).toBe(true);
+  } finally { await other.close(); }
+  await button(page,'清空本地密钥').click();
+  expect(await saved()).toEqual({session:false,local:false});
+  await expect(dialog.getByLabel('高德 Web 服务 Key')).toHaveValue('');
+  expect(await trip(page)).toEqual(before);
+  expect(outside).toEqual([]);
+});
+
+test('Chrome distinguishes CORS, HTTP 401 and a closed loopback endpoint', async ({context,baseURL}, info) => {
+  // Use a separate page without Playwright routing. Routing can answer the
+  // browser's preflight itself, which would invalidate this real CORS check.
+  const page = await context.newPage();
+  const outside: string[] = [];
+  const methods: string[] = [];
+  let sentCredentials = false;
+  let allowOrigin = false;
+  const server = createServer((request, response) => {
+    methods.push(request.method!);
+    if (allowOrigin) {
+      response.writeHead(request.method === 'OPTIONS' ? 204 : 401, {
+        'Access-Control-Allow-Origin': new URL(baseURL!).origin,
+        'Access-Control-Allow-Methods': 'POST',
+        'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+      }).end();
+      return;
+    }
+    sentCredentials ||= Boolean(request.headers.authorization || request.headers.cookie || request.url?.includes('?'));
+    // Deliberately omit access-control headers. Chrome must refuse the credentialed POST.
+    response.writeHead(204).end();
+  });
+  await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('No loopback port');
+  const origin = 'http://127.0.0.1:' + address.port;
+  const dialog = page.getByRole('dialog');
+  const alert = dialog.getByRole('alert');
+  try {
+    page.on('request', request => {
+      if (![origin, new URL(baseURL!).origin].includes(new URL(request.url()).origin)) outside.push(request.method());
+    });
+    await page.goto('./');
+    await button(page,'连接设置').click();
+    await dialog.getByLabel('OpenAI 兼容 Base URL').fill(origin + '/v1');
+    await dialog.getByLabel('OpenAI 兼容 Model').fill('loopback');
+    await dialog.getByLabel('OpenAI 兼容 API Key').fill('diagnostic-placeholder');
+    await button(page,'手动测试连接').click();
+    await expect(alert).toContainText('CORS');
+    await expect(alert).toContainText('pnpm web:start');
+    await expect(alert.locator('span')).toBeInViewport({ ratio: 1 });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(alert.locator('span')).toBeInViewport({ ratio: 1 });
+    await dialog.screenshot({path:info.outputPath('cors-mobile.png')});
+    await page.setViewportSize({ width: 1360, height: 900 });
+    expect(methods).toContain('OPTIONS');
+    expect(methods).toContain('HEAD');
+    expect(methods).not.toContain('POST');
+    expect(sentCredentials).toBe(false);
+    await dialog.screenshot({path:info.outputPath('cors.png')});
+    allowOrigin = true;
+    await button(page,'手动测试连接').click();
+    await expect(alert).toContainText('密钥无效');
+    expect(methods.filter(method => method === 'POST')).toHaveLength(1);
+    expect(methods.filter(method => method === 'HEAD')).toHaveLength(1);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+  await button(page,'手动测试连接').click();
+  await expect(alert).toContainText('模型端点不可达');
+  await expect(alert).not.toContainText('CORS');
+  expect(outside).toEqual([]);
+  expect(await page.evaluate(() => !sessionStorage.getItem('morrow.connections.v1') && !localStorage.getItem('morrow.connections.v1'))).toBe(true);
 });
 
 test('BYOK model uses actual browser SDK against a streamed fixture, handles errors and clears locally', async ({ page }) => {

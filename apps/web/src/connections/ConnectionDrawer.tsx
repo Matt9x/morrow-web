@@ -4,7 +4,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { NativeDialog } from '@/components/native-dialog';
 import {
-  clearConnections, emptyConnections, hasMap, hasModel, normalizeConnections, readConnections, validateBaseURL, writeConnections,
+  clearConnections, emptyConnections, hasMap, hasModel, normalizeConnections, readSavedConnections, validateBaseURL, writeConnections,
   type Connections,
 } from './config';
 import './connection-drawer.css';
@@ -38,7 +38,7 @@ function sanitizeStatus(message: string, config: Connections): string {
 }
 
 export default function ConnectionDrawer({ onClose, onChange, onTest, onGateway }: Props) {
-  const [draft, setDraft] = useState<Connections>(() => readConnections());
+  const [{config: draft, scope}, setEntry] = useState(readSavedConnections);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [testing, setTesting] = useState(false);
@@ -48,13 +48,18 @@ export default function ConnectionDrawer({ onClose, onChange, onTest, onGateway 
     request.current = null;
   }, []);
 
-  const update = (field: keyof Connections, value: string) => {
+  const cancelTest = () => {
     request.current?.abort();
     request.current = null;
     setTesting(false);
+  };
+  const update = (field: keyof Connections, value: string) => {
+    cancelTest();
     setNotice(testing ? '已取消之前的连接测试。' : '');
     setError('');
-    setDraft((current) => ({ ...current, [field]: value, ...(field === 'baseURL' && value.trim() !== current.baseURL.trim() ? { apiKey: '' } : {}) }));
+    setEntry(({config, scope}) => ({ scope, config: {
+      ...config, [field]: value, ...(field === 'baseURL' && value.trim() !== config.baseURL.trim() ? { apiKey: '' } : {}),
+    } }));
   };
 
   const validate = (): string | null => {
@@ -78,32 +83,31 @@ export default function ConnectionDrawer({ onClose, onChange, onTest, onGateway 
     }
     const config = normalizeConnections(draft);
     try {
-      writeConnections(config);
-      setDraft(config);
+      cancelTest();
+      writeConnections(config, scope);
+      setEntry({ config, scope });
       onChange(config);
-      setNotice('配置已保存在此浏览器。保存不会自动发起请求。');
+      setNotice(scope === 'session' ? '仅保存在当前标签页，刷新后仍可用。' : '配置已保存在此浏览器。保存不会自动发起请求。');
       setError('');
     } catch {
-      setError('浏览器未能保存配置。请检查本地存储空间或隐私设置。');
+      setError(scope === 'session' ? '会话保存失败，原有长期配置可能仍在浏览器中。请检查权限或清空本地密钥。' : '浏览器未能保存配置。请检查本地存储空间或隐私设置。');
       setNotice('');
     }
   };
 
   const clear = () => {
-    request.current?.abort();
-    request.current = null;
-    setTesting(false);
+    cancelTest();
+    const empty = emptyConnections();
+    setEntry({ config: empty, scope });
+    onChange(empty);
     try {
       clearConnections();
     } catch {
-      setError('无法清除本地配置，请检查浏览器权限。');
+      setError('已停止使用密钥，部分浏览器存储未能清除。请检查权限后重试。');
       setNotice('');
       return;
     }
-    const empty = emptyConnections();
-    setDraft(empty);
-    onChange(empty);
-    setNotice('已清空此浏览器保存的连接配置。');
+    setNotice('已清空当前标签页及此来源长期保存的连接配置。');
     setError('');
   };
 
@@ -144,7 +148,7 @@ export default function ConnectionDrawer({ onClose, onChange, onTest, onGateway 
 
   return <NativeDialog labelledBy="connections-title" className="connections-drawer" onClose={onClose}>
     <header className="connections-head">
-      <div><span className="connections-kicker">LOCAL CONNECTIONS</span><h2 id="connections-title">连接设置</h2><p>按需配置服务，保存时不会发起请求。</p></div>
+      <div><span className="connections-kicker">LOCAL CONNECTIONS</span><h2 id="connections-title">连接设置</h2><p>保存不联网。手动测试会向服务商发送密钥，可能产生费用。</p></div>
       <Button variant="ghost" size="icon" onClick={onClose} aria-label="关闭连接设置"><X /></Button>
     </header>
     <form className="connections-form" onSubmit={save}>
@@ -163,10 +167,23 @@ export default function ConnectionDrawer({ onClose, onChange, onTest, onGateway 
           </div>
         </section>
 
-        <aside className="connection-privacy"><CheckCircle2 aria-hidden="true" /><p><strong>仅保存在当前浏览器 localStorage，不上传任何服务器</strong><span>调用时密钥发给对应服务商，可能产生费用。模型会收到对话请求和行程信息，高德会收到地点和路线查询。</span><span>密钥以明文保存在本机，不写入行程备份。</span></p></aside>
+        <label className="connection-scope">
+          <input type="checkbox" checked={scope === 'session'} onChange={event => {
+            cancelTest(); setNotice(''); setError('');
+            setEntry({ config: draft, scope: event.target.checked ? 'session' : 'local' });
+          }} />
+          <span>仅本次会话保存<small>sessionStorage · {scope === 'session' ? '保存后移除原长期副本' : '当前标签页'}</small></span>
+        </label>
+        <aside className="connection-privacy"><CheckCircle2 aria-hidden="true" /><p>
+          <strong>{scope === 'session' ? '当前标签页刷新可用，结束会话后需重新填写。' : '默认保存到当前浏览器的 localStorage。'}</strong>
+          <span>密钥以明文保存在本机，不写入行程备份。实际调用会向相应服务商发送密钥，可能产生费用。</span>
+          <span>自检不发送行程。规划时，模型会收到对话和行程信息，高德会收到地点和路线查询。</span>
+        </p></aside>
         {onGateway && <Button type="button" variant="outline" onClick={onGateway}>本次改用本机网关的配置</Button>}
-        <div className="connection-feedback" role={error ? 'alert' : 'status'} aria-live="polite">{error ? <AlertCircle aria-hidden="true" /> : notice ? <Check aria-hidden="true" /> : null}<span>{error || notice}</span></div>
       </div>
+      {(error || notice) && <div className="connection-feedback" role={error ? 'alert' : 'status'} aria-live="polite">
+        {error ? <AlertCircle aria-hidden="true" /> : <Check aria-hidden="true" />}<span>{error || notice}</span>
+      </div>}
       <footer className="connections-footer">
         <Button type="button" variant="ghost" onClick={clear}><RotateCcw data-icon="inline-start" />清空本地密钥</Button>
         <div className="connections-actions"><Button type="button" variant="outline" onClick={test} disabled={testing}>{testing && <LoaderCircle className="connection-spinner" data-icon="inline-start" />}{testing ? '测试中…' : '手动测试连接'}</Button><Button type="submit">保存配置</Button></div>

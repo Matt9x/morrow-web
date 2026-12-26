@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createSampleTrip, exportBackup } from '@morrow/web-core';
 import {
-  clearConnections, emptyConnections, hasMap, hasModel, readConnections, validateBaseURL, writeConnections,
+  clearConnections, emptyConnections, hasMap, hasModel, readConnections, readSavedConnections, validateBaseURL, writeConnections,
   type Connections,
 } from './config';
 
@@ -47,9 +47,61 @@ describe('browser-local connection configuration', () => {
     expect(storage.getItem('unrelated')).toBe('keep');
   });
 
+  it('reads legacy local settings until the user explicitly moves them to the tab and back', () => {
+    const key = 'morrow.connections.v1';
+    const session = new Map<string, string>();
+    vi.stubGlobal('window', { localStorage: storage, sessionStorage: {
+      getItem: (name: string) => session.get(name) ?? null,
+      setItem: (name: string, value: string) => session.set(name, value),
+      removeItem: (name: string) => session.delete(name),
+    } });
+    storage.setItem(key, JSON.stringify(sample));
+    expect(readSavedConnections()).toEqual({ config: sample, scope: 'local' });
+    writeConnections(sample, 'session');
+    expect(data.has(key)).toBe(false);
+    expect(readSavedConnections()).toEqual({ config: sample, scope: 'session' });
+    storage.setItem(key, JSON.stringify({ ...sample, model: 'another-tab' }));
+    expect(readConnections()).toEqual(sample);
+    writeConnections(sample, 'local');
+    expect(session.has(key)).toBe(false);
+    expect(readConnections()).toEqual(sample);
+    writeConnections(sample, 'session');
+    session.clear();
+    expect(readConnections()).toEqual(emptyConnections());
+  });
+
+  it('removes both scopes and no other application data', () => {
+    const key = 'morrow.connections.v1';
+    const session = new Map([['other', 'keep'], [key, JSON.stringify(sample)]]);
+    vi.stubGlobal('window', { localStorage: storage, sessionStorage: { removeItem: (name: string) => session.delete(name) } });
+    storage.setItem(key, JSON.stringify(sample));
+    storage.setItem('other', 'keep');
+    clearConnections();
+    expect([...data]).toEqual([['other', 'keep']]);
+    expect([...session]).toEqual([['other', 'keep']]);
+  });
+
+  it('never falls back to persistent storage or loses previous settings on a failed move', () => {
+    const key = 'morrow.connections.v1';
+    writeConnections(sample);
+    const deny = () => { throw new Error('denied'); };
+    vi.stubGlobal('window', { localStorage: storage, sessionStorage: { ...storage, setItem: deny } });
+    expect(() => writeConnections({ ...sample, model: 'new' }, 'session')).toThrow();
+    expect(data.get(key)).toBe(JSON.stringify(sample));
+    let saved: string | null = null;
+    vi.stubGlobal('window', { localStorage: { ...storage, removeItem: deny }, sessionStorage: {
+      getItem: () => saved, setItem: (_: string, value: string) => { saved = value; }, removeItem: () => { saved = null; },
+    } });
+    expect(() => writeConnections(sample, 'session')).toThrow();
+    expect(saved).toBeNull();
+    expect(data.get(key)).toBe(JSON.stringify(sample));
+  });
+
   it('surfaces a rejected clear operation to the caller', () => {
-    vi.stubGlobal('window', { localStorage: { ...storage, removeItem: () => { throw new Error('denied'); } } });
+    const remove = vi.fn();
+    vi.stubGlobal('window', { sessionStorage: { removeItem: remove }, localStorage: { ...storage, removeItem: () => { throw new Error('denied'); } } });
     expect(clearConnections).toThrow();
+    expect(remove).toHaveBeenCalledWith('morrow.connections.v1');
   });
 
   it('ignores malformed stored data without exposing it as configuration', () => {

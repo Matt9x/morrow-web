@@ -27,7 +27,7 @@ import TripSetup from '@/trip-setup/TripSetup';
 import type { SetupTab } from '@/trip-setup/draft';
 import { buildImportedTrip, type ImportedTripInput } from '@/trip-import/build';
 import ConnectionDrawer from './connections/ConnectionDrawer';
-import { hasMap, hasModel, readConnections, type Connections } from './connections/config';
+import { CONNECTIONS_KEY, hasMap, hasModel, readConnections, readSavedConnections, type Connections } from './connections/config';
 import { testConnections, planInBrowser } from './providers/browser';
 import { gatewayRequest, planViaGateway } from './providers/gateway';
 import { searchPlaces as searchAmap, estimateRoute, NetworkError } from './providers/amap';
@@ -270,7 +270,9 @@ export default function App() {
   };
   useEffect(() => {
     const reload = (event: StorageEvent) => {
-      if (event.key === null || event.key === 'morrow.connections.v1') switchConnections(readConnections());
+      if (event.key !== null && event.key !== CONNECTIONS_KEY) return;
+      const saved = readSavedConnections();
+      if (saved.scope !== 'session') switchConnections(saved.config);
     };
     window.addEventListener('storage', reload);
     return () => window.removeEventListener('storage', reload);

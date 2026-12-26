@@ -1,12 +1,9 @@
 import type { PlaceCandidate, RouteFact, TripDocument } from '@morrow/web-core';
 import { hasMap, hasModel, type Connections } from '../connections/config';
-import { estimateRoute, NetworkError, searchPlaces } from './amap';
+import { ConnectionIssue, diagnoseNetwork, modelFailure } from '../connections/diagnostics';
+import { amapOrigin, estimateRoute, NetworkError, searchPlaces } from './amap';
 
 const completionURL = (config: Connections) => config.baseURL.replace(/\/+$/, '') + '/chat/completions';
-const modelFailure = (status: number) => new Error(status === 401 || status === 403 ? '模型鉴权失败，请检查 API Key 与模型权限。'
-  : status === 429 ? '模型请求受限，请检查额度或稍后再试。'
-  : status === 404 ? '找不到模型，请检查 Base URL 与 Model。'
-  : `模型请求失败（HTTP ${status}），请检查模型与接口兼容性。`);
 
 async function modelFetch(config: Connections, init: RequestInit, signal: AbortSignal) {
   let response: Response;
@@ -24,25 +21,39 @@ async function modelFetch(config: Connections, init: RequestInit, signal: AbortS
 // A test is an explicit user action. No itinerary or stored booking information is needed.
 export async function testConnections(config: Connections, cancel: AbortSignal) {
   const signal = AbortSignal.any([cancel, AbortSignal.timeout(20000)]);
+  const check = async (service: '模型' | '高德', endpoint: string, run: () => Promise<unknown>) => {
+    try {
+      signal.throwIfAborted();
+      await run();
+      return service + '连接成功';
+    } catch (cause) {
+      if (signal.aborted) throw cause;
+      if (cause instanceof NetworkError) return diagnoseNetwork(service, endpoint, signal);
+      if (cause instanceof ConnectionIssue) return cause;
+      return new ConnectionIssue('protocol', service + '响应异常，请检查接口格式。');
+    }
+  };
+  const checks = [];
+  if (hasMap(config)) checks.push(check('高德', amapOrigin, () => searchPlaces(config.amapKey, '杭州', '西湖', signal)));
+  if (hasModel(config)) checks.push(check('模型', completionURL(config), async () => {
+    const response = await modelFetch(config, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + config.apiKey },
+      body: JSON.stringify({ model: config.model, messages: [{ role: 'user', content: 'Reply OK' }], max_tokens: 4 }),
+    }, signal);
+    const data = await response.json().catch(() => null);
+    if (!data?.choices?.[0]?.message) throw new ConnectionIssue('protocol', '模型没有返回有效回复，请检查接口格式。');
+  }));
+  if (!checks.length) throw new ConnectionIssue('protocol', '请至少配置一项有效连接。');
   try {
-    const results: string[] = [];
-    if (hasMap(config)) {
-      await searchPlaces(config.amapKey, '杭州', '西湖', signal);
-      results.push('高德');
-    }
-    if (hasModel(config)) {
-      const response = await modelFetch(config, {
-        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + config.apiKey },
-        body: JSON.stringify({ model: config.model, messages: [{ role: 'user', content: 'Reply OK' }], max_tokens: 4 }),
-      }, signal);
-      const data = await response.json().catch(() => null);
-      if (!data?.choices?.[0]?.message) throw new Error('模型没有返回有效回复，请检查接口格式。');
-      results.push('模型');
-    }
-    return results.join('、') + '连接成功';
+    const results = await Promise.all(checks);
+    signal.throwIfAborted();
+    const issue = results.find(result => result instanceof ConnectionIssue);
+    const summary = results.map(result => typeof result === 'string' ? result : result.message).join('　');
+    if (issue) throw new ConnectionIssue(issue.code, summary);
+    return summary;
   } catch (error) {
-    if (signal.aborted) throw new Error('连接测试超时或已取消。');
-    if (error instanceof NetworkError) throw new Error(error.message + ' 可改用已配置的本机网关。');
+    if (cancel.aborted) throw new ConnectionIssue('cancelled', '已取消连接测试。');
+    if (signal.aborted) throw new ConnectionIssue('endpoint', '连接测试超时，端点不可达，请检查网络和服务状态。');
     throw error;
   }
 }
