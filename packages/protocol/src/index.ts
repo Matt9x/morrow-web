@@ -11,7 +11,7 @@ export { CARD_TYPE_IDS, cardTypeId, cardKindFromTypeId } from './cards.ts';
 
 export type {
   StreamEvent, StreamEventType, SourceItem, ValidationVerdict, ValidationFinding,
-  ValidationResult, TokenUsage,
+  ValidationResult, TokenUsage, RunOutcome,
 } from './events.ts';
 export { STREAM_EVENT_TYPES, TERMINAL_EVENT_TYPES } from './events.ts';
 

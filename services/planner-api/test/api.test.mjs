@@ -2,6 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp, loadConfig } from '../src/app.ts';
 import { createSampleTrip } from '@morrow/web-core';
+import { StreamValidator } from '@morrow/protocol';
+
+function sseEvents(body) {
+  return body.trim().split(/\r?\n\r?\n/).flatMap(entry => {
+    const data = entry.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trim()).join('\n');
+    return data ? [JSON.parse(data)] : [];
+  });
+}
 
 test('health is fail-closed unless live mode, quota, and both keys are present', async () => {
   const app = await createApp({ instanceCode: 'local-code', liveEnabled: false, quotaConfirmed: false, modelApiKey: '', modelBaseUrl: '', amapWebKey: '' });
@@ -132,13 +140,21 @@ test('place search returns only provider fixtures and route estimates accept onl
   await app.close();
 });
 
-test('plan run emits a proposal preview as SSE and never persists the submitted document', async () => {
+test('plan run emits canonical protocol PlanCard SSE and never persists the submitted document', async () => {
   const doc = createSampleTrip('杭州', 1);
   doc.revision = 3;
   doc.updatedAt = '2026-11-07T00:00:00Z';
-  const app = await createApp({ instanceCode: 'one-time-code', liveEnabled: true, quotaConfirmed: true, amapWebKey: 'map-secret', modelApiKey: 'model-secret', modelBaseUrl: 'https://model.invalid/v1' }, {
+  const validation = { status: 'DRAFT', findings: [] };
+  const proposal = { id: 'proposal-1', baseRevision: 3, createdAt: '2026-11-07T00:01:00Z', expiresAt: '2026-11-07T00:16:00Z',
+    summary: '已核对的标题', changes: [{ kind: 'updateVisit', visitId: doc.core.visits[0].id, title: '已核对的标题' }], sources: [], validation };
+  let prewarmedSize = 0;
+  const app = await createApp({ logger: false, instanceCode: 'one-time-code', liveEnabled: true, quotaConfirmed: true, amapWebKey: 'map-secret', modelApiKey: 'model-secret', modelBaseUrl: 'https://model.invalid/v1' }, {
     searchPlaces: async () => [{ id: 'p1', name: 'P', coordinate: null, address: null, adcode: null, provenance: 'AMAP', retrievedAt: null, expiresAt: null, applicableDate: null, estimated: false }],
-    runPlanner: async () => ({ proposal: { id: 'proposal-1', baseRevision: 3, changes: [{ kind: 'updateVisit', visitId: doc.core.visits[0].id, title: '已核对的标题' }] }, validation: { status: 'DRAFT', findings: [] }, usage: { inputTokens: 1, outputTokens: 1 } }),
+    runPlanner: async (input, stream) => {
+      prewarmedSize = input.places.size;
+      stream?.onText('正在整理建议。');
+      return { proposal, validation, usage: { inputTokens: 1, outputTokens: 1 } };
+    },
   });
   const headers = { host: 'localhost:3000', origin: 'http://localhost:3000', 'content-type': 'application/json' };
   const login = await app.inject({ method: 'POST', url: '/api/session', headers, payload: { code: 'one-time-code' } });
@@ -148,50 +164,61 @@ test('plan run emits a proposal preview as SSE and never persists the submitted 
   const response = await app.inject({ method: 'POST', url: '/api/plan-runs', headers: secured, payload: { document: doc, prompt: 'plan', mode: 'generate' } });
   assert.equal(response.statusCode, 200);
   assert.match(response.headers['content-type'], /text\/event-stream/);
-  const events = response.body.trim().split('\n\n').map((entry) => JSON.parse(entry.replace(/^data: /, '')));
-  assert.deepEqual(events.map((event) => event.type), ['started', 'status', 'proposal', 'validation', 'usage', 'done']);
-  assert.equal(events[2].proposal.id, 'proposal-1');
-  assert.equal(events[2].proposal.changes.length, 1);
+  const events = sseEvents(response.body);
+  const validator = new StreamValidator();
+  for (const event of events) validator.accept(event);
+  validator.finish();
+  assert.ok(prewarmedSize >= 2, 'session places were prewarmed from the document');
+  const planCard = events.find(event => event.type === 'card' && event.card.kind === 'plan');
+  assert.equal(planCard.payload.proposal.id, 'proposal-1');
+  assert.equal(planCard.payload.proposal.changes.length, 1);
+  assert.ok(events.some(event => event.type === 'token' && event.text === '正在整理建议。'));
+  assert.deepEqual(events.find(event => event.type === 'usage').usage, { promptTokens: 1, completionTokens: 1, totalTokens: 2 });
+  assert.equal(events.find(event => event.type === 'validation').details.status, 'DRAFT');
+  assert.deepEqual(events.at(-1), { type: 'done', reason: 'completed', runId: events.at(-1).runId, outcome: 'proposal_ready' });
   assert.equal(doc.revision, 3);
   await app.close();
 });
 
-test('empty plan result reports needs_input without a proposal event', async () => {
+test('empty plan result reports needs_input with a ChoicesCard and canonical validation event', async () => {
   const doc = createSampleTrip('杭州', 1);
-  const app = await createApp({ liveEnabled: true, quotaConfirmed: true, amapWebKey: 'map-secret', modelApiKey: 'model-secret', modelBaseUrl: 'https://model.invalid/v1' }, {
-    searchPlaces: async () => [{ id: 'p1', name: 'P', coordinate: null, address: null, adcode: null, provenance: 'AMAP', retrievedAt: null, expiresAt: null, applicableDate: null, estimated: false }],
-    runPlanner: async () => ({ proposal: { id: 'proposal-empty', changes: [] }, validation: { status: 'DRAFT', findings: [{ code: 'USER_CHOICE_REQUIRED', severity: 'UNKNOWN', message: '选择轻松或紧凑节奏。', entityId: doc.id }] } }),
+  const app = await createApp({ logger: false, liveEnabled: true, quotaConfirmed: true, amapWebKey: 'map-secret', modelApiKey: 'model-secret', modelBaseUrl: 'https://model.invalid/v1' }, {
+    runPlanner: async () => ({
+      proposal: { id: 'proposal-empty', changes: [] },
+      validation: { status: 'DRAFT', findings: [{ code: 'USER_CHOICE_REQUIRED', severity: 'UNKNOWN', message: '选择轻松或紧凑节奏。', entityId: doc.id }] },
+      clarifications: [{ question: '想要轻松还是紧凑节奏？', choices: ['轻松', '紧凑'], multi: false }],
+    }),
   });
   const headers = { host: 'localhost:3000', origin: 'http://localhost:3000', 'content-type': 'application/json' };
   const login = await app.inject({ method: 'POST', url: '/api/session', headers, payload: {} });
   const secured = { ...headers, cookie: login.headers['set-cookie'].split(';')[0], 'x-csrf-token': login.json().csrfToken };
-  await app.inject({ method: 'POST', url: '/api/places/search', headers: secured, payload: { city: '杭州', query: 'P' } });
   const response = await app.inject({ method: 'POST', url: '/api/plan-runs', headers: secured, payload: { document: doc, prompt: '生成计划', mode: 'generate' } });
-  const events = response.body.trim().split('\n\n').map((entry) => JSON.parse(entry.replace(/^data: /, '')));
-  assert.equal(events.some((event) => event.type === 'proposal'), false);
-  assert.equal(events.find((event) => event.type === 'validation').validation.findings[0].code, 'USER_CHOICE_REQUIRED');
-  assert.equal(events.find((event) => event.type === 'status' && event.status === 'needs_input').status, 'needs_input');
-  assert.match(events.find((event) => event.type === 'status' && event.status === 'needs_input').message, /选择轻松或紧凑节奏/);
+  const events = sseEvents(response.body);
+  const validator = new StreamValidator();
+  for (const event of events) validator.accept(event);
+  validator.finish();
+  assert.equal(events.some((event) => event.type === 'card' && event.card.kind === 'plan'), false);
+  const choices = events.find((event) => event.type === 'card' && event.card.kind === 'choices');
+  assert.deepEqual(choices.card, { kind: 'choices', prompt: '想要轻松还是紧凑节奏？', options: ['轻松', '紧凑'], multi: false });
+  assert.equal(events.find((event) => event.type === 'validation').details.findings[0].code, 'USER_CHOICE_REQUIRED');
   assert.equal(events.at(-1).type, 'done');
-  assert.equal(events.at(-1).status, 'needs_input');
+  assert.equal(events.at(-1).outcome, 'needs_input');
+  assert.match(events.at(-1).message, /选择轻松或紧凑节奏/);
   await app.close();
 });
 
-test('empty incomplete plan reports incomplete without a proposal event', async () => {
+test('empty incomplete plan reports incomplete without a proposal card', async () => {
   const doc = createSampleTrip('杭州', 1);
-  const app = await createApp({ liveEnabled: true, quotaConfirmed: true, amapWebKey: 'map-secret', modelApiKey: 'model-secret', modelBaseUrl: 'https://model.invalid/v1' }, {
-    searchPlaces: async () => [{ id: 'p1', name: 'P', coordinate: null, address: null, adcode: null, provenance: 'AMAP', retrievedAt: null, expiresAt: null, applicableDate: null, estimated: false }],
+  const app = await createApp({ logger: false, liveEnabled: true, quotaConfirmed: true, amapWebKey: 'map-secret', modelApiKey: 'model-secret', modelBaseUrl: 'https://model.invalid/v1' }, {
     runPlanner: async () => ({ proposal: { id: 'proposal-missing', changes: [] }, validation: { status: 'DRAFT', findings: [{ code: 'PROPOSAL_MISSING', severity: 'UNKNOWN', message: '尚无可验证的方案。', entityId: doc.id }] } }),
   });
   const headers = { host: 'localhost:3000', origin: 'http://localhost:3000', 'content-type': 'application/json' };
   const login = await app.inject({ method: 'POST', url: '/api/session', headers, payload: {} });
   const secured = { ...headers, cookie: login.headers['set-cookie'].split(';')[0], 'x-csrf-token': login.json().csrfToken };
-  await app.inject({ method: 'POST', url: '/api/places/search', headers: secured, payload: { city: '杭州', query: 'P' } });
   const response = await app.inject({ method: 'POST', url: '/api/plan-runs', headers: secured, payload: { document: doc, prompt: '生成计划', mode: 'generate' } });
-  const events = response.body.trim().split('\n\n').map((entry) => JSON.parse(entry.replace(/^data: /, '')));
-  assert.equal(events.some((event) => event.type === 'proposal'), false);
-  assert.equal(events.find((event) => event.type === 'status' && event.status === 'incomplete').status, 'incomplete');
-  assert.equal(events.at(-1).status, 'incomplete');
+  const events = sseEvents(response.body);
+  assert.equal(events.some((event) => event.type === 'card' && event.card.kind === 'plan'), false);
+  assert.equal(events.at(-1).outcome, 'incomplete');
   await app.close();
 });
 
@@ -218,6 +245,7 @@ test('AMap transit route fixture normalizes bus and walking segments with aggreg
       if (parsed.pathname === '/v3/place/text') return Response.json({ status: '1', pois: [{ id: 'p-1', name: '甲地', location: '120.1,30.2', adcode: '330100', citycode: '0571', address: '' }] });
       requestedUrl = String(url);
       routeCalls++;
+      if (parsed.pathname === '/v5/direction/walking') return Response.json({ status: '1', route: { paths: [{ distance: '500', duration: '999', cost: { duration: '420' }, steps: [{ instruction: '步行', distance: '500', duration: '420' }] }] } });
       return Response.json({ status: '1', route: { transits: [{ distance: '1200', duration: '1200', cost: { cost: '2.5' }, segments: [
         { walking: { distance: '100', duration: '120' } },
         { bus: { steps: [{ name: 'K1路', distance: '800', duration: '600' }] }, cost: { transit_fee: '2.5' } },
@@ -243,20 +271,25 @@ test('AMap transit route fixture normalizes bus and walking segments with aggreg
   assert.equal(response.json().routes[0].transfers, 1);
   assert.equal(response.json().routes[0].fareMinor, 250);
   assert.equal(response.json().routes[0].applicableDate, '2027-05-01');
+  assert.equal(place.citycode, '0571');
   assert.match(requestedUrl, /date=2027-05-01/);
-  assert.match(requestedUrl, /time=09%3A00/);
+  assert.equal(new URL(requestedUrl).searchParams.get('time'), '9-00');
+  assert.equal(new URL(requestedUrl).searchParams.get('show_fields'), 'cost');
   assert.match(requestedUrl, /city1=0571/);
   assert.equal(response.json().routes[0].departureTime, '09:00');
   const timedRequest = (departureTime) => app.inject({ method: 'POST', url: '/api/routes/estimate', headers: secured,
     payload: { from: place, to: place, mode: 'transit', date: '2027-05-01', departureTime } });
   const afternoon = await timedRequest('15:50');
   assert.equal(afternoon.json().routes[0].departureTime, '15:50');
-  assert.equal(new URL(requestedUrl).searchParams.get('time'), '15:50');
-  assert.equal(routeCalls, 2);
+  assert.equal(new URL(requestedUrl).searchParams.get('time'), '15-50');
+  const walk = await app.inject({ method: 'POST', url: '/api/routes/estimate', headers: secured, payload: { from: place, to: place, mode: 'walk', date: '2027-05-01' } });
+  assert.equal(walk.json().routes[0].durationMinutes, 7); // cost.duration 420s preferred over path.duration 999s
+  assert.equal(new URL(requestedUrl).searchParams.get('show_fields'), 'cost');
+  assert.equal(routeCalls, 3);
   assert.equal((await timedRequest('09:00')).json().routes[0].departureTime, '09:00');
   assert.equal((await timedRequest('15:50')).json().routes[0].departureTime, '15:50');
   assert.equal((await timedRequest('24:02')).statusCode, 400);
-  assert.equal(routeCalls, 2);
+  assert.equal(routeCalls, 3); // two distinct transit clocks + one uncached walk; cached repeats above cost zero
   await app.close();
 });
 

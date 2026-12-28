@@ -125,3 +125,11 @@
   .booking-dialog .booking-form { padding: 14px; }
   .booking-dialog .booking-head { padding: 16px; }
 }
+.clarification-card { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--border, #d8d2c7); border-radius: 8px; background: rgba(255,255,255,.04); }
+.clarification-prompt { margin: 0 0 8px; font-weight: 600; }
+.clarification-options { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.choice-chip { padding: 6px 10px; border: 1px solid var(--border, #c9c1b4); border-radius: 999px; background: transparent; color: inherit; font-size: 12.5px; cursor: pointer; text-align: left; }
+.choice-chip:hover:not(:disabled) { border-color: currentColor; }
+.choice-chip.selected { background: rgba(180, 92, 44, .18); border-color: #b45c2c; }
+.choice-chip:disabled { opacity: .55; cursor: not-allowed; }
+.alternative-switcher { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 10px 0 6px; font-size: 12px; }

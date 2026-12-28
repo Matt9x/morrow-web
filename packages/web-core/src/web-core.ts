@@ -106,17 +106,22 @@ export function validatePlan(docInput: TripDocument, now = new Date().toISOStrin
     if (routeMissing) addFinding(findings, 'ROUTE_MISSING', 'UNKNOWN', '出发、地点间或返回路线尚未完整。', day.id);
     if (routeNodes && !routeMissing && details.legs.some((leg, index) => leg.fromPlaceId !== routeNodes[index] || leg.toPlaceId !== routeNodes[index + 1]))
       addFinding(findings, 'ROUTE_SEQUENCE_INVALID', 'UNKNOWN', '路线事实的起终点与当天访问顺序不一致。', day.id);
-    let walking = 0; let transfers = 0; let fare = 0; let transitUnknown = false; let routeMinutes = 0;
+    let walking = 0; let transfers = 0; let fare = 0; let transitUnknown = false; let fareUnknown = false; let routeMinutes = 0;
     for (const [i, leg] of details.legs.entries()) {
       validateFact(leg, now, findings, `${day.id}:leg:${details.legSlots?.[i] ?? i}`);
       if (leg.applicableDate && leg.applicableDate !== day.date) addFinding(findings, 'FACT_DATE_MISMATCH', 'UNKNOWN', '路线事实适用日期与行程日期不一致。', day.id);
-      if (leg.walkingMeters === null || leg.transfers === null || leg.fareMinor === null) transitUnknown = true;
+      // Driving legs legitimately omit walkingMeters and transit fares; do not let them poison walk/transfer/time checks.
+      const legWalk = leg.mode === 'drive' ? leg.walkingMeters ?? 0 : leg.walkingMeters;
+      const legTransfers = leg.mode === 'drive' ? leg.transfers ?? 0 : leg.transfers;
+      const legFareMissing = leg.fareMinor === null && leg.mode !== 'drive';
+      if (legWalk === null || legTransfers === null || legFareMissing) transitUnknown = true;
       else {
-        walking += leg.walkingMeters; transfers += leg.transfers;
+        walking += legWalk; transfers += legTransfers;
         // AMap quotes CNY. Never silently add its fares to a foreign budget.
-        if (leg.provenance === 'AMAP' && currency !== DEFAULT_CURRENCY && leg.fareMinor > 0) budgetKnown = false;
-        else fare += leg.fareMinor * doc.request.people;
+        if (leg.fareMinor !== null && leg.provenance === 'AMAP' && currency !== DEFAULT_CURRENCY && leg.fareMinor > 0) budgetKnown = false;
+        else if (leg.fareMinor !== null) fare += leg.fareMinor * doc.request.people;
       }
+      if (leg.fareMinor === null) fareUnknown = true;
       if (leg.durationMinutes === null) transitUnknown = true; else routeMinutes += leg.durationMinutes;
     }
     for (const visit of visits) {
@@ -135,7 +140,7 @@ export function validatePlan(docInput: TripDocument, now = new Date().toISOStrin
     }
     if (transitUnknown && (doc.request.maxWalkMeters !== null || doc.request.maxTransfers !== null || doc.request.totalBudgetMinor !== null))
       addFinding(findings, 'TRANSIT_CONSTRAINTS_UNKNOWN', 'UNKNOWN', '步行、换乘或车费资料不完整，无法确认路线约束。', day.id);
-    if ((transitUnknown || routeMissing) && doc.request.totalBudgetMinor !== null) budgetKnown = false;
+    if ((transitUnknown || routeMissing || fareUnknown) && doc.request.totalBudgetMinor !== null) budgetKnown = false;
     if (doc.request.maxWalkMeters !== null && !transitUnknown && walking > doc.request.maxWalkMeters) addFinding(findings, 'WALK_LIMIT_EXCEEDED', 'FAIL', '步行距离超过每日上限。', day.id);
     if (doc.request.maxTransfers !== null && !transitUnknown && transfers > doc.request.maxTransfers) addFinding(findings, 'TRANSFER_LIMIT_EXCEEDED', 'FAIL', '换乘次数超过每日上限。', day.id);
     if (doc.request.totalBudgetMinor !== null && !transitUnknown) total += fare;

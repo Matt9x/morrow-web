@@ -14,22 +14,28 @@ export type ValidationFinding = { code: string; status: 'VIOLATED' | 'UNKNOWN'; 
 
 export type ValidationResult = { status: ValidationVerdict; findings: ValidationFinding[] };
 
-export type TokenUsage = { promptTokens: number; completionTokens: number };
+export type TokenUsage = { promptTokens: number; completionTokens: number; totalTokens?: number };
 
+export type RunOutcome = 'proposal_ready' | 'needs_input' | 'conflict' | 'incomplete' | 'cancelled';
+
+/** Canonical planning stream events. Optional runId correlates multiplexed SSE streams;
+ *  optional message/details/payload fields carry presentation hints and domain DTOs without
+ *  widening the state machine or loosening StreamValidator checks. */
 export type StreamEvent =
-  | { type: 'stage'; stage: PlanningStage; at: string }
-  | { type: 'token'; text: string }
-  | { type: 'card'; index: number; card: Card }
-  | { type: 'sources'; items: SourceItem[] }
-  | { type: 'validation'; result: ValidationResult }
-  | { type: 'usage'; usage: TokenUsage }
-  | { type: 'error'; code: StopReason }
-  | { type: 'done'; reason: StopReason };
+  | { type: 'stage'; stage: PlanningStage; at: string; runId?: string; status?: string; message?: string }
+  | { type: 'token'; text: string; runId?: string }
+  | { type: 'tool'; name: string; phase: 'start' | 'result'; runId?: string; ok?: boolean; summary?: string }
+  | { type: 'card'; index: number; card: Card; runId?: string; payload?: unknown }
+  | { type: 'sources'; items: SourceItem[]; runId?: string }
+  | { type: 'validation'; result: ValidationResult; runId?: string; details?: unknown }
+  | { type: 'usage'; usage: TokenUsage; runId?: string }
+  | { type: 'error'; code: StopReason; runId?: string; errorCode?: string; message?: string }
+  | { type: 'done'; reason: StopReason; runId?: string; outcome?: RunOutcome; message?: string };
 
 export type StreamEventType = StreamEvent['type'];
 
 export const STREAM_EVENT_TYPES: readonly StreamEventType[] = Object.freeze([
-  'stage', 'token', 'card', 'sources', 'validation', 'usage', 'error', 'done',
+  'stage', 'token', 'tool', 'card', 'sources', 'validation', 'usage', 'error', 'done',
 ]);
 
 /** Terminal events. Nothing may follow a terminal event, and exactly one must

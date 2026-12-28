@@ -6,5 +6,5 @@
     "skipLibCheck": true, "esModuleInterop": true, "resolveJsonModule": true,
     "types": ["node"], "paths": { "@/*": ["./apps/web/src/*"] }
   },
-  "include": ["packages/web-core/src/**/*.ts", "packages/web-store/src/**/*.ts", "services/planner-api/src/**/*.ts", "apps/web/src/**/*.ts", "apps/web/src/**/*.tsx"]
+  "include": ["packages/amap/src/**/*.ts", "packages/protocol/src/**/*.ts", "packages/web-core/src/**/*.ts", "packages/web-store/src/**/*.ts", "services/planner-api/src/**/*.ts", "apps/web/src/**/*.ts", "apps/web/src/**/*.tsx"]
 }

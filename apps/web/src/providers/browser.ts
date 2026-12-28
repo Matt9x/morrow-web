@@ -1,7 +1,11 @@
-import type { PlaceCandidate, RouteFact, TripDocument } from '@morrow/web-core';
+import type { PlanProposal, PlaceCandidate, RouteFact, TripDocument, ValidationResult } from '@morrow/web-core';
+import type { WeatherSummary } from '@morrow/amap';
 import { hasMap, hasModel, type Connections } from '../connections/config';
 import { ConnectionIssue, diagnoseNetwork, modelFailure } from '../connections/diagnostics';
-import { amapOrigin, estimateRoute, NetworkError, searchPlaces } from './amap';
+import {
+  amapOrigin, estimateRoutesAmap, fetchWeather, getPlaceDetails, NetworkError, searchNearbyPlaces, searchPlaces,
+} from './amap';
+import type { Clarification, ConversationMessage } from '../../../../services/planner-api/src/planner-engine.ts';
 
 const completionURL = (config: Connections) => config.baseURL.replace(/\/+$/, '') + '/chat/completions';
 
@@ -58,9 +62,19 @@ export async function testConnections(config: Connections, cancel: AbortSignal) 
   }
 }
 
+export type BrowserPlanResult = {
+  proposal: PlanProposal; validation: ValidationResult; alternatives: Array<{ proposal: PlanProposal; validation: ValidationResult }>;
+  reply: string; clarifications: Clarification[]; usage?: unknown;
+};
+
+export type BrowserPlanOptions = {
+  history?: ConversationMessage[];
+  onClarification?: (item: { question: string; choices: string[]; multi: boolean }) => void;
+};
+
 export async function planInBrowser(config: Connections, doc: TripDocument, prompt: string, cancel: AbortSignal,
-  onText: (text: string) => void, onStatus: (message: string) => void) {
-  const { runPlanner } = await import('../../../../services/planner-api/src/planner-engine.ts');
+  onText: (text: string) => void, onStatus: (message: string) => void, options: BrowserPlanOptions = {}): Promise<BrowserPlanResult> {
+  const { runPlanner, prewarmDocumentFacts } = await import('../../../../services/planner-api/src/planner-engine.ts');
   const signal = AbortSignal.any([cancel, AbortSignal.timeout(90000)]);
   signal.throwIfAborted();
   const places = new Map<string, PlaceCandidate>();
@@ -71,43 +85,49 @@ export async function planInBrowser(config: Connections, doc: TripDocument, prom
     if (!routeIds.has(key)) routeIds.set(key, 'route_' + (routeIds.size + 1));
     return routeIds.get(key)!;
   };
-  for (const day of doc.core.days) {
-    const { anchor, endAnchor, legs } = doc.dayDetails[day.id];
-    for (const p of [anchor, endAnchor]) if (p?.provenance === 'AMAP') places.set(p.id, p);
-    for (const leg of legs) if (leg.provenance === 'AMAP') routes.set(factKey(leg), leg);
-  }
-  for (const visit of doc.core.visits) {
-    const p = doc.placeDetails[visit.placeId];
-    if (p?.provenance === 'AMAP') places.set(p.id, p);
-  }
+  // Same cold-start prewarm helper as the server gateway.
+  prewarmDocumentFacts(doc, places, routes, factKey);
   let mapCalls = 0;
   let failure: Error | undefined;
+  const mapCap = doc.core.visits.length ? 40 : 80;
   async function lookup<T>(request: () => Promise<T>): Promise<T> {
-    if (++mapCalls > 20) throw new Error('REQUEST_CAP');
+    if (++mapCalls > mapCap) { failure = new Error('REQUEST_CAP'); throw failure; }
     try { return await request(); }
     catch (error) { failure = error as Error; throw error; }
   }
   try {
     const result = await runPlanner({
       document: doc, mode: doc.core.visits.length ? 'adjust' : 'generate', places, routes, signal,
+      history: options.history,
       prompt: prompt + (hasMap(config) ? '' : '\n没有地图连接，只调整已有活动，不编造新地点。'),
       onStatus: (_, message) => onStatus(message),
+      onEvent: event => { if (event.type === 'clarification') options.onClarification?.(event); },
       searchPlaces: async (city, query) => hasMap(config) ? lookup(() => searchPlaces(config.amapKey, city, query, signal)) : [],
+      searchNearby: async (city, center, radius, query) => hasMap(config)
+        ? lookup(() => searchNearbyPlaces(config.amapKey, city, center, radius, query, signal)) : [],
       estimateRoutes: async (from, to, mode, date, _, time) => hasMap(config)
-        ? [await lookup(() => estimateRoute(config.amapKey, from, to, mode, date, time, doc.request.city, signal))] : [],
-    }, { apiKey: config.apiKey, baseURL: config.baseURL, modelId: config.model,
+        ? lookup(() => estimateRoutesAmap(config.amapKey, from, to, mode, date, time, doc.request.city, signal)) : [],
+      getPlaceDetails: async (place) => hasMap(config) ? lookup(() => getPlaceDetails(config.amapKey, place, signal)) : place,
+      getWeather: async (city): Promise<WeatherSummary> => {
+        if (!hasMap(config)) throw new Error('WEATHER_UNAVAILABLE');
+        return lookup(() => fetchWeather(config.amapKey, city, signal));
+      },
+    }, { apiKey: config.apiKey, baseURL: config.baseURL, modelId: config.model, maxRetries: 2,
       fetch: async (_, init) => {
         try { return await modelFetch(config, init ?? {}, signal); }
         catch (error) { failure = error as Error; throw error; }
       },
     }, factKey, {
       onText,
-      onTool: name => onStatus(name === 'search_places' ? '正在查询地点' : name === 'get_route' ? '正在核对交通时段' : '正在校验提案'),
+      onTool: (name, phase) => { if (phase !== 'result') onStatus(name === 'search_places' ? '正在查询地点' : name === 'search_nearby' ? '正在查询周边' : name === 'get_route' ? '正在核对交通时段' : '正在校验提案'); },
     });
-    if (failure) throw failure;
-    return result.proposal;
-  } catch {
+    if (failure && !result.proposal.changes.length && !result.clarifications.length) throw failure;
+    return { proposal: result.proposal, validation: result.validation, alternatives: result.alternatives,
+      reply: result.reply, clarifications: result.clarifications, usage: result.usage };
+  } catch (error) {
     if (signal.aborted) throw new Error('模型请求超时或已取消。');
-    throw failure ?? new Error('模型未返回完整提案，请检查流式输出与工具调用支持。');
+    const cause = failure ?? error;
+    if (cause instanceof ConnectionIssue || cause instanceof Error) throw cause;
+    throw new Error('模型未返回完整提案，请检查流式输出与工具调用支持。');
   }
 }

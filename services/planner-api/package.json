@@ -4,6 +4,9 @@
   "type": "module",
   "dependencies": {
     "@ai-sdk/openai-compatible": "3.0.86",
+    "@morrow/amap": "workspace:*",
+    "@morrow/domain": "workspace:*",
+    "@morrow/protocol": "workspace:*",
     "@morrow/web-core": "workspace:*",
     "ai": "7.0.164",
     "fastify": "5.12.8",
