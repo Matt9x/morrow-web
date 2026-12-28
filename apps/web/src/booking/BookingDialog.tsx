@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { ArrowUpRight, CalendarClock, MapPin, Train, X } from 'lucide-react';
-import type { PlanChange, TripDocument } from '@morrow/web-core';
+import { amountText, currencyUnit, parseAmount, type PlanChange, type TripDocument } from '@morrow/web-core';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
@@ -12,15 +12,6 @@ type Category = 'lodging' | 'transit' | 'activity' | 'other';
 type Props = { doc: TripDocument; visitId: string; onClose: () => void; onSave: (changes: PlanChange[]) => Promise<void> };
 
 const categoryLabels: Record<Category, string> = { lodging: '住宿', transit: '交通', activity: '活动', other: '其他' };
-function amountToMinor(value: string): number | null | undefined {
-  const text = value.trim();
-  if (!text) return null;
-  const match = /^(\d+)(?:\.(\d{1,2}))?$/.exec(text);
-  if (!match) return undefined;
-  const amount = Number(match[1]) * 100 + Number((match[2] ?? '').padEnd(2, '0'));
-  return Number.isSafeInteger(amount) ? amount : undefined;
-}
-function minorToAmount(value: number | null): string { return value === null ? '' : (value / 100).toFixed(2); }
 
 export function BookingLinks({ doc, visitId }: { doc: TripDocument; visitId: string }) {
   const links = buildBookingLinks(doc, visitId);
@@ -37,7 +28,9 @@ export default function BookingDialog({ doc, visitId, onClose, onSave }: Props) 
   const details = doc.visitDetails[visitId];
   const existing = details?.booking;
   const [category, setCategory] = useState<Category>(existing?.category ?? (details?.protection?.reason === 'transit' ? 'transit' : 'activity'));
-  const [cost, setCost] = useState(minorToAmount(details?.costMinor ?? null));
+  const { currency } = doc.core.trip;
+  const unit = currencyUnit(currency);
+  const [cost, setCost] = useState(amountText(details?.costMinor, currency));
   const [confirmedAt, setConfirmedAt] = useState(existing?.confirmedAt ?? '');
   const [trainCode, setTrainCode] = useState(existing?.trainCode ?? '');
   const [remark, setRemark] = useState(existing?.remark ?? '');
@@ -48,8 +41,8 @@ export default function BookingDialog({ doc, visitId, onClose, onSave }: Props) 
   const date = doc.core.days.find((day) => day.id === visit.dayId)?.date;
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    const costMinor = amountToMinor(cost);
-    if (costMinor === undefined) { setError('费用请填写非负金额，最多两位小数。'); return; }
+    const costMinor = parseAmount(cost, currency);
+    if (costMinor === undefined) { setError(`请填写有效的非负金额（${unit}），检查小数位数。`); return; }
     if (confirmedAt && (!/^\d{4}-\d{2}-\d{2}T([01]\d|2[0-3]):[0-5]\d$/.test(confirmedAt) ||
       Number.isNaN(new Date(confirmedAt).getTime()))) { setError('请选择有效的确认日期和时间。'); return; }
     if (trainCode.length > 40 || remark.length > 1000) { setError('车次最多 40 个字符，备注最多 1000 个字符。'); return; }
@@ -74,7 +67,7 @@ export default function BookingDialog({ doc, visitId, onClose, onSave }: Props) 
         {(Object.keys(categoryLabels) as Category[]).map((key) => <button key={key} type="button" aria-pressed={category === key} onClick={() => setCategory(key)}>{categoryLabels[key]}</button>)}
       </div>
       <div className="booking-grid">
-        <label>费用（元 / 人）<Input inputMode="decimal" value={cost} onChange={(event) => setCost(event.target.value)} placeholder="选填" aria-label="费用（元）" /></label>
+        <label>费用（{unit} / 人）<Input inputMode="decimal" value={cost} onChange={(event) => setCost(event.target.value)} placeholder="选填" aria-label={`费用（${unit}）`} /></label>
         <label>确认时间<Input type="datetime-local" value={confirmedAt} onChange={(event) => setConfirmedAt(event.target.value)} aria-label="确认时间" /></label>
         <label className="booking-wide">车次 / 交通编号<Input value={trainCode} maxLength={40} onChange={(event) => { setTrainCode(event.target.value); if (event.target.value && category === 'activity') setCategory('transit'); }} placeholder="如 G123，选填" /></label>
         <label className="booking-wide">私人备注<Textarea rows={3} maxLength={1000} value={remark} onChange={(event) => setRemark(event.target.value)} placeholder="如取票地点、入场须知" /></label>

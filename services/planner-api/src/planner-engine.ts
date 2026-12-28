@@ -2,7 +2,7 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { generateText, streamText, tool, type LanguageModelUsage } from 'ai';
 import { z } from 'zod';
 import { departureTimeSchema, queryKey, transitDeparture } from './route-utils.ts';
-import { createId, applyChanges, applyProposal, canRepairConflict, isLocked, readProtection, type PlaceCandidate, type PlanChange, type PlanProposal, type RouteFact, type TripDocument, type ValidationResult } from '@morrow/web-core';
+import { createId, applyChanges, applyProposal, canRepairConflict, currencyDefinition, isLocked, localInstant, readProtection, routeLegAt, type PlaceCandidate, type PlanChange, type PlanProposal, type RouteFact, type TripDocument, type ValidationResult } from '@morrow/web-core';
 
 export type PlannerInput = {
   document: TripDocument; prompt: string; mode: 'generate' | 'adjust'; places: Map<string, PlaceCandidate>;
@@ -34,7 +34,8 @@ function plannerProjection(document: TripDocument) {
   const core = document.core;
   const visitPlaceIds = new Set(core.visits.map((visit) => visit.placeId));
   return {
-    budget: document.request.totalBudgetMinor === null ? null : { amountMinor: document.request.totalBudgetMinor, currency: 'CNY', minorUnitExponent: 2 },
+    budget: document.request.totalBudgetMinor === null ? null : { amountMinor: document.request.totalBudgetMinor,
+      currency: core.trip.currency, minorUnitExponent: currencyDefinition(core.trip.currency).minorUnitExponent },
     days: core.days.map(day => ({ id: day.id, date: day.date, timeZone: day.timeZone, visitIds: [...day.visitIds],
       start: document.dayDetails[day.id]?.anchor ? { id: document.dayDetails[day.id].anchor!.id, name: document.dayDetails[day.id].anchor!.name } : null,
       end: document.dayDetails[day.id]?.endAnchor ? { id: document.dayDetails[day.id].endAnchor!.id, name: document.dayDetails[day.id].endAnchor!.name } : null })),
@@ -54,17 +55,19 @@ function repairContext(document: TripDocument, changes: PlanChange[], failures: 
   const affected = new Set(failures.map(f => f.entityId));
   const involvedDays = new Set(changes.flatMap(c => 'dayId' in c ? [c.dayId] : 'visitId' in c ?
     [document.core.visits.find(v => v.id === c.visitId)?.dayId] : []));
-  const clock = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour:'2-digit', minute:'2-digit', hourCycle:'h23' });
+  const timeZone = document.core.trip.timeZone;
+  const clock = new Intl.DateTimeFormat('en-GB', { timeZone, hour:'2-digit', minute:'2-digit', hourCycle:'h23' });
   return candidate.core.days.filter(day => involvedDays.has(day.id) || affected.has(day.id) || day.visitIds.some(v => affected.has(v))).map(day => {
     const visits = day.visitIds.map(id => candidate.core.visits.find(v => v.id === id)!);
     const details = candidate.dayDetails[day.id];
     const connections = visits.flatMap((v, i) => {
       const previous = visits[i - 1];
-      const leg = details?.legs[i];
+      const leg = routeLegAt(details, i);
       const minutes = leg?.durationMinutes;
       const previousId = previous?.placeId ?? details?.anchor?.id;
-      if (!v.timing || minutes == null || leg.fromPlaceId !== previousId || leg.toPlaceId !== v.placeId) return [];
-      const departure = previous?.timing?.depart ?? day.date + 'T' + document.request.dailyStart + ':00+08:00';
+      if (!v.timing || !leg || minutes == null || leg.fromPlaceId !== previousId || leg.toPlaceId !== v.placeId) return [];
+      const departure = previous?.timing?.depart ?? localInstant(day.date, document.request.dailyStart, timeZone);
+      if (!departure) return [];
       const arrival = Date.parse(departure) + minutes * 60000;
       const buffer = candidate.visitDetails[v.id]?.bufferBeforeMinutes ?? 0;
       const ready = arrival + buffer * 60000;

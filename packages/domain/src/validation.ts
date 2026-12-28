@@ -126,13 +126,18 @@ const privateOrCreate = new Set(['createTrip', 'upsertPrivateNote', 'deletePriva
 
 export function validateCommand(value: unknown, context: EvaluationContext): ManualCommand {
   if (!isRecord(value) || typeof value.kind !== 'string') throw new DomainValidationError();
-  const keys = commandKeys[value.kind];
+  const keys = value.kind === 'createTrip'
+    ? [...commandKeys.createTrip!, ...['currency', 'timeZone'].filter(key => Object.hasOwn(value, key))]
+    : commandKeys[value.kind];
   if (!keys || !exactKeys(value, keys) || !string(value.tripId) || !string(value.opId) ||
       !safeInteger(value.expectedMembershipVersion)) throw new DomainValidationError();
   if (!privateOrCreate.has(value.kind) && !safeInteger(value.expectedPlanningVersion)) throw new DomainValidationError();
   switch (value.kind) {
     case 'createTrip':
       if (!string(value.title) || !isMoney(value.budget, context.currencyDefinitions)) throw new DomainValidationError();
+      if ('timeZone' in value && !isTimeZone(value.timeZone)) throw new DomainValidationError();
+      if ('currency' in value && !context.currencyDefinitions.some(def => def.code === value.currency)) throw new DomainValidationError('CURRENCY_UNKNOWN');
+      if (value.budget && value.currency && value.currency !== value.budget.currency) throw new DomainValidationError();
       break;
     case 'addDay':
       if (!string(value.dayId) || !isCalendarDate(value.date) || !isTimeZone(value.timeZone)) throw new DomainValidationError();
@@ -223,9 +228,11 @@ export function validateTripSnapshot(value: unknown, context: EvaluationContext)
       !denseArray(value.sharedChecklistItems) || !denseArray(value.privateChecklistItems) ||
       !denseArray(value.privateRevisions) || !denseArray(value.tombstones)) throw new DomainValidationError();
   const trip = value.trip;
-  if (!isRecord(trip) || !objectWithKeys(trip, ['id', 'creatorId', 'ownerId', 'title', 'planningVersion', 'membershipVersion', 'members', 'budget']) ||
+  if (!isRecord(trip) || !objectWithKeys(trip, ['id', 'creatorId', 'ownerId', 'title', 'planningVersion', 'membershipVersion', 'members', 'budget', 'currency', 'timeZone']) ||
+      !isTimeZone(trip.timeZone) || !context.currencyDefinitions.some(def => def.code === trip.currency) ||
       !string(trip.id) || !string(trip.creatorId) || !string(trip.ownerId) || !string(trip.title) || !safeInteger(trip.planningVersion) ||
       !safeInteger(trip.membershipVersion) || !denseArray(trip.members) || !isMoney(trip.budget, context.currencyDefinitions)) throw new DomainValidationError();
+  if (trip.budget && trip.budget.currency !== trip.currency) throw new DomainValidationError();
   const memberIds = new Set<string>();
   for (const member of trip.members) {
     if (!isRecord(member) || !objectWithKeys(member, ['actorId', 'role', 'active']) || !string(member.actorId) ||

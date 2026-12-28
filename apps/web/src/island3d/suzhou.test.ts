@@ -1,7 +1,8 @@
 import {describe,it,expect} from 'vitest';
 import {createSampleTrip} from '@morrow/web-core';
 import {projectDay} from './projection';
-import {arrange,plots} from './layout';
+import { arrange, PLOTS_PER_PAGE } from './layout';
+import suzhou from './kits/suzhou';
 import {cityIds,islandCity} from './cities';
 import plan from './suzhou.json';
 import {canalCenter,canalWidth,wupengPose} from './suzhou';
@@ -20,12 +21,12 @@ describe('Suzhou water town',()=>{
     const doc=createSampleTrip('苏州');
     const order=doc.core.visits.map(s=>s.id);
     const days=doc.core.days.map((_,i)=>projectDay(doc,i,null).current);
-    const projected=days.map(d=>arrange(d,null,order,'suzhou').solid);
+    const projected=days.map(d=>arrange(d,null,order,suzhou.place).solid);
     expect(projected.map(day=>day.map(stop=>stop.model))).toEqual([
       ['GardenCourt','Pingjiang'],['Yunyan','Quay'],['Grove','MoonBridge'],
     ]);
     const [a,b]=days[0];
-    const {solid,future}=arrange([a,b,{...a,id:'again'}],[a,{...b,title:'平江路乌篷船',diff:'replaced'}],order,'suzhou');
+    const {solid,future}=arrange([a,b,{...a,id:'again'}],[a,{...b,title:'平江路乌篷船',diff:'replaced'}],order,suzhou.place);
     expect(solid[2].lot).toBe(2);
     expect(future?.[1].landmark).toBe('Quay');
     expect(future?.[1].x).toBe(plan.landmarks.Quay.x);
@@ -33,7 +34,7 @@ describe('Suzhou water town',()=>{
   });
 
   it('keeps all eight footprints clear of the canal and inside the rim',()=>{
-    expect(plan.plots.length).toBe(plots.length);
+    expect(plan.plots.length).toBe(PLOTS_PER_PAGE);
     for(const {x,z,yaw} of plan.plots) for(const u of [-.354,.354]) for(const v of [-.30,.30]){
       const px=x+u*Math.cos(yaw)+v*Math.sin(yaw),pz=z+v*Math.cos(yaw)-u*Math.sin(yaw);
       expect(Math.abs(px-canalCenter(pz))).toBeGreaterThan(canalWidth(pz));

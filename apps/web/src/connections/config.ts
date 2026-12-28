@@ -5,7 +5,8 @@ export type Connections = {
   apiKey: string;
 };
 
-const STORAGE_KEY = 'morrow.connections.v1';
+export const CONNECTIONS_KEY = 'morrow.connections.v1';
+export type ConnectionScope = 'local' | 'session';
 
 export const emptyConnections = (): Connections => ({ amapKey: '', baseURL: '', model: '', apiKey: '' });
 
@@ -20,22 +21,44 @@ export function normalizeConnections(value: unknown): Connections {
   };
 }
 
-export function readConnections(): Connections {
+export function readSavedConnections(): { config: Connections; scope: ConnectionScope } {
+  let stored: string | null = null;
+  try { stored = window.sessionStorage?.getItem(CONNECTIONS_KEY) ?? null; } catch { /* Local settings may still be accessible. */ }
+  const scope = stored === null ? 'local' : 'session';
   try {
-    const stored = window.localStorage.getItem(STORAGE_KEY);
-    return stored ? normalizeConnections(JSON.parse(stored)) : emptyConnections();
+    stored ??= window.localStorage.getItem(CONNECTIONS_KEY);
+    return { config: stored ? normalizeConnections(JSON.parse(stored)) : emptyConnections(), scope };
   } catch {
-    return emptyConnections();
+    return { config: emptyConnections(), scope };
   }
 }
 
-export function writeConnections(config: Connections): void {
-  const value = normalizeConnections(config);
-  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(value));
+export function readConnections(): Connections {
+  return readSavedConnections().config;
+}
+
+export function writeConnections(config: Connections, scope: ConnectionScope = 'local'): void {
+  const target = scope === 'session' ? window.sessionStorage : window.localStorage;
+  const other = scope === 'session' ? window.localStorage : window.sessionStorage;
+  const previous = target.getItem(CONNECTIONS_KEY);
+  // Only switch storage after the new copy succeeds. A failed session write
+  // must never fall back to persisting the new key.
+  target.setItem(CONNECTIONS_KEY, JSON.stringify(normalizeConnections(config)));
+  try {
+    if (other?.getItem(CONNECTIONS_KEY) != null) other.removeItem(CONNECTIONS_KEY);
+  } catch (error) {
+    if (previous === null) target.removeItem(CONNECTIONS_KEY);
+    else target.setItem(CONNECTIONS_KEY, previous);
+    throw error;
+  }
 }
 
 export function clearConnections(): void {
-  window.localStorage.removeItem(STORAGE_KEY);
+  let failed = false;
+  for (const area of ['sessionStorage', 'localStorage'] as const) {
+    try { window[area]?.removeItem(CONNECTIONS_KEY); } catch { failed = true; }
+  }
+  if (failed) throw new Error('CONNECTIONS_CLEAR_FAILED');
 }
 
 export function hasModel(config: Connections): boolean {

@@ -123,6 +123,25 @@ describe('web core behavior', () => {
     expect(validatePlan(doc, '2027-01-02T00:00:00Z').findings.map((f) => f.code)).toContain('EVENT_OVERLAP');
   });
 
+  it('starts samples one Shanghai week ahead across year and leap-day boundaries', () => {
+    for (const [now, start] of [['2031-12-25T16:01:00Z', '2032-01-02'], ['2032-02-22T15:59:00Z', '2032-02-29']] as const) {
+      const doc = createSampleTrip('杭州', 7, now);
+      expect(doc.request.startDate).toBe(start);
+      expect(doc.core.days[0]!.date).toBe(start);
+      expect(doc.events[0]!.start.startsWith(start)).toBe(true);
+      for (const day of doc.core.days) {
+        const details = doc.dayDetails[day.id]!;
+        expect(details.anchor?.coordinate?.crs).toBe('GCJ-02');
+        for (const entry of [details.anchor!, ...details.legs]) {
+          expect(entry.applicableDate).toBe(day.date);
+          expect(Date.parse(entry.retrievedAt!)).toBe(Date.parse(now));
+          expect(Date.parse(entry.expiresAt!)).toBeGreaterThan(Date.parse(doc.events.at(-1)!.end));
+        }
+      }
+      expect(validatePlan(doc, now).findings.map(f => f.code)).not.toContain('FACT_EXPIRED');
+    }
+  });
+
   it('offers populated synthetic sample itineraries for every supported city and length', () => {
     for (const city of ['杭州', '上海', '重庆', '广州', '成都', '苏州']) for (const days of [1, 3, 7]) {
       const sample = createSampleTrip(city, days);

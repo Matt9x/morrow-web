@@ -6,6 +6,7 @@ import { runAgnesPlanner } from '../src/planner.ts';
 test('Agnes SDK loop executes fixture search and submits only the retrieved candidate', async () => {
   const doc = createSampleTrip('杭州', 1);
   doc.request.totalBudgetMinor = 1_000_000; // Explicit current constraint differs from the legacy snapshot budget.
+  doc.core.trip.currency = 'JPY';
   doc.core.privateNotes.push({ id: 'private-note-canary', tripId: doc.core.trip.id, version: 1, creatorId: doc.core.trip.creatorId, visitId: null, body: 'PRIVATE_ONLY_SENTINEL' });
   doc.core.privateRevisions.push({ actorId: 'PRIVATE_MEMBER_SENTINEL', revision: 9 });
   doc.core.trip.members.push({ actorId: 'PRIVATE_MEMBER_SENTINEL', role: 'viewer', active: true });
@@ -33,6 +34,8 @@ test('Agnes SDK loop executes fixture search and submits only the retrieved cand
   const projection = JSON.parse(systemPrompt.slice(projectionStart, projectionEnd));
   assert.deepEqual(Object.keys(projection).sort(), ['budget', 'days', 'places', 'visits']);
   assert.equal(projection.budget.amountMinor, doc.request.totalBudgetMinor);
+  assert.equal(projection.budget.currency, 'JPY');
+  assert.equal(projection.budget.minorUnitExponent, 0);
   assert.equal(result.proposal.changes[0].place.id, place.id);
   assert.equal(result.proposal.changes[0].atIndex, 0);
   assert.equal(result.proposal.changes[0].place.coordinate.longitude, 120.1);

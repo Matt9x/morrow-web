@@ -46,6 +46,8 @@ describe('island 3D day projection', () => {
     const first = doc.core.visits.find(visit => visit.id === doc.core.days[0].visitIds[0])!;
     first.timing = { arrival: '2027-05-01T01:30:00.000Z', depart: '2027-05-01T03:00:00.000Z' };
     expect(projectDay(doc, 0, null).current[0].hour).toBe(9.5);
+    doc.core.trip.timeZone = 'Asia/Tokyo';
+    expect(projectDay(doc, 0, null).current[0].hour).toBe(10.5);
   });
 
   it('projects a replacement in both lists and leaves private booking fields out', () => {

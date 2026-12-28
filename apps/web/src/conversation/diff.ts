@@ -1,12 +1,13 @@
-import type { PlanChange, TripDocument } from '@morrow/web-core';
+import { displayMoney, tripClock, type PlanChange, type TripDocument, type ValidationFinding } from '@morrow/web-core';
 
-export type DiffLine = { dayId?: string; visitId?: string; label: string; before?: string; after: string; insertAt?: number };
-const money = (value?: number | null) => value == null ? '未设置' : '¥' + (value / 100).toLocaleString('zh-CN');
-const clock = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-const range = (timing?: { arrival: string; depart: string } | null) => timing && Number.isFinite(Date.parse(timing.arrival)) && Number.isFinite(Date.parse(timing.depart))
-  ? clock.format(new Date(timing.arrival)) + '–' + clock.format(new Date(timing.depart)) : '时间待定';
+export type DiffLine = { dayId?: string; visitId?: string; label: string; before?: string; after: string; insertAt?: number; placeId?: string; route?: boolean };
+export type ReviewTarget = 'proposal' | DiffLine | ValidationFinding;
 
 export function describeChanges(doc: TripDocument, changes: PlanChange[]): DiffLine[] {
+  const { currency, timeZone } = doc.core.trip;
+  const money = (value: number | null) => value == null ? '未设置' : displayMoney(value, currency);
+  const range = (timing?: { arrival: string; depart: string } | null) => timing && Number.isFinite(Date.parse(timing.arrival)) && Number.isFinite(Date.parse(timing.depart))
+    ? tripClock(timing.arrival, timeZone) + '–' + tripClock(timing.depart, timeZone) : '时间待定';
   return changes.flatMap<DiffLine>(change => {
     const visit = 'visitId' in change ? doc.core.visits.find(v => v.id === change.visitId) : undefined;
     const dayId = 'dayId' in change ? change.dayId : visit?.dayId;
@@ -22,7 +23,7 @@ export function describeChanges(doc: TripDocument, changes: PlanChange[]): DiffL
         return { ...row, label: '调整', before: change.title ? name : change.timing !== undefined ? range(visit?.timing) : undefined,
           after: [change.title || name, ...parts].join(' · ') };
       }
-      case 'addVisit': return { ...row, label: '新增', after: change.title + ' · ' + range(change.timing), insertAt: change.atIndex ?? Infinity };
+      case 'addVisit': return { ...row, label: '新增', after: change.title + ' · ' + range(change.timing), insertAt: change.atIndex ?? Infinity, placeId: change.place.id };
       case 'moveVisit': {
         const day = doc.core.days.findIndex(d => d.id === change.targetDayId);
         const position = change.atIndex == null ? '最后一站' : '第 ' + (change.atIndex + 1) + ' 站';
@@ -35,7 +36,7 @@ export function describeChanges(doc: TripDocument, changes: PlanChange[]): DiffL
         return { label: '约束', after: '调整行程条件' };
       }
       case 'setAnchor': return { ...row, label: '起终点', after: change.anchor?.name ?? '待定' };
-      case 'replaceDayRoutes': return { ...row, label: '路线', after: '更新 ' + change.legs.length + ' 段交通' };
+      case 'replaceDayRoutes': return { ...row, label: '路线', route: true, after: '更新 ' + change.legs.length + ' 段交通' };
     }
   });
 }

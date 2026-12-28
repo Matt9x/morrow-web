@@ -1,4 +1,4 @@
-import type { TripSnapshot } from './types.ts';
+import { DEFAULT_CURRENCY, DEFAULT_TIME_ZONE, type TripSnapshot } from './types.ts';
 import { cloneJson } from './validation.ts';
 
 /** Raised when a v1 snapshot cannot be migrated because it is structurally
@@ -17,6 +17,13 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 function ownKeysAreExactly(value: Record<string, unknown>, keys: readonly string[]): boolean {
   const own = Object.keys(value);
   return own.length === keys.length && keys.every((key) => own.includes(key));
+}
+
+/** Add only missing fields. Explicit invalid values must still fail validation. */
+export function withTripLocale(trip: unknown): unknown {
+  if (!isPlainRecord(trip) || ('currency' in trip && 'timeZone' in trip)) return trip;
+  const currency = isPlainRecord(trip.budget) ? trip.budget.currency : DEFAULT_CURRENCY;
+  return { currency, timeZone: DEFAULT_TIME_ZONE, ...trip };
 }
 
 /**
@@ -45,7 +52,7 @@ export function migrateSnapshotV1ToV2(value: unknown): TripSnapshot {
   const migrated = {
     schemaVersion: 2,
     localRevision: value.localRevision,
-    trip: cloneJson(value.trip),
+    trip: cloneJson(withTripLocale(value.trip)),
     days: cloneJson(value.days),
     places: cloneJson(value.places),
     visits: cloneJson(value.visits),

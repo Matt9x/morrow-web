@@ -4,6 +4,18 @@ import { describeChanges } from './diff';
 import { offlinePlan, shortcuts, validatePreview } from './suggestions';
 
 describe('offline conversation', () => {
+  it('shows the trip currency and local time in a preview', () => {
+    const doc = createSampleTrip('杭州', 1);
+    Object.assign(doc.core.trip, { currency: 'JPY', timeZone: 'Asia/Tokyo' });
+    const first = doc.core.visits[0]!;
+    const lines = describeChanges(doc, [
+      { kind: 'updateVisit', visitId: first.id, timing: null },
+      { kind: 'setConstraints', request: { totalBudgetMinor: 2100 } },
+    ]);
+    expect(lines[0]!.before).toBe('11:00–13:00');
+    expect(lines[1]!.after).toBe('JPY 2,100');
+  });
+
   it('keeps each shortcut bound to the selected day and revision, without mutating the original', () => {
     const doc = createSampleTrip();
     const day = doc.core.days[1]!;

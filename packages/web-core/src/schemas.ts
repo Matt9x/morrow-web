@@ -1,6 +1,6 @@
 import { z } from 'zod';
-import { validateTripSnapshot } from '@morrow/domain';
-import type { TripSnapshot } from '@morrow/domain';
+import { isTimeZone, migrateSnapshotV1ToV2, validateTripSnapshot, withTripLocale } from '@morrow/domain';
+import { currencyDefinition, isCurrency } from './trip-locale.ts';
 import { readProtection } from './protection.ts';
 
 const nonempty = z.string().trim().min(1);
@@ -57,15 +57,27 @@ const changeSchema = z.discriminatedUnion('kind', [
 ]);
 const commonDocumentShape = { schemaVersion: z.literal(1), id: nonempty, revision: z.number().int().nonnegative(), updatedAt: z.string(),
   confirmedDecisions: z.array(z.string()), core: z.unknown(), request: TripRequestSchema,
-  dayDetails: z.record(z.string(), z.object({ anchor: PlaceCandidateSchema.nullable(), endAnchor: PlaceCandidateSchema.nullable().optional(), legs: z.array(RouteFactSchema) }).strict()),
+  dayDetails: z.record(z.string(), z.object({ anchor: PlaceCandidateSchema.nullable(), endAnchor: PlaceCandidateSchema.nullable().optional(),
+    legs: z.array(RouteFactSchema), legSlots: z.array(z.number().int().nonnegative()).optional(),
+  }).strict().refine(day => !day.legSlots || (day.legSlots.length === day.legs.length &&
+    day.legSlots.every((slot, i, slots) => i === 0 || slot > slots[i - 1]!)))),
   visitDetails: z.record(z.string(), VisitDetailsSchema), placeDetails: z.record(z.string(), PlaceCandidateSchema).default({}), facts: z.array(RouteFactSchema),
   events: z.array(z.object({ kind: z.enum(['travel', 'stay', 'buffer']), start: z.string(), end: z.string(), visitId: z.string().nullable() }).strict()) };
-const coreSnapshotSchema = z.custom<TripSnapshot>((value) => {
+// Web rows and undo snapshots are migrated in memory before validating.
+// Leave the operation log and its original command fingerprints untouched.
+const coreSnapshotSchema = z.unknown().transform((value, context) => {
   try {
-    if (!value || typeof value !== 'object' || !('trip' in value) || !value.trip || typeof value.trip !== 'object' || !('creatorId' in value.trip)) return false;
-    validateTripSnapshot(value, { actorId: String(value.trip.creatorId), operationLedger: [], currencyDefinitions: [{ code: 'CNY', minorUnitExponent: 2 }] });
-    return true;
-  } catch { return false; }
+    if (!value || typeof value !== 'object' || !('trip' in value)) throw new TypeError();
+    const core = 'schemaVersion' in value && value.schemaVersion === 1 ? migrateSnapshotV1ToV2(value) : value;
+    const trip = withTripLocale(core.trip);
+    if (!trip || typeof trip !== 'object' || !('creatorId' in trip) || !('currency' in trip) || typeof trip.currency !== 'string') throw new TypeError();
+    return validateTripSnapshot(trip === core.trip ? core : { ...core, trip }, {
+      actorId: String(trip.creatorId), operationLedger: [], currencyDefinitions: [currencyDefinition(trip.currency)],
+    });
+  } catch {
+    context.addIssue({ code: 'custom', message: 'Invalid trip snapshot.' });
+    return z.NEVER;
+  }
 });
 export const TripDocumentSchema = z.object({ ...commonDocumentShape, core: coreSnapshotSchema }).strict().superRefine((document, context) => {
   const placeIds = new Set(document.core.places.map((place) => place.id));
@@ -74,7 +86,10 @@ export const TripDocumentSchema = z.object({ ...commonDocumentShape, core: coreS
   }
 });
 const backupCoreSchema = z.object({
-  trip: z.object({ id: nonempty, title: nonempty, budget: z.object({ amountMinor: z.number().int().safe(), currency: nonempty, minorUnitExponent: z.number().int().nonnegative() }).strict().nullable() }).strict(),
+  trip: z.preprocess(withTripLocale, z.object({ id: nonempty, title: nonempty,
+    currency: z.string().refine(isCurrency), timeZone: z.string().refine(isTimeZone),
+    budget: z.object({ amountMinor: z.number().int().safe(), currency: nonempty, minorUnitExponent: z.number().int().nonnegative() }).strict().nullable(),
+  }).strict()),
   days: z.array(z.object({ id: nonempty, date: z.iso.date(), visitIds: z.array(nonempty) }).strict()),
   places: z.array(z.object({ id: nonempty, name: nonempty,
     coordinate: z.object({ latitude: z.number().min(-90).max(90), longitude: z.number().min(-180).max(180), crs: z.enum(['WGS84', 'GCJ-02', 'BD-09']) }).strict().nullable(),

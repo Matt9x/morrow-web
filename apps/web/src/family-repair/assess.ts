@@ -1,4 +1,4 @@
-import { applyChanges, createId, isLocked, type PlaceCandidate, type PlanChange, type PlanProposal, type RouteFact, type TripDocument, type ValidationFinding } from '@morrow/web-core';
+import { applyChanges, createId, isLocked, localInstant, tripClock, type PlaceCandidate, type PlanChange, type PlanProposal, type RouteFact, type TripDocument, type ValidationFinding } from '@morrow/web-core';
 
 export type Occasion = 'rain' | 'fatigue' | 'add';
 export type Journey = { minutes: number | null; walking: number | null };
@@ -14,12 +14,11 @@ export type Review = {
 };
 type Stop = { id: string; placeId: string; title: string; arrival: string; depart: string; walk: number | null; buffer: number };
 const numberOrNull = (value: number | null) => value !== null && Number.isFinite(value) && Number.isInteger(value) && value >= 0;
-const shanghaiClock = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-export const localClock = (t: string | undefined) => t && Number.isFinite(Date.parse(t)) ? shanghaiClock.format(new Date(t)) : '';
+export { tripClock as localClock };
 const validClock = (t: string) => /^([01]\d|2[0-3]):[0-5]\d$/.test(t);
 const minute = (t: string) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
 const displayTime = (minutes: number) => `${String(Math.floor(minutes / 60) % 24).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}${minutes >= 1440 ? '（次日）' : ''}`;
-export const at = (date: string, time: string) => `${date}T${time}:00+08:00`;
+export const at = (date: string, time: string, timeZone?: string) => localInstant(date, time, timeZone) ?? '';
 export function place(name: string, id = createId('family-place'), synthetic = false): PlaceCandidate {
   return { id, name, address: null, adcode: null, coordinate: null, provenance: synthetic ? 'SYNTHETIC' : 'USER',
     retrievedAt: null, applicableDate: null, expiresAt: null, estimated: true };
@@ -34,7 +33,7 @@ function existingStops(doc: TripDocument, dayId: string): Stop[] {
   const day = doc.core.days.find(item => item.id === dayId)!;
   return day.visitIds.map(id => {
     const v = doc.core.visits.find(item => item.id === id)!;
-    return { id, title: v.title, placeId: v.placeId, arrival: localClock(v.timing?.arrival), depart: localClock(v.timing?.depart),
+    return { id, title: v.title, placeId: v.placeId, arrival: tripClock(v.timing?.arrival, doc.core.trip.timeZone), depart: tripClock(v.timing?.depart, doc.core.trip.timeZone),
       walk: doc.visitDetails[id]?.internalWalkMeters ?? null, buffer: doc.visitDetails[id]?.bufferBeforeMinutes ?? 0 };
   });
 }
@@ -57,7 +56,7 @@ export function suggestLocalAlternatives(doc: TripDocument, targetId: string, oc
     if (seen.has(p.id) || !/馆|书店|博物院|展览|剧院|商场|室内|茶室/.test(p.name)) continue;
     seen.add(p.id);
     options.push({ id: `saved-${p.id}`, name: p.name, action: 'replace', place: p,
-      arrival: localClock(target.timing?.arrival), depart: localClock(target.timing?.depart),
+      arrival: tripClock(target.timing?.arrival, doc.core.trip.timeZone), depart: tripClock(target.timing?.depart, doc.core.trip.timeZone),
       indoor: null, internalWalk: null, inbound: emptyJourney(), outbound: emptyJourney(), simulated: false });
     if (options.length >= 3) break;
   }
@@ -142,7 +141,7 @@ export function assessRepair(doc: TripDocument, request: RepairRequest, option: 
   const changes: PlanChange[] = [];
   if (option.action === 'remove') changes.push({ kind: 'removeVisit', visitId: target.id });
   else if (option.place && option.name.trim() && validClock(option.arrival) && validClock(option.depart)) {
-    const fields = { place: option.place, title: option.name.trim(), timing: { arrival: at(day.date, option.arrival), depart: at(day.date, option.depart) },
+    const fields = { place: option.place, title: option.name.trim(), timing: { arrival: at(day.date, option.arrival, doc.core.trip.timeZone), depart: at(day.date, option.depart, doc.core.trip.timeZone) },
       minimumStayMinutes: null, costMinor: null, internalWalkMeters: option.internalWalk, openingWindow: null };
     if (option.action === 'insert') changes.push({ kind: 'addVisit', dayId: day.id, atIndex: pos, ...fields });
     else changes.push({ kind: 'replaceVisit', visitId: target.id, ...fields });

@@ -36,7 +36,7 @@ test('open Chongqing without the other kits and switch between all three local s
   }
   await page.locator('.trip-switch-button').click();
   await expect(page.locator('.trip-menu time')).toHaveCount(3);
-  await page.getByRole('menuitem',{name:/重庆.*2027/}).click();
+  await page.getByRole('menuitem',{name:/重庆.*\d{4}-\d{2}-\d{2}/}).click();
   await expect(world).toHaveAttribute('data-models','Hongya,Pylon');
   await page.reload();
   await expect(world).toHaveAttribute('data-models','Hongya,Pylon',{timeout:15000});

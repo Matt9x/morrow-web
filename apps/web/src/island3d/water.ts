@@ -1,20 +1,41 @@
-import { Color, Matrix4, MeshStandardMaterial, OrthographicCamera, Vector2, Vector3, WebGLRenderTarget,
+import { Color, Matrix4, MeshStandardMaterial, OrthographicCamera, ShaderMaterial, Vector2, Vector3, WebGLRenderTarget,
   type Mesh, type WebGLRenderer, type Scene } from 'three';
 import type { City } from './cities';
-import town from './suzhou.json';
+import type town from './suzhou.json';
 import type { Atmosphere } from './finishes';
 
 const level = .218;
 
 // An orthographic mirror needs only the X/Y projection of the original lens. Set the near
 // plane to the surface of the lake so the opaque island pedestal cannot occlude its reflection.
-export function lakeMaterial(air: Atmosphere, compact: boolean, city: City) {
+export function lakeMaterial(air: Atmosphere, compact: boolean, city: City, canal?: typeof town.canal, basic = false) {
   const river=city!=='hangzhou';
-  const canal=city==='suzhou' ? town.canal : null;
   const heading={value:new Vector2(0,1)};
-  const material = new MeshStandardMaterial({ roughness:canal?.424:.235, metalness:canal?.017:.045 });
   const seconds = { value: 0 };
   const hull = { value: city==='chongqing' || city==='guangzhou' || city==='chengdu' ? new Vector2(40,40) : new Vector2() };
+  if (basic) {
+    const material = new ShaderMaterial({
+      uniforms: { uClock:seconds, uLanterns:air.lanterns, uBoat:hull },
+      vertexShader: `
+        varying vec2 p;
+        void main() {
+          p = position.xz;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.);
+        }`,
+      fragmentShader: `
+        varying vec2 p;
+        uniform float uClock, uLanterns;
+        uniform vec2 uBoat;
+        void main() {
+          float wave = .96 + .04 * sin(dot(p,vec2(6.,15.)) + uClock);
+          vec3 water = mix(vec3(.025,.36,.46),vec3(.007,.058,.148),uLanterns);
+          gl_FragColor = vec4(water * wave * (.72 + .28 * smoothstep(.1,.5,distance(p,uBoat))),1.);
+          #include <colorspace_fragment>
+        }`,
+    });
+    return { material, seconds, hull, heading, reflect() {}, dispose: () => material.dispose() };
+  }
+  const material = new MeshStandardMaterial({ roughness:canal?.424:.235, metalness:canal?.017:.045 });
   const target = compact ? null : new WebGLRenderTarget(384,320, { depthBuffer:true, stencilBuffer:false });
   const mirror = new OrthographicCamera();
   const projection = new Matrix4();

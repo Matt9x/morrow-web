@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { createId, isLocked, readProtection, type PlanChange, type PlanProposal, type TripDocument } from '@morrow/web-core';
-import { assessRepair, at, emptyJourney, localClock, place, rankReviews, suggestLocalAlternatives, type Alternative, type Occasion, type Review } from './assess';
+import { assessRepair, at, emptyJourney, localClock as clock, place, rankReviews, suggestLocalAlternatives, type Alternative, type Occasion, type Review } from './assess';
 import { sampleOptions } from './sample';
 import './repair.css';
 export { createFamilySample } from './sample';
@@ -18,6 +18,7 @@ function Measure({ label, value, onChange }: { label: string; value: number | nu
   return <label>{label}<input type="number" min="0" step="1" placeholder="未知" value={value ?? ''} onChange={e => onChange(n(e.target.value))} /></label>;
 }
 export default function Repair({ document: doc, initialDayId, onApply, onEdit, onClose }: Props) {
+  const localClock = (value?: string) => clock(value, doc.core.trip.timeZone);
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const el = dialog.current;
@@ -99,7 +100,8 @@ export default function Repair({ document: doc, initialDayId, onApply, onEdit, o
     const change: PlanChange = { kind: 'updateVisit', visitId: lock.id,
       protection: lockMode === 'none' ? null : lockMode === 'completed' ? { locked: true, reason: 'completed' } : { locked: true, reason: 'manual' },
       bufferBeforeMinutes: lockMode === 'fixed' ? buffer ?? 0 : 0,
-      ...(lockMode === 'fixed' && (lockArrival !== localClock(lock.timing?.arrival) || lockDepart !== localClock(lock.timing?.depart)) ? { timing: { arrival: at(day.date, lockArrival), depart: at(day.date, lockDepart) } } : {}) };
+      ...(lockMode === 'fixed' && (lockArrival !== localClock(lock.timing?.arrival) || lockDepart !== localClock(lock.timing?.depart))
+        ? { timing: { arrival: at(day.date, lockArrival, doc.core.trip.timeZone), depart: at(day.date, lockDepart, doc.core.trip.timeZone) } } : {}) };
     try { await onEdit([change]); setReviews([]); }
     catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(false); }

@@ -1,6 +1,8 @@
 import type { PlaceCandidate, RouteFact } from '@morrow/web-core';
+import { ConnectionIssue } from '../../connections/diagnostics';
 
 const API = 'https://restapi.amap.com';
+export { API as amapOrigin };
 const PLACE_TTL_MS = 24 * 60 * 60 * 1000;
 const ROUTE_TTL_MS = 30 * 60 * 1000;
 const DEPARTURE_TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -59,10 +61,10 @@ function validateResponse(data: unknown): AmapRecord {
   if (body.status !== '1') {
     const infoCode = String(body.infocode ?? '');
     if (['10001', '10002', '10005', '10006', '10008', '10009', '10010', '10011', '10012', '10013', '10014', '10015', '10016'].includes(infoCode)) {
-      throw new Error('高德地图 Key 配置无效或未获当前服务授权。');
+      throw new ConnectionIssue('auth', '高德地图 Key 配置无效或未获当前服务授权。');
     }
     if (['10003', '10004', '10017', '10020'].includes(infoCode)) {
-      throw new Error('高德地图请求额度或频率受限，请检查配额后重试。');
+      throw new ConnectionIssue('quota', '高德地图请求额度或频率受限，请检查配额后重试。');
     }
     throw new Error('高德地图暂时无法提供结果。');
   }
@@ -78,7 +80,8 @@ async function request(url: URL, signal: AbortSignal): Promise<unknown> {
     if (signal.aborted) throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
     throw new NetworkError();
   }
-  if (!response.ok) throw new Error('高德地图暂时无法提供结果。');
+  if (response.status === 401 || response.status === 403) throw new ConnectionIssue('auth', '高德地图密钥无效或未获当前服务授权。');
+  if (!response.ok) throw new ConnectionIssue('endpoint', '高德地图暂时无法提供结果。');
   try {
     return await response.json() as unknown;
   } catch {

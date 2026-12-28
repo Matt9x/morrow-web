@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { createSampleTrip } from '@morrow/web-core';
 import { cityIds, islandCity } from './cities';
-import { arrange, plots } from './layout';
+import { arrange, PLOTS_PER_PAGE } from './layout';
+import guangzhou from './kits/guangzhou';
 import { projectDay } from './projection';
 import { blossomCount, blossomPose, tramPose } from './guangzhou';
 import plan from './guangzhou.json';
@@ -14,11 +15,11 @@ describe('Guangzhou on the Pearl River',()=>{
     const trip=createSampleTrip('广州');
     const order=trip.core.visits.map(v=>v.id);
     const days=trip.core.days.map((_,i)=>projectDay(trip,i,null).current);
-    expect(days.map(items=>arrange(items,null,order,'guangzhou').solid.map(s=>s.model))).toEqual([
+    expect(days.map(items=>arrange(items,null,order,guangzhou.place).solid.map(s=>s.model))).toEqual([
       ['Canton','Arcade'],['TramStop','Haixin'],['Museum','Banyan'],
     ]);
     const [a,b]=days[0];
-    const {solid,future}=arrange([b,a,{...a,id:'repeat'}],[b,{...a,title:'海珠有轨电车',diff:'replaced'}],order,'guangzhou');
+    const {solid,future}=arrange([b,a,{...a,id:'repeat'}],[b,{...a,title:'海珠有轨电车',diff:'replaced'}],order,guangzhou.place);
     expect(solid[1].landmark).toBe('Canton');
     expect(solid[2].lot).toBe(2);
     expect(future?.[1].landmark).toBe('TramStop');
@@ -27,7 +28,7 @@ describe('Guangzhou on the Pearl River',()=>{
   it('keeps visit plots, tree beds, and both rail ends on the island',()=>{
     const {track}=plan;
     const shore=(x:number,z:number)=>Math.abs(z-.55+.045*x*x-.15*Math.sin(.82*x))-.89;
-    expect(plan.plots).toHaveLength(plots.length);
+    expect(plan.plots).toHaveLength(PLOTS_PER_PAGE);
     for(const {x,z,yaw} of plan.plots) for(const u of [-.4,.4]) for(const v of [-.31,.31]){
       const px=x+u*Math.cos(yaw)+v*Math.sin(yaw),pz=z+v*Math.cos(yaw)-u*Math.sin(yaw);
       expect(Math.hypot(px/4.85,pz/4.38)).toBeLessThan(1);

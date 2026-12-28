@@ -1,16 +1,13 @@
-import { evaluateCommand, parseAbsoluteInstant, validateTripSnapshot } from '@morrow/domain';
+import { DEFAULT_CURRENCY, DEFAULT_TIME_ZONE, evaluateCommand, parseAbsoluteInstant, validateTripSnapshot, type TripLocale } from '@morrow/domain';
+import { currencyDefinition, localInstant, tripClock } from './trip-locale.ts';
+import { samplePlaces } from './sample-places.ts';
+import { invalidateRouteFacts, routeLegAt } from './routes.ts';
 import type { EvaluationContext, ManualCommand, TripSnapshot } from '@morrow/domain';
 import { BackupSchema, PlaceCandidateSchema, ProposalSchema, RouteFactSchema, TripDocumentSchema, TripRequestSchema } from './schemas.ts';
 import { isLocked, normalizeDocumentProtection, PROTECTION_REASONS, requiresDepartureSlot, writeProtection } from './protection.ts';
 import type { ApplyErrorCode, ApplyResult, Backup, BackupDocument, PlanChange, PlanProposal, ProtectionReason, RouteFact, SetStopProtectionCommand, TripDocument, TripRequest, ValidationFinding, ValidationResult } from './types.ts';
 
-const currencies = [{ code: 'CNY', minorUnitExponent: 2 }];
 const instant = (v: string | undefined): number | undefined => parseAbsoluteInstant(v);
-const localClockFormatter = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-function localClock(value: string): string {
-  const epoch = instant(value);
-  return epoch === undefined ? '' : localClockFormatter.format(epoch);
-}
 export function createId(prefix = 'web'): string {
   const webCrypto = globalThis.crypto;
   if (typeof webCrypto?.randomUUID === 'function') return `${prefix}_${webCrypto.randomUUID()}`;
@@ -19,39 +16,36 @@ export function createId(prefix = 'web'): string {
   return `${prefix}_${Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('')}`;
 }
 const id = (prefix: string) => createId(prefix);
-const ctx = (actorId: string, ledger: EvaluationContext['operationLedger'] = []): EvaluationContext => ({ actorId, operationLedger: ledger, currencyDefinitions: currencies });
-const snapshotOf = (value: unknown): TripSnapshot => validateTripSnapshot(value, ctx('morrow-web-owner'));
+const ctx = (actorId: string, currency: string, operationLedger: EvaluationContext['operationLedger'] = []): EvaluationContext =>
+  ({ actorId, operationLedger, currencyDefinitions: [currencyDefinition(currency)] });
 
 function command(snapshot: TripSnapshot | null, actorId: string, payload: Record<string, unknown>, ledger: EvaluationContext['operationLedger'] = []): { snapshot: TripSnapshot; ledger: EvaluationContext['operationLedger'] } {
   const base = { tripId: snapshot?.trip.id ?? String(payload.tripId), opId: id('op'), expectedMembershipVersion: snapshot?.trip.membershipVersion ?? 0 };
   const full = snapshot ? { ...base, expectedPlanningVersion: snapshot.trip.planningVersion, ...payload } : { ...base, ...payload };
-  const result = evaluateCommand(snapshot, full as ManualCommand, ctx(actorId, ledger));
+  const result = evaluateCommand(snapshot, full as ManualCommand, ctx(actorId, snapshot?.trip.currency ?? String(payload.currency), ledger));
   if (result.status !== 'TRANSITION') throw new Error(result.status === 'REJECTED' ? `Domain rejected command: ${result.code}` : 'Unexpected command replay');
   return { snapshot: result.next, ledger: [...ledger, result.pendingOperation] };
 }
 
 const blankDetails = () => ({ mustVisit: false, costMinor: null, internalWalkMeters: null, openingWindow: null });
-function invalidateRouteFacts(doc: TripDocument, dayIds?: readonly string[]): void {
-  const affected = new Set(dayIds ?? Object.keys(doc.dayDetails));
-  const dates = new Set(doc.core.days.filter(day => affected.has(day.id)).map(day => day.date));
-  for (const dayId of affected) {
-    const details = doc.dayDetails[dayId]; if (details) doc.dayDetails[dayId] = { ...details, legs: [] };
-  }
-  doc.facts = doc.facts.filter(fact => fact.applicableDate !== null && !dates.has(fact.applicableDate));
+
+export function createTripDocument(input: TripRequest & Partial<TripLocale>, now = new Date().toISOString()): TripDocument {
+  return initializeTrip(input, now);
 }
 
-export function createTripDocument(requestInput: TripRequest, now = new Date().toISOString()): TripDocument {
+function initializeTrip(input: TripRequest & Partial<TripLocale>, now: string, original?: BackupDocument['core']['trip']): TripDocument {
+  const { timeZone = DEFAULT_TIME_ZONE, currency = DEFAULT_CURRENCY, ...requestInput } = input;
   const request = TripRequestSchema.parse(requestInput) as TripRequest;
   if (!instant(now)) throw new TypeError('now must be an absolute instant');
   const tripId = id('trip'); const ownerId = id('owner'); let ledger: EvaluationContext['operationLedger'] = [];
-  let made = command(null, ownerId, { kind: 'createTrip', tripId, title: `${request.city} ${request.dayCount}日游`,
-    budget: null, expectedMembershipVersion: 0 }, ledger); let core = made.snapshot; ledger = made.ledger;
+  let made = command(null, ownerId, { kind: 'createTrip', tripId, title: original?.title ?? `${request.city} ${request.dayCount}日游`,
+    budget: original?.budget ?? null, currency, timeZone, expectedMembershipVersion: 0 }, ledger); let core = made.snapshot; ledger = made.ledger;
   const dayDetails: TripDocument['dayDetails'] = {};
   for (let index = 0; index < request.dayCount; index++) {
     const [year, month, dayOfMonth] = request.startDate.split('-').map(Number);
     const date = new Date(0); date.setUTCHours(0, 0, 0, 0); date.setUTCFullYear(year!, month! - 1, dayOfMonth! + index);
     const dayDate = date.toISOString().slice(0, 10); const dayId = id('day');
-    made = command(core, ownerId, { kind: 'addDay', dayId, date: dayDate, timeZone: 'Asia/Shanghai' }, ledger);
+    made = command(core, ownerId, { kind: 'addDay', dayId, date: dayDate, timeZone }, ledger);
     core = made.snapshot; ledger = made.ledger;
     dayDetails[dayId] = { anchor: null, endAnchor: null, legs: [] };
   }
@@ -75,8 +69,8 @@ export function validatePlan(docInput: TripDocument, now = new Date().toISOStrin
   const parsed = TripDocumentSchema.safeParse(docInput);
   if (!parsed.success || !instant(now)) return { status: 'CONFLICT', findings: [{ code: 'MALFORMED', severity: 'FAIL', message: '行程数据结构无效。', entityId: null }] };
   const doc = parsed.data as TripDocument; const findings: ValidationFinding[] = [];
-  try { validateTripSnapshot(doc.core, ctx(doc.core.trip.creatorId)); }
-  catch { return { status: 'CONFLICT', findings: [{ code: 'INVALID_CORE', severity: 'FAIL', message: '核心行程快照无效。', entityId: null }] }; }
+  const { currency, timeZone } = doc.core.trip;
+  const localClock = (value: string) => tripClock(value, timeZone);
   const mustNames = new Set(doc.request.mustVisit.map((v) => v.trim().toLocaleLowerCase()));
   const actualNames = new Set(doc.core.visits.map((v) => (doc.core.places.find((p) => p.id === v.placeId)?.name ?? '').trim().toLocaleLowerCase()));
   for (const name of mustNames) if (!actualNames.has(name)) addFinding(findings, 'MUST_VISIT_MISSING', 'FAIL', `必去地点“${name}”尚未加入行程。`);
@@ -108,16 +102,21 @@ export function validatePlan(docInput: TripDocument, now = new Date().toISOStrin
     const routeNodes = details.anchor && details.endAnchor
       ? [details.anchor.id, ...visits.map((visit) => visit.placeId), details.endAnchor.id] : null;
     const neededLegs = routeNodes ? Math.max(0, routeNodes.length - 1) : visits.length + 1;
-    const routeMissing = !routeNodes || details.legs.length !== neededLegs;
+    const routeMissing = !routeNodes || details.legs.length !== neededLegs || details.legSlots?.some((slot, i) => slot !== i);
     if (routeMissing) addFinding(findings, 'ROUTE_MISSING', 'UNKNOWN', '出发、地点间或返回路线尚未完整。', day.id);
     if (routeNodes && !routeMissing && details.legs.some((leg, index) => leg.fromPlaceId !== routeNodes[index] || leg.toPlaceId !== routeNodes[index + 1]))
       addFinding(findings, 'ROUTE_SEQUENCE_INVALID', 'UNKNOWN', '路线事实的起终点与当天访问顺序不一致。', day.id);
     let walking = 0; let transfers = 0; let fare = 0; let transitUnknown = false; let routeMinutes = 0;
     for (const [i, leg] of details.legs.entries()) {
-      validateFact(leg, now, findings, `${day.id}:leg:${i}`);
+      validateFact(leg, now, findings, `${day.id}:leg:${details.legSlots?.[i] ?? i}`);
       if (leg.applicableDate && leg.applicableDate !== day.date) addFinding(findings, 'FACT_DATE_MISMATCH', 'UNKNOWN', '路线事实适用日期与行程日期不一致。', day.id);
       if (leg.walkingMeters === null || leg.transfers === null || leg.fareMinor === null) transitUnknown = true;
-      else { walking += leg.walkingMeters; transfers += leg.transfers; fare += leg.fareMinor * doc.request.people; }
+      else {
+        walking += leg.walkingMeters; transfers += leg.transfers;
+        // AMap quotes CNY. Never silently add its fares to a foreign budget.
+        if (leg.provenance === 'AMAP' && currency !== DEFAULT_CURRENCY && leg.fareMinor > 0) budgetKnown = false;
+        else fare += leg.fareMinor * doc.request.people;
+      }
       if (leg.durationMinutes === null) transitUnknown = true; else routeMinutes += leg.durationMinutes;
     }
     for (const visit of visits) {
@@ -125,11 +124,13 @@ export function validatePlan(docInput: TripDocument, now = new Date().toISOStrin
       else walking += d.internalWalkMeters;
     }
     if (visits.length && transitUnknown) addFinding(findings, 'TRAVEL_TIME_UNKNOWN', 'UNKNOWN', '行程中的交通时间尚未核实。', day.id);
-    if (visits.length && !transitUnknown) {
+    const dayStart = localInstant(day.date, doc.request.dailyStart, timeZone);
+    const dayEnd = localInstant(day.date, doc.request.dailyEnd, timeZone);
+    if (!dayStart || !dayEnd) addFinding(findings, 'INVALID_DAY_WINDOW', 'FAIL', '所选时段在行程时区内不存在。', day.id);
+    if (visits.length && !transitUnknown && dayStart && dayEnd) {
       const stayMinutes = visits.reduce((sum, visit) => sum + (visit.timing && instant(visit.timing.arrival) !== undefined && instant(visit.timing.depart) !== undefined
         ? Math.max(0, (instant(visit.timing.depart)! - instant(visit.timing.arrival)!) / 60_000) : visit.minimumStayMinutes ?? 0), 0);
-      const windowMinutes = (Number(doc.request.dailyEnd.slice(0, 2)) * 60 + Number(doc.request.dailyEnd.slice(3))) -
-        (Number(doc.request.dailyStart.slice(0, 2)) * 60 + Number(doc.request.dailyStart.slice(3)));
+      const windowMinutes = (Date.parse(dayEnd) - Date.parse(dayStart)) / 60_000;
       if (routeMinutes + stayMinutes > windowMinutes) addFinding(findings, 'DAY_CAPACITY_EXCEEDED', 'FAIL', '交通与停留时间超过每日可用时段。', day.id);
     }
     if (transitUnknown && (doc.request.maxWalkMeters !== null || doc.request.maxTransfers !== null || doc.request.totalBudgetMinor !== null))
@@ -147,10 +148,10 @@ export function validatePlan(docInput: TripDocument, now = new Date().toISOStrin
           Date.parse(visit.timing.depart) - Date.parse(visit.timing.arrival) < visit.minimumStayMinutes * 60000)
         addFinding(findings, 'MINIMUM_STAY', 'FAIL', '安排的时间不足以完成最低停留。', visit.id);
       const previous = visits[index - 1];
-      if (visit.timing && (index === 0 ? details.anchor : previous?.timing)) {
-        const leg = details.legs[index];
+      if (visit.timing && dayStart && (index === 0 ? details.anchor : previous?.timing)) {
+        const leg = routeLegAt(details, index);
         const buffer = detailsV?.bufferBeforeMinutes ?? 0;
-        const departure = previous?.timing?.depart ?? `${day.date}T${doc.request.dailyStart}:00+08:00`;
+        const departure = previous?.timing?.depart ?? dayStart;
         const previousDepart = Date.parse(departure);
         const expectedOrigin = index === 0 ? details.anchor?.id : previous?.placeId;
         const matched = leg && leg.fromPlaceId === expectedOrigin && leg.toPlaceId === visit.placeId && leg.applicableDate === day.date;
@@ -164,13 +165,13 @@ export function validatePlan(docInput: TripDocument, now = new Date().toISOStrin
         addFinding(findings, 'OUTSIDE_OPENING_WINDOW', 'FAIL', '停留时间超出开放时间。', visit.id);
     }
     const finalVisit = visits.at(-1);
-    const returnLeg = details.legs[visits.length];
+    const returnLeg = routeLegAt(details, visits.length);
     if (finalVisit?.timing && returnLeg && returnLeg.fromPlaceId === finalVisit.placeId &&
         returnLeg.toPlaceId === details.endAnchor?.id && returnLeg.applicableDate === day.date) {
       if (returnLeg.mode === 'transit' && returnLeg.departureTime !== localClock(finalVisit.timing.depart)) {
         addFinding(findings, 'RETURN_SLOT_UNKNOWN', 'UNKNOWN', '返回终点的公共交通尚未按实际离开时刻核对。', day.id);
-      } else if (returnLeg.durationMinutes !== null && Date.parse(finalVisit.timing.depart) + returnLeg.durationMinutes * 60000 >
-          Date.parse(`${day.date}T${doc.request.dailyEnd}:00+08:00`)) {
+      } else if (dayEnd && returnLeg.durationMinutes !== null && Date.parse(finalVisit.timing.depart) + returnLeg.durationMinutes * 60000 >
+          Date.parse(dayEnd)) {
         addFinding(findings, 'RETURN_AFTER_DAY_END', 'FAIL', '离开最后一个活动后，无法在当天结束时刻前到达终点。', day.id);
       }
     }
@@ -193,6 +194,8 @@ export function validatePlan(docInput: TripDocument, now = new Date().toISOStrin
 
 function applyOne(doc: TripDocument, change: PlanChange, ledger: EvaluationContext['operationLedger']): EvaluationContext['operationLedger'] {
   let current = doc.core; let nextLedger = ledger; const actorId = current.trip.creatorId;
+  const before = { ...doc, dayDetails: { ...doc.dayDetails } };
+  const affected = new Set<string>();
   const apply = (payload: Record<string, unknown>) => { const made = command(current, actorId, payload, nextLedger); current = made.snapshot; nextLedger = made.ledger; };
   switch (change.kind) {
     case 'addVisit':
@@ -203,7 +206,7 @@ function applyOne(doc: TripDocument, change: PlanChange, ledger: EvaluationConte
       const placeId = change.place.id; const existed = current.places.find((p) => p.id === placeId);
       apply({ kind: 'upsertPlace', placeId, expectedEntityVersion: existed?.version ?? 0, name: change.place.name,
         coordinate: change.place.coordinate ? { latitude: change.place.coordinate.latitude, longitude: change.place.coordinate.longitude, crs: 'GCJ-02' } : null,
-        timeZone: 'Asia/Shanghai' });
+        timeZone: current.trip.timeZone });
       const freshDay = current.days.find(d => d.id === day.id)!;
       const visitId = replaced?.id ?? id('visit');
       const atIndex = change.kind === 'addVisit' ? change.atIndex ?? freshDay.visitIds.length : freshDay.visitIds.indexOf(visitId);
@@ -212,7 +215,8 @@ function applyOne(doc: TripDocument, change: PlanChange, ledger: EvaluationConte
       doc.placeDetails[change.place.id] = structuredClone(change.place);
       doc.visitDetails[visitId] = { mustVisit: (change.kind === 'addVisit' ? change.mustVisit : undefined) ?? doc.request.mustVisit.includes(change.place.name), costMinor: change.costMinor,
         internalWalkMeters: change.internalWalkMeters ?? null, openingWindow: change.openingWindow ?? null };
-      invalidateRouteFacts(doc, [day.id]);
+      affected.add(day.id);
+      if (existed) for (const other of current.visits) if (other.placeId === placeId) affected.add(other.dayId);
       break;
     }
     case 'updateVisit': {
@@ -228,21 +232,21 @@ function applyOne(doc: TripDocument, change: PlanChange, ledger: EvaluationConte
         ...(change.booking !== undefined ? { booking: structuredClone(change.booking) } : {}) };
       if (change.protection !== undefined) writeProtection(doc.visitDetails[visit.id]!, change.protection);
       if (change.bufferBeforeMinutes !== undefined) doc.visitDetails[visit.id]!.bufferBeforeMinutes = change.bufferBeforeMinutes;
-      if (change.timing !== undefined && JSON.stringify(change.timing) !== JSON.stringify(visit.timing)) invalidateRouteFacts(doc, [visit.dayId]);
+      if (change.timing !== undefined) affected.add(visit.dayId);
       break;
     }
     case 'removeVisit': {
       const visit = current.visits.find((v) => v.id === change.visitId); if (!visit) throw new Error('missing visit');
       const day = current.days.find((d) => d.id === visit.dayId)!;
       apply({ kind: 'deleteVisit', visitId: visit.id, expectedEntityVersion: visit.version, expectedDayVersion: day.version });
-      delete doc.visitDetails[visit.id]; invalidateRouteFacts(doc, [day.id]); break;
+      delete doc.visitDetails[visit.id]; affected.add(day.id); break;
     }
     case 'moveVisit': {
       const visit = current.visits.find((v) => v.id === change.visitId); const target = current.days.find((d) => d.id === change.targetDayId);
       if (!visit || !target) throw new Error('missing visit or day'); const source = current.days.find((d) => d.id === visit.dayId)!;
       apply({ kind: 'moveVisit', visitId: visit.id, expectedEntityVersion: visit.version, expectedSourceDayVersion: source.version,
         expectedTargetDayVersion: target.version, targetDayId: target.id, atIndex: change.atIndex ?? target.visitIds.length, timing: visit.timing });
-      invalidateRouteFacts(doc, [source.id, target.id]); break;
+      affected.add(source.id); affected.add(target.id); break;
     }
     case 'setConstraints': {
       if (change.request.city !== undefined && change.request.city !== doc.request.city ||
@@ -252,7 +256,7 @@ function applyOne(doc: TripDocument, change: PlanChange, ledger: EvaluationConte
       const affectsRoutes = change.request.dailyStart !== undefined && change.request.dailyStart !== doc.request.dailyStart ||
         change.request.dailyEnd !== undefined && change.request.dailyEnd !== doc.request.dailyEnd;
       doc.request = TripRequestSchema.parse({ ...doc.request, ...change.request }) as TripRequest;
-      if (affectsRoutes) invalidateRouteFacts(doc);
+      if (affectsRoutes) for (const day of current.days) affected.add(day.id);
       break;
     }
     case 'setAnchor': {
@@ -260,15 +264,19 @@ function applyOne(doc: TripDocument, change: PlanChange, ledger: EvaluationConte
       const previous = doc.dayDetails[change.dayId]!; const nextEnd = change.endAnchor === undefined ? change.anchor : change.endAnchor;
       const changed = JSON.stringify(previous.anchor) !== JSON.stringify(change.anchor) || JSON.stringify(previous.endAnchor ?? null) !== JSON.stringify(nextEnd);
       doc.dayDetails[change.dayId] = { ...previous, anchor: change.anchor, endAnchor: nextEnd };
-      if (changed) invalidateRouteFacts(doc, [change.dayId]);
+      if (changed) affected.add(change.dayId);
       break;
     }
     case 'replaceDayRoutes': {
       if (!doc.dayDetails[change.dayId]) throw new Error('missing day');
-      change.legs.forEach((f) => RouteFactSchema.parse(f)); doc.dayDetails[change.dayId] = { ...doc.dayDetails[change.dayId]!, legs: structuredClone(change.legs) }; break;
+      change.legs.forEach((f) => RouteFactSchema.parse(f));
+      const { legSlots, ...details } = doc.dayDetails[change.dayId]!;
+      doc.dayDetails[change.dayId] = { ...details, legs: structuredClone(change.legs) }; break;
     }
   }
-  doc.core = current; return nextLedger;
+  doc.core = current;
+  if (affected.size) invalidateRouteFacts(before, doc, affected);
+  return nextLedger;
 }
 
 const PROTECTED_ANCHOR_CODE = 'PROTECTED_ANCHOR_TOUCHED';
@@ -286,7 +294,7 @@ export function protectedAnchorFindings(doc: TripDocument, changes: readonly Pla
   const lockedById = new Map(locked.map((visit) => [visit.id, visit]));
   const finding = (visitId: string, message: string): void => { findings.push({ code: PROTECTED_ANCHOR_CODE, severity: 'FAIL', message, entityId: visitId }); };
   for (const change of changes) {
-    if (change.kind === 'addVisit') {
+    if (change.kind === 'addVisit' || change.kind === 'replaceVisit') {
       for (const anchor of locked.filter((visit) => visit.placeId === change.place.id)) {
         const before = doc.core.places.find((place) => place.id === anchor.placeId);
         if (!before) continue;
@@ -295,7 +303,7 @@ export function protectedAnchorFindings(doc: TripDocument, changes: readonly Pla
         if (before.name !== change.place.name || JSON.stringify(before.coordinate) !== JSON.stringify(nextCoordinate))
           finding(anchor.id, `“${anchor.title}”已保护，方案不能改写它的地点资料。`);
       }
-      continue;
+      if (change.kind === 'addVisit') continue;
     }
     if (!('visitId' in change)) continue;
     const anchor = lockedById.get(change.visitId);
@@ -318,8 +326,6 @@ export function applyChanges(docInput: TripDocument, changesInput: PlanChange[],
     ({ ok: false, document: docInput, code, findings: Array.isArray(finding) ? finding : [finding], validation });
   const parsed = TripDocumentSchema.safeParse(docInput);
   if (!parsed.success || !Array.isArray(changesInput) || changesInput.length === 0 || !instant(now)) return fail('MALFORMED', { code: 'MALFORMED', severity: 'FAIL', message: '行程或变更数据结构无效。', entityId: null });
-  try { validateTripSnapshot(docInput.core, ctx(docInput.core.trip.creatorId)); }
-  catch { return fail('MALFORMED', { code: 'INVALID_CORE', severity: 'FAIL', message: '核心行程快照无效。', entityId: null }); }
   if (expectedRevision !== undefined && expectedRevision !== docInput.revision) return fail('STALE_REVISION', { code: 'STALE_REVISION', severity: 'FAIL', message: '行程已更新，请基于最新版本重新应用。', entityId: docInput.id });
   if (!changesInput.every(isValidChange)) return fail('MALFORMED', { code: 'MALFORMED', severity: 'FAIL', message: '变更类型或字段无效。', entityId: null });
   const unsupported = changesInput.find((change) => change.kind === 'setConstraints' &&
@@ -330,7 +336,7 @@ export function applyChanges(docInput: TripDocument, changesInput: PlanChange[],
     message: '暂不支持直接修改城市、出发日期或天数，请新建行程。', entityId: docInput.id });
   const anchorFindings = protectedAnchorFindings(docInput, changesInput);
   if (anchorFindings.length) return fail('PROPOSAL_REJECTED', anchorFindings);
-  const working = normalizeDocumentProtection(structuredClone(docInput)); let ledger: EvaluationContext['operationLedger'] = [];
+  const working = normalizeDocumentProtection(parsed.data); let ledger: EvaluationContext['operationLedger'] = [];
   try {
     for (const raw of changesInput) {
       const change = raw as PlanChange;
@@ -351,13 +357,14 @@ export function applyChanges(docInput: TripDocument, changesInput: PlanChange[],
 export function setStopProtection(docInput: TripDocument, command: SetStopProtectionCommand, now = new Date().toISOString(), expectedRevision?: number): ApplyResult {
   const invalid = (code: ApplyErrorCode, message: string, entityId: string | null): ApplyResult =>
     ({ ok: false, document: docInput, code, findings: [{ code, severity: 'FAIL', message, entityId }], validation: validatePlan(docInput, now) });
-  if (!TripDocumentSchema.safeParse(docInput).success || !instant(now)) return invalid('MALFORMED', '行程数据结构无效。', null);
+  const parsed = TripDocumentSchema.safeParse(docInput);
+  if (!parsed.success || !instant(now)) return invalid('MALFORMED', '行程数据结构无效。', null);
   if (!command || command.kind !== 'SET_STOP_PROTECTION' || typeof command.visitId !== 'string' || !command.visitId ||
       typeof command.locked !== 'boolean' || (command.reason !== undefined && !PROTECTION_REASONS.includes(command.reason)))
     return invalid('MALFORMED', '保护设置命令无效。', null);
   if (expectedRevision !== undefined && expectedRevision !== docInput.revision) return invalid('STALE_REVISION', '行程已更新，请基于最新版本重新设置保护。', docInput.id);
   if (!docInput.core.visits.some((visit) => visit.id === command.visitId)) return invalid('MALFORMED', '要保护的安排已不存在。', command.visitId);
-  const working = normalizeDocumentProtection(structuredClone(docInput));
+  const working = normalizeDocumentProtection(parsed.data);
   const details = working.visitDetails[command.visitId] ?? blankDetails();
   working.visitDetails[command.visitId] = details;
   writeProtection(details, command.locked ? { locked: true, reason: command.reason ?? 'manual' } : null);
@@ -397,7 +404,7 @@ export function restoreDocument(currentInput: TripDocument, beforeInput: TripDoc
     snapshot.places = snapshot.places.filter((p) => !removedPlaces.some((removed) => removed.id === p.id));
     for (const place of removedPlaces) snapshot.tombstones.push({ kind: 'place', id: place.id, version: place.version + 1, creatorId: null });
     snapshot.trip.planningVersion += 1; snapshot.localRevision += 1;
-    snapshot = validateTripSnapshot(snapshot, ctx(actorId));
+    snapshot = validateTripSnapshot(snapshot, ctx(actorId, snapshot.trip.currency));
   }
   const restored: TripDocument = { ...structuredClone(before), core: snapshot,
     revision: Math.max(current.revision, before.revision) + 1, updatedAt: new Date(instant(now)!).toISOString() };
@@ -488,7 +495,8 @@ function widensConstraints(base: TripRequest, patch: Partial<TripRequest>): bool
 }
 
 function publicDocument(doc: TripDocument): BackupDocument {
-  const core = { trip: { id: doc.core.trip.id, title: doc.core.trip.title, budget: doc.core.trip.budget },
+  const { id, title, budget, currency, timeZone } = doc.core.trip;
+  const core = { trip: { id, title, budget, currency, timeZone },
     days: doc.core.days.map(({ id: dayId, date, visitIds }) => ({ id: dayId, date, visitIds })),
     places: doc.core.places.map(({ id: placeId, name, coordinate, timeZone }) => ({ id: placeId, name, coordinate, timeZone })),
     visits: doc.core.visits.map(({ id: visitId, dayId, placeId, title, timing, minimumStayMinutes }) => ({ id: visitId, dayId, placeId, title, timing, minimumStayMinutes })) };
@@ -514,7 +522,6 @@ function planningValues(doc: TripDocument): string {
 
 export function exportBackup(docInput: TripDocument): string {
   const doc = TripDocumentSchema.parse(docInput) as TripDocument;
-  validateTripSnapshot(doc.core, ctx(doc.core.trip.creatorId));
   return JSON.stringify(BackupSchema.parse({ format: 'morrow-trip-backup', version: 1, document: publicDocument(doc) }));
 }
 export function importBackup(input: string | unknown, now = new Date().toISOString()): TripDocument {
@@ -523,7 +530,8 @@ export function importBackup(input: string | unknown, now = new Date().toISOStri
   const old = backup.document as BackupDocument; const req = TripRequestSchema.parse(old.request) as TripRequest;
   const core = old.core;
   if (core.days.length < 1 || core.days.length > 7) throw new TypeError('Backup itinerary has an invalid number of days');
-  let doc = createTripDocument({ ...req, dayCount: core.days.length, startDate: core.days[0]?.date ?? req.startDate }, now);
+  const doc = initializeTrip({ ...req, dayCount: core.days.length, startDate: core.days[0]?.date ?? req.startDate,
+    currency: core.trip.currency, timeZone: core.trip.timeZone }, now, core.trip);
   const oldDoc = old; doc.confirmedDecisions = [...oldDoc.confirmedDecisions];
   let ledger: EvaluationContext['operationLedger'] = []; let snap = doc.core; const owner = snap.trip.creatorId;
   const dayMap = new Map<string, string>(); const placeMap = new Map<string, string>(); const visitMap = new Map<string, string>();
@@ -555,7 +563,7 @@ export function importBackup(input: string | unknown, now = new Date().toISOStri
     const newId = dayMap.get(oldId); if (newId) {
       const detail = oldDoc.dayDetails[oldId]!;
       doc.dayDetails[newId] = { anchor: remapCandidate(detail.anchor), endAnchor: remapCandidate(detail.endAnchor ?? null),
-        legs: detail.legs.map(remapFact) };
+        legs: detail.legs.map(remapFact), ...(detail.legSlots && { legSlots: [...detail.legSlots] }) };
     }
   }
   for (const [oldId, value] of Object.entries(oldDoc.visitDetails)) { const newId = visitMap.get(oldId); if (newId) doc.visitDetails[newId] = structuredClone(value); }
@@ -573,7 +581,8 @@ export function exportMarkdown(docInput: TripDocument): string {
     lines.push(`## ${day.date}`, '');
     for (const visitId of day.visitIds) {
       const visit = doc.core.visits.find((v) => v.id === visitId)!; const place = doc.core.places.find((p) => p.id === visit.placeId)!;
-      lines.push(`- ${visit.timing ? `${visit.timing.arrival.slice(11, 16)}–${visit.timing.depart.slice(11, 16)} ` : ''}${escapeHtml(place.name)}${doc.visitDetails[visit.id]?.mustVisit ? '（必去）' : ''}`);
+      const clock = (value: string) => tripClock(value, doc.core.trip.timeZone);
+      lines.push(`- ${visit.timing ? `${clock(visit.timing.arrival)}–${clock(visit.timing.depart)} ` : ''}${escapeHtml(place.name)}${doc.visitDetails[visit.id]?.mustVisit ? '（必去）' : ''}`);
     }
     if (!day.visitIds.length) lines.push('- 尚未安排地点'); lines.push('');
   }
@@ -582,39 +591,34 @@ export function exportMarkdown(docInput: TripDocument): string {
   return lines.join('\n');
 }
 
-export function createSampleTrip(city = '杭州', days = 3): TripDocument {
-  if (!['杭州', '上海', '重庆', '广州', '成都', '苏州'].includes(city) || ![1, 3, 7].includes(days)) throw new RangeError('Supported deterministic samples: Hangzhou, Shanghai, Chongqing, Guangzhou, Chengdu, Suzhou, 1/3/7 days');
-  const doc = createTripDocument({ city, startDate: '2027-05-01', dayCount: days, people: 2, hotel: `${city} 合成示例住宿`, hotelCostMinor: 60_000,
+export function createSampleTrip(city = '杭州', days = 3, now = new Date().toISOString()): TripDocument {
+  if (!Object.hasOwn(samplePlaces, city) || ![1, 3, 7].includes(days)) throw new RangeError('Unsupported sample city or trip length');
+  const sample = samplePlaces[city]!;
+  const startDate = new Intl.DateTimeFormat('sv-SE', { timeZone: DEFAULT_TIME_ZONE }).format(Date.parse(now) + 7 * 86_400_000);
+  const expiresAt = new Date(Date.parse(startDate) + days * 86_400_000).toISOString();
+  const doc = createTripDocument({ city, startDate, dayCount: days, people: 2, hotel: `${city} 合成示例住宿`, hotelCostMinor: 60_000,
     totalBudgetMinor: 60_000 + days * 70_000, dailyStart: '09:00', dailyEnd: '20:00', maxWalkMeters: 12_000, maxTransfers: 4,
-    mustVisit: [], preferences: ['SYNTHETIC PUBLIC SAMPLE'], naturalLanguage: 'Synthetic sample data; not a real itinerary.' }, '2027-01-01T00:00:00Z');
-  const routeNames: Record<string, Array<[string, string]>> = {
-    杭州: [['湖滨步行街', '西湖文化广场'], ['钱江新城城市阳台', '浙江省博物馆合成馆区'], ['京杭大运河合成驿站', '小河直街合成街区'], ['灵隐周边合成园区', '龙井茶村合成体验点'], ['湘湖合成公园', '滨江合成观景平台'], ['良渚合成展馆', '天目里合成空间'], ['满觉陇合成步道', '吴山合成广场']],
-    上海: [['外滩合成观景段', '人民广场合成展馆'], ['豫园合成街区', '陆家嘴滨江合成步道'], ['静安寺合成街区', '苏州河合成步道'], ['徐家汇合成建筑群', '西岸合成艺术区'], ['世纪公园合成环线', '浦东图书馆合成馆区'], ['武康路合成街区', '龙华合成寺院园区'], ['虹口合成历史街区', '北外滩合成观景点']],
-    重庆: [['洪崖洞', '长江索道'], ['李子坝轻轨站', '解放碑'], ['千厮门大桥', '山城步道'], ['三峡博物馆', '人民大礼堂'], ['磁器口古镇', '沙坪坝公园'], ['龙门浩老街', '南山一棵树'], ['湖广会馆', '朝天门广场']],
-    广州: [['广州塔', '西关骑楼'], ['海珠有轨电车', '海心桥'], ['广东省博物馆', '花城广场'], ['陈家祠', '永庆坊'], ['沙面岛', '粤海关旧址'], ['越秀公园', '中山纪念堂'], ['海珠湖公园', '珠江夜游']],
-    苏州: [['拙政园', '平江路'], ['虎丘塔', '平江河乌篷船'], ['留园', '平江河石拱桥'], ['苏州博物馆', '狮子林'], ['寒山寺', '山塘街'], ['沧浪亭', '网师园'], ['盘门景区', '金鸡湖']],
-    成都: [['宽窄巷子合成街区', '人民公园合成园区'], ['武侯祠合成文化区', '锦里合成街区'], ['东郊记忆合成园区', '望平街合成步道'], ['杜甫草堂合成园区', '青羊宫合成街区'], ['金沙合成遗址馆', '浣花溪合成公园'], ['太古里合成街区', '合江亭合成滨水段'], ['熊猫基地合成展区', '天府艺术公园合成片区']],
-  };
+    mustVisit: [], preferences: ['SYNTHETIC PUBLIC SAMPLE'], naturalLanguage: 'Synthetic sample data; not a real itinerary.' }, now);
   const changes: PlanChange[] = [];
   for (const [dayIndex, day] of doc.core.days.entries()) {
     const date = day.date; const homeId = `sample-${city}-${dayIndex + 1}-home`;
-    const home: TripDocument['dayDetails'][string]['anchor'] = { id: homeId, name: `${city}合成住宿点`, coordinate: null,
-      address: null, adcode: null, provenance: 'SYNTHETIC', retrievedAt: '2027-01-01T00:00:00Z', expiresAt: '2027-07-01T00:00:00Z',
-      applicableDate: date, estimated: true };
-    const names = routeNames[city]![dayIndex % routeNames[city]!.length]!;
-    const candidates = names.map((name, position) => ({ id: `sample-${city}-${dayIndex + 1}-${position + 1}`, name, coordinate: null,
-      address: `${city}合成公开样例`, adcode: null, provenance: 'SYNTHETIC' as const, retrievedAt: '2027-01-01T00:00:00Z',
-      expiresAt: '2027-07-01T00:00:00Z', applicableDate: date, estimated: true }));
+    const source = { provenance: 'SYNTHETIC' as const, retrievedAt: now, expiresAt, applicableDate: date, estimated: true };
+    const landmark = (id: string, [name, longitude, latitude]: typeof sample.anchor) => ({
+      id, name, coordinate: { longitude, latitude, crs: 'GCJ-02' as const },
+      address: `${city}合成示例 · 地标附近`, adcode: null, ...source,
+    });
+    const home = landmark(homeId, sample.anchor);
+    const at = (time: string) => localInstant(date, time, doc.core.trip.timeZone)!;
+    const candidates = sample.days[dayIndex]!.map((point, position) => landmark(`sample-${city}-${dayIndex + 1}-${position + 1}`, point));
     for (const [position, candidate] of candidates.entries()) {
-      const arrivalHour = position === 0 ? 10 : 14; const departHour = position === 0 ? 12 : 16;
       changes.push({ kind: 'addVisit', dayId: day.id, place: candidate, title: candidate.name,
-        timing: { arrival: `${date}T${String(arrivalHour).padStart(2, '0')}:00:00+08:00`, depart: `${date}T${String(departHour).padStart(2, '0')}:00:00+08:00` },
+        timing: { arrival: at(position === 0 ? '10:00' : '14:00'), depart: at(position === 0 ? '12:00' : '16:00') },
         minimumStayMinutes: 120, costMinor: 12_000 + position * 3_000, mustVisit: false, internalWalkMeters: 600 + position * 150,
         openingWindow: { start: '09:00', end: '18:00' } });
     }
     const fact = (fromPlaceId: string, toPlaceId: string, distanceMeters: number, durationMinutes: number, fareMinor: number): RouteFact => ({
       fromPlaceId, toPlaceId, mode: 'transit', distanceMeters, durationMinutes, walkingMeters: 350, transfers: 1, fareMinor,
-      provenance: 'SYNTHETIC', retrievedAt: '2027-01-01T00:00:00Z', expiresAt: '2027-07-01T00:00:00Z', applicableDate: date, estimated: true,
+      ...source,
       segments: [{ mode: 'walk', name: '合成步行接驳', distanceMeters: 350, durationMinutes: 6 },
         { mode: 'subway', name: `合成轨道线路 ${dayIndex + 1}`, distanceMeters: distanceMeters - 700, durationMinutes: durationMinutes - 12 },
         { mode: 'walk', name: '合成出站步行', distanceMeters: 350, durationMinutes: 6 }],
@@ -623,14 +627,14 @@ export function createSampleTrip(city = '杭州', days = 3): TripDocument {
       fact(candidates[1]!.id, homeId, 3_800, 22, 400)];
     changes.push({ kind: 'setAnchor', dayId: day.id, anchor: home, endAnchor: home }, { kind: 'replaceDayRoutes', dayId: day.id, legs: routes });
     doc.events.push(
-      { kind: 'travel', start: `${date}T09:25:00+08:00`, end: `${date}T09:49:00+08:00`, visitId: null },
-      { kind: 'stay', start: `${date}T10:00:00+08:00`, end: `${date}T12:00:00+08:00`, visitId: null },
-      { kind: 'travel', start: `${date}T13:00:00+08:00`, end: `${date}T13:31:00+08:00`, visitId: null },
-      { kind: 'stay', start: `${date}T14:00:00+08:00`, end: `${date}T16:00:00+08:00`, visitId: null },
-      { kind: 'travel', start: `${date}T17:00:00+08:00`, end: `${date}T17:22:00+08:00`, visitId: null },
+      { kind: 'travel', start: at('09:25'), end: at('09:49'), visitId: null },
+      { kind: 'stay', start: at('10:00'), end: at('12:00'), visitId: null },
+      { kind: 'travel', start: at('13:00'), end: at('13:31'), visitId: null },
+      { kind: 'stay', start: at('14:00'), end: at('16:00'), visitId: null },
+      { kind: 'travel', start: at('17:00'), end: at('17:22'), visitId: null },
     );
   }
-  const applied = applyChanges(doc, changes, '2027-01-01T00:00:00Z', doc.revision);
+  const applied = applyChanges(doc, changes, now, doc.revision);
   if (!applied.ok) throw new Error(`Synthetic sample construction failed: ${applied.code}`);
   applied.document.events = doc.events;
   TripDocumentSchema.parse(applied.document);

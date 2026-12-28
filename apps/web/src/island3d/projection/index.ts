@@ -1,4 +1,4 @@
-import { applyProposal, isLocked, type PlanChange, type PlanProposal, type TripDocument } from '@morrow/web-core';
+import { applyProposal, isLocked, tripClock, type PlanChange, type PlanProposal, type TripDocument } from '@morrow/web-core';
 
 export type Kind = 'home' | 'tea' | 'museum' | 'station' | 'pagoda' | 'bridge' | 'garden';
 export type Site = {
@@ -8,15 +8,15 @@ export type Site = {
   locked: boolean;
   hour: number | null;
   order: number;
+  placeId?: string;
+  highlight?: 'locked' | 'added' | 'changed' | 'conflict';
+  incoming?: 'added' | 'changed' | 'conflict';
   diff?: 'added' | 'replaced' | 'changed' | 'removed' | 'moved';
 };
 
 const DIFF_PRIORITY: Record<NonNullable<Site['diff']>, number> = {
   added: 1, changed: 2, moved: 3, replaced: 4, removed: 5,
 };
-const SHANGHAI_TIME = new Intl.DateTimeFormat('en-GB', {
-  timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-});
 
 function mark(target: Map<string, NonNullable<Site['diff']>>, id: string, diff: NonNullable<Site['diff']>) {
   const previous = target.get(id);
@@ -35,19 +35,13 @@ function inferKind(title: string, placeName: string): Kind {
   return name.includes('湖滨步行街') ? 'home' : 'garden';
 }
 
-function arrivalHour(arrival: string | null | undefined): number | null {
+function arrivalHour(arrival: string | null | undefined, timeZone: string): number | null {
   if (!arrival) return null;
-  const localTime = /^(\d{1,2}):(\d{2})$/.exec(arrival);
+  const clock = /^(\d{1,2}):(\d{2})$/;
+  const localTime = clock.exec(arrival) ?? clock.exec(tripClock(arrival, timeZone));
   if (localTime) {
     const hour = Number(localTime[1]);
     const minute = Number(localTime[2]);
-    return Number.isInteger(hour) && hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 ? hour + minute / 60 : null;
-  }
-  const instant = Date.parse(arrival);
-  if (Number.isFinite(instant)) {
-    const parts = SHANGHAI_TIME.formatToParts(new Date(instant));
-    const hour = Number(parts.find(part => part.type === 'hour')?.value);
-    const minute = Number(parts.find(part => part.type === 'minute')?.value);
     return Number.isInteger(hour) && hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 ? hour + minute / 60 : null;
   }
   return null;
@@ -78,8 +72,9 @@ function sitesFor(
       title,
       kind: inferKind(title, place?.name ?? ''),
       locked: isLocked(doc.visitDetails[visit.id]?.protection),
-      hour: arrivalHour(visit.timing?.arrival),
+      hour: arrivalHour(visit.timing?.arrival, doc.core.trip.timeZone),
       order,
+      ...(diff === 'added' ? { placeId: visit.placeId } : {}),
       ...(diff ? { diff } : {}),
     }];
   });

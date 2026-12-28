@@ -48,6 +48,9 @@
 .proposal-review .protection-summary.has-conflict { color: var(--danger); }
 .protection-conflicts { margin-top: 8px; }
 .protection-conflicts button { margin-top: 6px; }
+.proposal-conflicts { list-style:none; margin-top:6px; }
+.conflict-focus { display:block; width:100%; text-align:left; color:var(--danger); font-size:13px; line-height:1.5; padding:5px 0; }
+.conflict-focus:hover, .conflict-focus:focus-visible { text-decoration:underline; text-underline-offset:3px; }
 .proposal-notes { color: var(--muted-ink); margin-top: 5px; font-size: 12px; }
 .proposal-notes[open] svg { transform: rotate(180deg); }
 .proposal-notes p { padding: 4px 0 0 22px; }
