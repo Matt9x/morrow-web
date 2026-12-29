@@ -388,6 +388,27 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
   });
   app.get('/api/client-config', async () => ({ amapJsKey: live ? cfg.amapJsKey ?? null : null, amapServiceHost: '/_AMapService' }));
 
+  // Idempotent, read-only session probe: lets returning LAN browsers reuse their HttpOnly cookie on page reload
+  // without sending an empty POST that fails code validation, returns 401 and increments loginFailures toward a 429 lockout.
+  app.get('/api/session', async (req: any, reply) => {
+    const host = String(req.headers.host ?? '');
+    const remoteIp = String(req.ip ?? '');
+    const bridgeTrustedLocal = cfg.trustContainerProxy === true && cfg.allowLan !== true && isPrivateAddress(remoteIp);
+    const localRequest = isLocalHost(host) && (isLoopbackAddress(remoteIp) || bridgeTrustedLocal);
+    reply.header('cache-control', 'no-store');
+    const raw = parseCookies(String(req.headers.cookie ?? ''))[SESSION_COOKIE];
+    if (raw) {
+      const id = digest(raw);
+      const session = loadSessionById(id);
+      if (session && session.expiresAt >= now()) {
+        return { authenticated: true, csrfToken: session.csrf, actorId: session.actorId, localRequest };
+      }
+      sessions.delete(id);
+      storage.deleteSession(id);
+    }
+    return { authenticated: false, requiresCode: !localRequest, localRequest };
+  });
+
   app.post('/api/session', async (req: any, reply) => {
     const ip = String(req.ip ?? 'unknown');
     const host = String(req.headers.host ?? '');

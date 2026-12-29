@@ -51,7 +51,18 @@ export type PlanChange =
   | { kind: 'moveVisit'; visitId: string; targetDayId: string; atIndex?: number }
   | { kind: 'setConstraints'; request: Partial<TripRequest> }
   | { kind: 'setAnchor'; dayId: string; anchor: PlaceCandidate | null; endAnchor?: PlaceCandidate | null }
-  | { kind: 'replaceDayRoutes'; dayId: string; legs: RouteFact[] };
+  | { kind: 'replaceDayRoutes'; dayId: string; legs: RouteFact[] }
+  | { kind: 'parkVisit'; visitId: string; note?: string | null; unscheduledId?: string }
+  | { kind: 'schedulePlace'; unscheduledId: string; dayId: string; atIndex?: number; title?: string;
+      timing?: { arrival: string; depart: string } | null; minimumStayMinutes?: number | null; costMinor?: number | null }
+  | { kind: 'addUnscheduledPlace'; place: PlaceCandidate; note?: string | null; unscheduledId?: string }
+  | { kind: 'removeUnscheduledPlace'; unscheduledId: string }
+  | { kind: 'upsertChecklistItem'; scope: 'shared' | 'private'; itemId?: string; category: string; label: string; checked?: boolean }
+  | { kind: 'deleteChecklistItem'; scope: 'shared' | 'private'; itemId: string }
+  | { kind: 'upsertPrivateNote'; noteId?: string; visitId?: string | null; body: string }
+  | { kind: 'deletePrivateNote'; noteId: string };
+
+export type MarkdownExportOptions = { includeSharedChecklist?: boolean; includeUnscheduledPlaces?: boolean };
 
 export type ValidationFinding = { code: string; severity: 'FAIL' | 'UNKNOWN'; message: string; entityId: string | null };
 /** Direct user decision about one activity anchor; never produced by the model. */
@@ -70,6 +81,8 @@ export type ApplyResult = { ok: true; document: TripDocument; validation: Valida
 export type BackupCore = { trip: Pick<TripSnapshot['trip'], 'id' | 'title' | 'budget' | 'currency' | 'timeZone'>;
   days: Array<{ id: string; date: string; visitIds: string[] }>;
   places: Array<{ id: string; name: string; coordinate: TripSnapshot['places'][number]['coordinate']; timeZone: string }>;
-  visits: Array<{ id: string; dayId: string; placeId: string; title: string; timing: TripSnapshot['visits'][number]['timing']; minimumStayMinutes: number | null }> };
+  visits: Array<{ id: string; dayId: string; placeId: string; title: string; timing: TripSnapshot['visits'][number]['timing']; minimumStayMinutes: number | null }>;
+  unscheduledPlaces?: Array<{ placeId: string; note: string | null }>;
+  sharedChecklistItems?: Array<{ category: string; label: string; checked: boolean }> };
 export type BackupDocument = Omit<TripDocument, 'core'> & { core: BackupCore };
 export type Backup = { format: 'morrow-trip-backup'; version: 1; document: BackupDocument };

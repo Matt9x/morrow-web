@@ -108,6 +108,8 @@ const commandKeys: Record<string, string[]> = {
   deletePrivateNote: [...base, 'noteId', 'expectedEntityVersion'],
   parkVisit: [...publicBase, 'visitId', 'expectedEntityVersion', 'expectedDayVersion', 'unscheduledId', 'note'],
   schedulePlace: [...publicBase, 'unscheduledId', 'expectedUnscheduledVersion', 'expectedDayVersion', 'visitId', 'dayId', 'atIndex', 'title', 'timing', 'minimumStayMinutes'],
+  upsertUnscheduledPlace: [...publicBase, 'unscheduledId', 'expectedEntityVersion', 'placeId', 'note'],
+  deleteUnscheduledPlace: [...publicBase, 'unscheduledId', 'expectedEntityVersion'],
   upsertTripPreference: [...publicBase, 'preferenceId', 'expectedEntityVersion', 'dimension', 'values'],
   deleteTripPreference: [...publicBase, 'preferenceId', 'expectedEntityVersion'],
   upsertActorPreference: [...base, 'preferenceId', 'expectedEntityVersion', 'dimension', 'values'],
@@ -172,6 +174,13 @@ export function validateCommand(value: unknown, context: EvaluationContext): Man
       if (!string(value.unscheduledId) || !safeInteger(value.expectedUnscheduledVersion) || !safeInteger(value.expectedDayVersion) ||
           !string(value.visitId) || !string(value.dayId) || !safeInteger(value.atIndex) || !string(value.title) ||
           !isTiming(value.timing) || !(value.minimumStayMinutes === null || safeInteger(value.minimumStayMinutes))) throw new DomainValidationError();
+      break;
+    case 'upsertUnscheduledPlace':
+      if (!string(value.unscheduledId) || !safeInteger(value.expectedEntityVersion) || !string(value.placeId) ||
+          !(value.note === null || string(value.note, true))) throw new DomainValidationError();
+      break;
+    case 'deleteUnscheduledPlace':
+      if (!string(value.unscheduledId) || !safeInteger(value.expectedEntityVersion)) throw new DomainValidationError();
       break;
     case 'upsertTripPreference':
     case 'upsertActorPreference':

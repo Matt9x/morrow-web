@@ -1,0 +1,311 @@
+.trace-entry-row {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 6px;
+}
+
+.trace-entry-button {
+  font-size: 12px;
+  color: var(--secondary-ink);
+}
+
+.agent-trace-dialog {
+  width: min(760px, calc(100% - 32px));
+  max-height: calc(100dvh - 32px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.trace-dialog-head {
+  flex: none;
+}
+
+.trace-dialog-head h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.trace-dialog-head h2 svg {
+  width: 20px;
+  height: 20px;
+}
+
+.trace-dialog-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: 8px;
+}
+
+.trace-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 8px;
+}
+
+.trace-run-group {
+  margin-bottom: 12px;
+}
+
+.trace-run-group h3 {
+  margin: 0 0 6px;
+  font-size: 13px;
+  color: var(--secondary-ink);
+}
+
+.trace-run-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.trace-run-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.trace-run-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.trace-run-item.is-active {
+  border-color: var(--forest);
+  background: var(--forest-soft);
+}
+
+.trace-run-item span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted-ink);
+  font-size: 11.5px;
+}
+
+.trace-run-item svg {
+  width: 12px;
+  height: 12px;
+}
+
+.trace-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  gap: 8px 14px;
+  margin: 4px 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--paper);
+}
+
+.trace-metrics div {
+  min-width: 0;
+}
+
+.trace-metrics dt {
+  font-size: 11px;
+  color: var(--muted-ink);
+}
+
+.trace-metrics dd {
+  margin: 2px 0 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.trace-rejection-box {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--danger, #a33);
+  border-radius: 8px;
+  background: rgba(170, 40, 40, 0.05);
+}
+
+.trace-rejection-box h4 {
+  margin: 0 0 6px;
+  font-size: 13px;
+}
+
+.trace-rejection-box ul, .trace-inline-reasons {
+  margin: 0;
+  padding-inline-start: 1.2rem;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.trace-extra {
+  margin-bottom: 8px;
+  font-size: 12.5px;
+}
+
+.trace-extra summary {
+  cursor: pointer;
+  color: var(--secondary-ink);
+  font-weight: 600;
+}
+
+.trace-text-block {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.trace-status-list {
+  padding-inline-start: 1.3rem;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.trace-tool-section h4 {
+  margin: 12px 0 8px;
+  font-size: 13px;
+}
+
+.trace-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.trace-step {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--paper);
+  overflow: hidden;
+}
+
+.trace-step summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 8px 10px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.trace-step summary::-webkit-details-marker {
+  display: none;
+}
+
+.trace-step summary::before {
+  content: '▸';
+  color: var(--muted-ink);
+  font-size: 11px;
+}
+
+.trace-step details[open] > summary::before {
+  content: '▾';
+}
+
+.trace-step-index {
+  color: var(--muted-ink);
+  font-size: 11.5px;
+}
+
+.trace-tool-title {
+  flex: 1 1 140px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.trace-tool-title code {
+  margin-inline-start: 4px;
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--muted-ink);
+}
+
+.trace-status-chip {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  border: 1px solid var(--line);
+}
+
+.trace-status-chip.is-ok {
+  color: var(--forest);
+}
+
+.trace-status-chip.is-error, .trace-status-chip.is-rejected {
+  color: var(--danger, #a33);
+  border-color: currentColor;
+}
+
+.trace-duration {
+  font-size: 11.5px;
+  color: var(--muted-ink);
+}
+
+.trace-step-body {
+  padding: 4px 12px 10px;
+  border-top: 1px solid var(--line);
+}
+
+.trace-field-label {
+  margin: 8px 0 3px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--secondary-ink);
+}
+
+.trace-json {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.035);
+  font-family: var(--font-mono, monospace);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.trace-error-text {
+  margin: 8px 0 0;
+  color: var(--danger, #a33);
+  font-size: 12.5px;
+}
+
+.trace-inline-reasons {
+  margin-top: 8px;
+}
+
+.trace-empty {
+  color: var(--muted-ink);
+  font-size: 12.5px;
+}
+
+@media (max-width: 760px) {
+  .agent-trace-dialog {
+    width: calc(100vw - 20px);
+    max-height: calc(100dvh - 20px);
+  }
+}

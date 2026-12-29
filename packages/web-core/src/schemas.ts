@@ -59,6 +59,17 @@ const changeSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('setConstraints'), request: TripRequestSchema.partial() }).strict(),
   z.object({ kind: z.literal('setAnchor'), dayId: nonempty, anchor: PlaceCandidateSchema.nullable(), endAnchor: PlaceCandidateSchema.nullable().optional() }).strict(),
   z.object({ kind: z.literal('replaceDayRoutes'), dayId: nonempty, legs: z.array(RouteFactSchema) }).strict(),
+  z.object({ kind: z.literal('parkVisit'), visitId: nonempty, note: z.string().max(500).nullable().optional(), unscheduledId: nonempty.optional() }).strict(),
+  z.object({ kind: z.literal('schedulePlace'), unscheduledId: nonempty, dayId: nonempty, atIndex: z.number().int().nonnegative().optional(),
+    title: nonempty.optional(), timing: z.object({ arrival: z.string(), depart: z.string() }).nullable().optional(),
+    minimumStayMinutes: z.number().int().nonnegative().nullable().optional(), costMinor: money.optional() }).strict(),
+  z.object({ kind: z.literal('addUnscheduledPlace'), place: PlaceCandidateSchema, note: z.string().max(500).nullable().optional(), unscheduledId: nonempty.optional() }).strict(),
+  z.object({ kind: z.literal('removeUnscheduledPlace'), unscheduledId: nonempty }).strict(),
+  z.object({ kind: z.literal('upsertChecklistItem'), scope: z.enum(['shared', 'private']), itemId: nonempty.optional(),
+    category: nonempty, label: nonempty, checked: z.boolean().optional() }).strict(),
+  z.object({ kind: z.literal('deleteChecklistItem'), scope: z.enum(['shared', 'private']), itemId: nonempty }).strict(),
+  z.object({ kind: z.literal('upsertPrivateNote'), noteId: nonempty.optional(), visitId: nonempty.nullable().optional(), body: nonempty }).strict(),
+  z.object({ kind: z.literal('deletePrivateNote'), noteId: nonempty }).strict(),
 ]);
 const commonDocumentShape = { schemaVersion: z.literal(1), id: nonempty, revision: z.number().int().nonnegative(), updatedAt: z.string(),
   confirmedDecisions: z.array(z.string()), core: z.unknown(), request: TripRequestSchema,
@@ -101,6 +112,8 @@ const backupCoreSchema = z.object({
     timeZone: nonempty }).strict()),
   visits: z.array(z.object({ id: nonempty, dayId: nonempty, placeId: nonempty, title: nonempty,
     timing: z.object({ arrival: z.string(), depart: z.string() }).strict().nullable(), minimumStayMinutes: z.number().int().nonnegative().nullable() }).strict()),
+  unscheduledPlaces: z.array(z.object({ placeId: nonempty, note: z.string().nullable() }).strict()).optional(),
+  sharedChecklistItems: z.array(z.object({ category: nonempty, label: nonempty, checked: z.boolean() }).strict()).optional(),
 }).strict().superRefine((core, context) => {
   const days = new Map(core.days.map((entry) => [entry.id, entry])); const places = new Set(core.places.map((entry) => entry.id));
   const visits = new Map(core.visits.map((entry) => [entry.id, entry]));

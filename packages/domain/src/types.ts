@@ -80,6 +80,11 @@ export type ManualCommand =
   | (PublicBase & { kind: 'schedulePlace'; unscheduledId: string; expectedUnscheduledVersion: number;
       expectedDayVersion: number; visitId: string; dayId: string; atIndex: number; title: string;
       timing: Timing | null; minimumStayMinutes: number | null })
+  /** Add or update an entry in the unscheduled pool directly (for an existing place in core.places). */
+  | (PublicBase & { kind: 'upsertUnscheduledPlace'; unscheduledId: string; expectedEntityVersion: number;
+      placeId: string; note: string | null })
+  /** Remove an unscheduled pool entry without deleting its underlying place. */
+  | (PublicBase & { kind: 'deleteUnscheduledPlace'; unscheduledId: string; expectedEntityVersion: number })
   | (PublicBase & { kind: 'upsertTripPreference'; preferenceId: string; expectedEntityVersion: number;
       dimension: PreferenceDimension; values: string[] })
   | (PublicBase & { kind: 'deleteTripPreference'; preferenceId: string; expectedEntityVersion: number })

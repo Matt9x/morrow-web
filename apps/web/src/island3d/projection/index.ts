@@ -102,7 +102,7 @@ function proposalDiffs(doc: TripDocument, after: TripDocument, dayIndex: number,
 
   for (const change of changes) {
     if (change.kind === 'addVisit') continue;
-    if (!('visitId' in change)) continue;
+    if (!('visitId' in change) || typeof change.visitId !== 'string') continue;
     const before = beforeVisits.get(change.visitId);
     const next = afterVisits.get(change.visitId);
     if (change.kind === 'removeVisit') {
@@ -142,7 +142,7 @@ export function projectDay(doc: TripDocument, dayIndex: number, proposal: PlanPr
   if (!proposal) return { current: sitesFor(doc, dayIndex, new Map()), preview: null };
 
   const lockedIds = new Set(doc.core.visits.filter(visit => isLocked(doc.visitDetails[visit.id]?.protection)).map(visit => visit.id));
-  if (proposal.changes.some(change => 'visitId' in change && lockedIds.has(change.visitId)))
+  if (proposal.changes.some(change => 'visitId' in change && typeof change.visitId === 'string' && change.kind !== 'upsertPrivateNote' && lockedIds.has(change.visitId)))
     return { current: sitesFor(doc, dayIndex, new Map()), preview: null };
 
   const applied = applyProposal(doc, proposal);

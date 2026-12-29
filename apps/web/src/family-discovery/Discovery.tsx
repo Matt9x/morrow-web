@@ -4,13 +4,21 @@ import type { TripRequest } from '@morrow/web-core';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
 import { travelSourceLinks } from '../family-sources.ts';
+import { createOnlineMapAdapter, type OnlineMapConfig } from '../providers/online-map';
+import { buildDiscoveryAgentPrompt, discoveryDraftRequest, measureDoorToDoor, snapshotWithMeasuredTravel, upsertCustomSnapshot } from './live.ts';
 import { assess, asTrip, briefMembers, clarifier, easy, gentle, listed, parseBrief, rank, satisfies, themes, type Draft, type Member,
   type Rated, type Snapshot, type Theme, type Wish } from './decisions.ts';
 import { persist, restore } from './storage.ts';
 import './discovery.css';
 
 export type StarterVisit = { dayIndex: number; title: string; provenance: 'SYNTHETIC' | 'USER' };
-type Props = { onCreate: (request: TripRequest, starter?: StarterVisit[]) => Promise<void>; onClose: () => void };
+type Props = {
+  onCreate: (request: TripRequest, starter?: StarterVisit[]) => Promise<void>;
+  onClose: () => void;
+  mapConfig?: OnlineMapConfig | null;
+  modelAvailable?: boolean;
+  onAskAgent?: (prompt: string, seed?: TripRequest) => void;
+};
 type NumberField = 'days' | 'people' | 'budget' | 'travelCap' | 'walkCap';
 const asNumber = (s: string) => s === '' ? null : Number(s);
 const labelMap: Record<string, string> = { days: '天数', people: '人数', budget: '全团预算', walkCap: '单日步行上限', travelCap: '门到门上限', returnBy: '最晚到家时间' };
@@ -22,9 +30,41 @@ function SourceLinks({ city }: { city: string }) {
   return <div className="fd-links"><span>自行核查</span>{refs.map(ref => <a key={ref.url} href={ref.url} target="_blank" rel="noopener noreferrer">{ref.label} ↗</a>)}</div>;
 }
 
-function CandidateForm({ d, onSave }: { d: Draft; onSave: (c: Snapshot) => void }) {
+function CandidateForm({ d, onSave, mapConfig }: { d: Draft; onSave: (c: Snapshot) => void; mapConfig?: OnlineMapConfig | null }) {
   const [message, setMessage] = useState('');
   const [city, setCity] = useState('');
+  const [travel, setTravel] = useState('');
+  const [source, setSource] = useState('');
+  const [measuring, setMeasuring] = useState(false);
+  const [measureNote, setMeasureNote] = useState('');
+  const [measureError, setMeasureError] = useState('');
+  const abortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => abortRef.current?.abort(), []);
+
+  async function measureForm() {
+    if (!mapConfig || measuring) return;
+    const cleanCity = city.trim();
+    if (!cleanCity) { setMeasureError('请先填写候选城市名称，再实测门到门。'); return; }
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setMeasuring(true); setMeasureError(''); setMeasureNote('正在用高德查询门到门公共交通耗时…');
+    try {
+      const adapter = createOnlineMapAdapter(mapConfig);
+      const measured = await measureDoorToDoor({ originCity: d.origin, targetCity: cleanCity, date: d.date }, adapter, controller.signal);
+      if (controller.signal.aborted) return;
+      setTravel(String(measured.minutes));
+      setSource(measured.source);
+      setMeasureNote(`已填入高德实测门到门 ${measured.minutes} 分钟与来源时间；全团费用、单日步行与到家时刻保持原录入值或待核。`);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      setMeasureNote('');
+      setMeasureError(error instanceof Error ? error.message : '门到门实测未完成，原有数值未改动。');
+    } finally {
+      if (abortRef.current === controller) setMeasuring(false);
+    }
+  }
+
   function save(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const form = e.currentTarget;
@@ -35,26 +75,37 @@ function CandidateForm({ d, onSave }: { d: Draft; onSave: (c: Snapshot) => void 
     onSave({ kind: 'entered', id: nextId(), city: value('city'), origin: d.origin.trim(), date: d.date, days: d.days,
       people: d.people, activity: value('activity'), source: value('source'), capturedAt: new Date().toISOString(), tags: data.getAll('tag') as Theme[],
       travel: asNumber(value('travel')), cost: asNumber(value('cost')), walk: asNumber(value('walk')), returnAt: value('home') || null });
-    setMessage('已加入资料，可以重新比较。'); form.reset(); setCity('');
+    setMessage('已加入资料，可以重新比较。'); form.reset(); setCity(''); setTravel(''); setSource('');
+    setMeasureNote(''); setMeasureError('');
   }
   return <details className="fd-details"><summary>补充或更新一座城市的资料</summary>
     <p>资料按上方的出发地、日期、人数和天数保存。未知数值留空，同城新记录会替换该城市当前适用的资料。</p>
     <form onSubmit={save} className="fd-grid">
       <label>候选城市<Input name="city" value={city} onChange={e => setCity(e.target.value)} required maxLength={50} placeholder="例如苏州" /></label>
       <label>代表活动<Input name="activity" required maxLength={150} placeholder="例如园林慢游半天" /></label>
-      <label>单程门到门（分钟）<Input name="travel" type="number" min="0" step="1" /></label>
+      <label>单程门到门（分钟）<Input name="travel" type="number" min="0" step="1" value={travel} onChange={e => setTravel(e.target.value)} /></label>
       <label>全团总费用（元）<Input name="cost" type="number" min="0" step="1" /></label>
       <label>单日最多步行（米）<Input name="walk" type="number" min="0" step="1" /></label>
       <label>最后一天到家时刻<Input name="home" type="time" /></label>
       <fieldset className="fd-wide"><legend>已知体验</legend><div className="fd-tags">{themes.map(tag => <label key={tag}><input type="checkbox" name="tag" value={tag} /> {tag}</label>)}</div></fieldset>
-      <label className="fd-wide">资料来源及核对日期<Input name="source" required maxLength={250} placeholder="例如手工核对的班次、酒店报价及日期" /></label>
+      <label className="fd-wide">资料来源及核对日期<Input name="source" required maxLength={250} value={source} onChange={e => setSource(e.target.value)} placeholder="例如手工核对的班次、酒店报价及日期" /></label>
       <SourceLinks city={city.trim()} />
+      {mapConfig
+        ? <div className="fd-wide">
+            <div className="fd-row">
+              <Button type="button" size="sm" variant="outline" disabled={measuring} onClick={() => void measureForm()}>用高德实测单程门到门</Button>
+              <span>仅填门到门耗时与来源（枢纽站间公共交通参考），不编造费用、步行或到家时刻</span>
+            </div>
+            {measureNote && <p className="fd-hint" role="status">{measureNote}</p>}
+            {measureError && <p className="fd-warn" role="alert">{measureError}</p>}
+          </div>
+        : null}
       <div className="fd-wide fd-row"><Button size="sm" variant="outline" type="submit">保存候选资料</Button><span role="status">{message}</span></div>
     </form>
   </details>;
 }
 
-function FitCard({ item, draft, selected, onSelect }: { item: Rated; draft: Draft; selected: boolean; onSelect: () => void }) {
+function FitCard({ item, draft, selected, onSelect, onMeasure, measureDisabled }: { item: Rated; draft: Draft; selected: boolean; onSelect: () => void; onMeasure?: (item: Rated) => void; measureDisabled?: boolean }) {
   const c = item.card;
   return <article className={'fd-card' + (selected ? ' fd-selected' : '')} aria-label={c.city + '方案'}>
     <div className="fd-card-head"><h3>{c.city}</h3><span>{c.kind === 'sample' ? '教学样例' : '自行录入'}</span></div>
@@ -66,15 +117,49 @@ function FitCard({ item, draft, selected, onSelect }: { item: Rated; draft: Draf
     {draft.members.filter(m => m.wish !== '都可以').map(m => <p className="fd-fit" key={m.id}>{m.name || '同行人'}想要{m.wish} · {m.wish === gentle ? '这条线路单日最多走 ' + c.walk + ' 米' : satisfies(c, m.wish) ? '这份安排包含' : '这份资料未体现'}</p>)}
     <details className="fd-evidence"><summary>查看依据</summary><p>{c.source} · {c.date} 起 {c.days} 天，{c.people} 人。{c.returnAt ? '最后一天预计 ' + c.returnAt + ' 到家。' : '缺少最后一天到家时刻。'}{c.capturedAt && '录入时间 ' + new Date(c.capturedAt).toLocaleString('zh-CN') + '。'}</p><SourceLinks city={c.city} /></details>
     <Button variant={selected ? 'default' : 'outline'} aria-pressed={selected} onClick={onSelect}>{selected && <Check />} {selected ? '已选' : '选择'}{c.city}</Button>
+    {onMeasure && <Button type="button" size="sm" variant="ghost" disabled={measureDisabled} onClick={() => onMeasure(item)} aria-label={`用高德实测${c.city}单程门到门`}>用高德实测单程门到门</Button>}
   </article>;
 }
 
-export default function Discovery({ onCreate, onClose }: Props) {
+export default function Discovery({ onCreate, onClose, mapConfig, modelAvailable = false, onAskAgent }: Props) {
   const [d, setD] = useState<Draft>(restore);
   const [step, setStep] = useState<'edit' | 'compare'>('edit');
   const [selected, setSelected] = useState('');
   const [showThird, setShowThird] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [cardMeasureBusy, setCardMeasureBusy] = useState(false);
+  const [cardNotice, setCardNotice] = useState('');
+  const [cardError, setCardError] = useState('');
+  const cardAbort = useRef<AbortController | null>(null);
+  useEffect(() => () => cardAbort.current?.abort(), []);
+
+  async function measureCard(item: Rated) {
+    if (!mapConfig || cardMeasureBusy) return;
+    cardAbort.current?.abort();
+    const controller = new AbortController();
+    cardAbort.current = controller;
+    setCardMeasureBusy(true); setCardError(''); setCardNotice(`正在为${item.card.city}实测门到门…`);
+    try {
+      const adapter = createOnlineMapAdapter(mapConfig);
+      const measured = await measureDoorToDoor({ originCity: d.origin, targetCity: item.card.city, date: d.date }, adapter, controller.signal);
+      if (controller.signal.aborted) return;
+      const updated = snapshotWithMeasuredTravel(item.card, d, measured);
+      setD(old => upsertCustomSnapshot(old, updated));
+      setCardNotice(`已将${item.card.city}门到门更新为高德实测 ${measured.minutes} 分钟（枢纽站间公共交通参考；来源：${measured.source}）。全团费用、单日步行与到家时刻保持${item.card.kind === 'entered' ? '原录入值' : '待核实'}。`);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      setCardNotice('');
+      setCardError(error instanceof Error ? error.message : '门到门实测未完成，原有资料未改动。');
+    } finally {
+      if (cardAbort.current === controller) setCardMeasureBusy(false);
+    }
+  }
+
+  function askAgent() {
+    if (!onAskAgent) return;
+    const candidates = listed(d);
+    onAskAgent(buildDiscoveryAgentPrompt(d, candidates), discoveryDraftRequest(d, candidates));
+  }
   const creating = useRef(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -154,25 +239,37 @@ export default function Discovery({ onCreate, onClose }: Props) {
         </div>)}
         <Button size="sm" variant="outline" onClick={() => update({ members: [...d.members, { id: nextId(), name: '', wish: '都可以', walkCap: null }] })}>添加一位同行人的意见</Button>
         <h3>目的地资料</h3>
+        {!mapConfig && <p className="fd-hint">配置高德/模型后可实测单程门到门与在线 Agent 对比（当前离线，使用内置教学快照或自行录入）。</p>}
         <label className="fd-block">比较范围<select value={d.scope} onChange={e => update({ scope: e.target.value as Draft['scope'] })}><option value="all">周边六城与我的候选</option><option value="three">仅苏州、嘉兴、无锡</option><option value="own">仅我录入的候选</option></select></label>
         <p className="fd-hint">内置资料为上海出发、2026 年 11 月 21 日起两天三人的教学快照，无实时查询。换出发地可自行录入候选。资料按本次人数和日期核对。</p>
         {d.scope === 'three' && <label className="fd-check"><input type="checkbox" checked={d.maskJiaxing} onChange={e => update({ maskJiaxing: e.target.checked })} />模拟嘉兴门到门时间缺失</label>}
-        <CandidateForm d={d} onSave={c => update({ custom: [...d.custom.filter(x => !(x.city === c.city && x.origin === c.origin && x.date === c.date && x.days === c.days && x.people === c.people)), c] })} />
+        <CandidateForm d={d} mapConfig={mapConfig} onSave={c => update(upsertCustomSnapshot(d, c))} />
       </> : <>
         {questions.length > 0 && <section className="fd-question"><h3>哪种体验最值得优先？</h3><p>不同回答会改变首选城市。可以一起商量，也可以直接选。</p><div className="fd-row">{[...questions,'都可以' as const].map(t => <Button key={t} size="sm" variant="outline" onClick={() => update({ focus: t, rejected: d.rejected })}>{t}</Button>)}</div></section>}
         {d.focus && <div className="fd-row"><span>共同偏好 · {d.focus}</span><Button size="sm" variant="link" onClick={() => update({ focus: '', rejected: d.rejected })}>重新选择偏好</Button></div>}
-        {visible.length > 0 ? <><div className="fd-cards">{visible.map(item => <FitCard item={item} key={item.card.id} draft={d} selected={selected === item.card.id} onSelect={() => setSelected(item.card.id)} />)}</div>
+        {mapConfig ? <>
+          {cardNotice && <p className="fd-hint" role="status">{cardNotice}</p>}
+          {cardError && <p className="fd-warn" role="alert">{cardError}</p>}
+        </> : <p className="fd-hint">配置高德/模型后可实测单程门到门与在线 Agent 对比（当前保持离线快照）。</p>}
+        {visible.length > 0 ? <><div className="fd-cards">{visible.map(item => <FitCard item={item} key={item.card.id} draft={d} selected={selected === item.card.id} onSelect={() => setSelected(item.card.id)}
+          onMeasure={mapConfig ? itemArg => void measureCard(itemArg) : undefined} measureDisabled={cardMeasureBusy || busy} />)}</div>
           <div className="fd-row">{!showThird && eligible.length > 2 && <Button variant="link" onClick={() => setShowThird(true)}>再看一个候选</Button>}
           <Button variant="link" onClick={() => { setD(old => ({ ...old, rejected: [...new Set([...old.rejected, ...visible.map(r => r.card.id)])] })); setSelected(''); }}>这几个都不想去</Button></div></> :
           <p className="fd-warn">{items.length ? '按当前条件没有可以直接选择的方案。可回到条件页补资料，或由家人决定是否修改底线。' : '这个出发地还没有候选资料。请返回录入至少一座城市。'}</p>}
         {items.filter(i => i.status !== 'possible').map(i => <div className="fd-outcome" key={i.card.id}><strong>{i.card.city} · {{ unknown: '待核实', excluded: '不符合底线', rejected: '家人暂不考虑', possible: '' }[i.status]}</strong>
-          <p>{[...i.problems,...i.missing].join('；') || '本次未选择。'}</p>{i.status === 'unknown' && <SourceLinks city={i.card.city} />}{i.status === 'rejected' && <Button size="sm" variant="link" onClick={() => update({ rejected: d.rejected.filter(id => id !== i.card.id), focus: d.focus })}>重新考虑{i.card.city}</Button>}</div>)}
+          <p>{[...i.problems,...i.missing].join('；') || '本次未选择。'}</p>
+          {i.status === 'unknown' && <SourceLinks city={i.card.city} />}
+          {i.status === 'unknown' && mapConfig && <div className="fd-row"><Button type="button" size="sm" variant="outline" disabled={cardMeasureBusy || busy}
+            aria-label={`用高德实测${i.card.city}单程门到门`} onClick={() => void measureCard(i)}>用高德实测单程门到门</Button><small className="fd-hint">仅补门到门耗时（枢纽站间公共交通参考），其余资料保持待核实</small></div>}
+          {i.status === 'rejected' && <Button size="sm" variant="link" onClick={() => update({ rejected: d.rejected.filter(id => id !== i.card.id), focus: d.focus })}>重新考虑{i.card.city}</Button>}</div>)}
         <p className="fd-hint">{active ? '确认后将“' + active.card.activity + '”带入第一天，具体地点、时刻和费用待核。' : '选中方案后可预览将带入第一天的活动。'}共同约束会随行程保存。</p>
       </>}
       {error && <p role="alert" className="fd-warn">{error}</p>}
     </div>
     <footer>{step === 'edit' ? <><Button variant="outline" onClick={onClose}>保存并关闭</Button><Button onClick={compare}>比较目的地 <ChevronRight /></Button></> :
-      <><Button variant="outline" disabled={busy} onClick={() => { setStep('edit'); setError(''); }}><ArrowLeft /> 修改条件</Button><Button disabled={!active || busy} onClick={() => void confirm()}>{busy ? '正在创建…' : '确认目的地并创建行程'}</Button></>}</footer>
+      <><Button variant="outline" disabled={busy} onClick={() => { setStep('edit'); setError(''); }}><ArrowLeft /> 修改条件</Button>
+        {modelAvailable && onAskAgent && <Button type="button" variant="outline" disabled={busy || cardMeasureBusy} onClick={askAgent}>让向野 Agent 进一步对比并排行程</Button>}
+        <Button disabled={!active || busy} onClick={() => void confirm()}>{busy ? '正在创建…' : '确认目的地并创建行程'}</Button></>}</footer>
   </dialog>;
 }
 

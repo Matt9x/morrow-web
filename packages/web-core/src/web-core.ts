@@ -1,11 +1,11 @@
-import { DEFAULT_CURRENCY, DEFAULT_TIME_ZONE, evaluateCommand, parseAbsoluteInstant, validateTripSnapshot, type TripLocale } from '@morrow/domain';
+import { DEFAULT_CURRENCY, DEFAULT_TIME_ZONE, PRIVATE_SCOPED_KINDS, evaluateCommand, parseAbsoluteInstant, validateTripSnapshot, type TripLocale } from '@morrow/domain';
 import { currencyDefinition, localInstant, tripClock } from './trip-locale.ts';
 import { samplePlaces } from './sample-places.ts';
 import { invalidateRouteFacts, routeLegAt } from './routes.ts';
-import type { EvaluationContext, ManualCommand, TripSnapshot } from '@morrow/domain';
+import type { EntityKind, EvaluationContext, ManualCommand, TripSnapshot } from '@morrow/domain';
 import { BackupSchema, PlaceCandidateSchema, ProposalSchema, RouteFactSchema, TripDocumentSchema, TripRequestSchema } from './schemas.ts';
 import { isLocked, normalizeDocumentProtection, PROTECTION_REASONS, requiresDepartureSlot, writeProtection } from './protection.ts';
-import type { ApplyErrorCode, ApplyResult, Backup, BackupDocument, PlanChange, PlanProposal, ProtectionReason, RouteFact, SetStopProtectionCommand, TripDocument, TripRequest, ValidationFinding, ValidationResult } from './types.ts';
+import type { ApplyErrorCode, ApplyResult, Backup, BackupDocument, MarkdownExportOptions, PlanChange, PlanProposal, PlaceCandidate, ProtectionReason, RouteFact, SetStopProtectionCommand, TripDocument, TripRequest, ValidationFinding, ValidationResult } from './types.ts';
 
 const instant = (v: string | undefined): number | undefined => parseAbsoluteInstant(v);
 export function createId(prefix = 'web'): string {
@@ -19,12 +19,53 @@ const id = (prefix: string) => createId(prefix);
 const ctx = (actorId: string, currency: string, operationLedger: EvaluationContext['operationLedger'] = []): EvaluationContext =>
   ({ actorId, operationLedger, currencyDefinitions: [currencyDefinition(currency)] });
 
+const PRIVATE_OR_CREATE_COMMANDS = new Set<string>([
+  'createTrip', 'upsertPrivateNote', 'deletePrivateNote', 'upsertActorPreference', 'deleteActorPreference',
+  'upsertPrivateChecklistItem', 'deletePrivateChecklistItem',
+]);
+
 function command(snapshot: TripSnapshot | null, actorId: string, payload: Record<string, unknown>, ledger: EvaluationContext['operationLedger'] = []): { snapshot: TripSnapshot; ledger: EvaluationContext['operationLedger'] } {
   const base = { tripId: snapshot?.trip.id ?? String(payload.tripId), opId: id('op'), expectedMembershipVersion: snapshot?.trip.membershipVersion ?? 0 };
-  const full = snapshot ? { ...base, expectedPlanningVersion: snapshot.trip.planningVersion, ...payload } : { ...base, ...payload };
+  const isPrivate = PRIVATE_OR_CREATE_COMMANDS.has(String(payload.kind));
+  const full = snapshot
+    ? { ...base, ...(isPrivate ? {} : { expectedPlanningVersion: snapshot.trip.planningVersion }), ...payload }
+    : { ...base, ...payload };
   const result = evaluateCommand(snapshot, full as ManualCommand, ctx(actorId, snapshot?.trip.currency ?? String(payload.currency), ledger));
   if (result.status !== 'TRANSITION') throw new Error(result.status === 'REJECTED' ? `Domain rejected command: ${result.code}` : 'Unexpected command replay');
   return { snapshot: result.next, ledger: [...ledger, result.pendingOperation] };
+}
+
+/** Resolve the acting member for local commands: explicit active member wins, otherwise trip.creatorId. */
+export function resolveActorId(snapshot: Pick<TripSnapshot, 'trip'>, requestedActorId?: string | null): string {
+  const fallback = snapshot.trip.creatorId;
+  if (!requestedActorId) return fallback;
+  if (requestedActorId === fallback) return fallback;
+  return snapshot.trip.members.some(member => member.actorId === requestedActorId && member.active) ? requestedActorId : fallback;
+}
+
+/** Version matching domain `currentVersion` (live entity version, else tombstone version, else 0). */
+function snapshotEntityVersion(snapshot: TripSnapshot, kind: EntityKind, entityId: string, creatorId: string | null = null): number {
+  const isPrivate = PRIVATE_SCOPED_KINDS.has(kind);
+  const list = (kind === 'unscheduled-place' ? snapshot.unscheduledPlaces
+    : kind === 'shared-checklist-item' ? snapshot.sharedChecklistItems
+      : kind === 'private-checklist-item' ? snapshot.privateChecklistItems
+        : kind === 'private-note' ? snapshot.privateNotes
+          : kind === 'place' ? snapshot.places : []) as Array<{ id: string; version: number; creatorId?: string }>;
+  const live = list.find(entry => entry.id === entityId && (!isPrivate || entry.creatorId === creatorId));
+  if (live) return live.version;
+  const tombstone = snapshot.tombstones.find(entry => entry.kind === kind && entry.id === entityId && (!isPrivate || entry.creatorId === creatorId));
+  return tombstone?.version ?? 0;
+}
+
+function candidateForPlace(doc: TripDocument, placeId: string): PlaceCandidate {
+  const existing = doc.placeDetails[placeId];
+  if (existing) return existing;
+  const core = doc.core.places.find(place => place.id === placeId);
+  return {
+    id: placeId, name: core?.name ?? placeId,
+    coordinate: core?.coordinate?.crs === 'GCJ-02' ? { latitude: core.coordinate.latitude, longitude: core.coordinate.longitude, crs: 'GCJ-02' } : null,
+    address: null, adcode: null, provenance: 'USER', retrievedAt: null, expiresAt: null, applicableDate: null, estimated: true,
+  };
 }
 
 const blankDetails = () => ({ mustVisit: false, costMinor: null, internalWalkMeters: null, openingWindow: null });
@@ -218,8 +259,8 @@ export function validatePlan(docInput: TripDocument, now = new Date().toISOStrin
   return { status, findings };
 }
 
-function applyOne(doc: TripDocument, change: PlanChange, ledger: EvaluationContext['operationLedger']): EvaluationContext['operationLedger'] {
-  let current = doc.core; let nextLedger = ledger; const actorId = current.trip.creatorId;
+function applyOne(doc: TripDocument, change: PlanChange, ledger: EvaluationContext['operationLedger'], requestedActorId?: string): EvaluationContext['operationLedger'] {
+  let current = doc.core; let nextLedger = ledger; const actorId = resolveActorId(current, requestedActorId);
   const before = { ...doc, dayDetails: { ...doc.dayDetails } };
   const affected = new Set<string>();
   const apply = (payload: Record<string, unknown>) => { const made = command(current, actorId, payload, nextLedger); current = made.snapshot; nextLedger = made.ledger; };
@@ -299,6 +340,87 @@ function applyOne(doc: TripDocument, change: PlanChange, ledger: EvaluationConte
       const { legSlots, ...details } = doc.dayDetails[change.dayId]!;
       doc.dayDetails[change.dayId] = { ...details, legs: structuredClone(change.legs) }; break;
     }
+    case 'parkVisit': {
+      const visit = current.visits.find(v => v.id === change.visitId); if (!visit) throw new Error('missing visit');
+      const day = current.days.find(d => d.id === visit.dayId)!;
+      if (isLocked(doc.visitDetails[visit.id]?.protection)) throw new Error('locked visit cannot be parked');
+      apply({ kind: 'parkVisit', visitId: visit.id, expectedEntityVersion: visit.version, expectedDayVersion: day.version,
+        unscheduledId: change.unscheduledId ?? id('pool'), note: change.note ?? null });
+      delete doc.visitDetails[visit.id];
+      affected.add(day.id);
+      break;
+    }
+    case 'schedulePlace': {
+      const pooled = current.unscheduledPlaces.find(u => u.id === change.unscheduledId); if (!pooled) throw new Error('missing pooled place');
+      const day = current.days.find(d => d.id === change.dayId); if (!day) throw new Error('missing day');
+      const place = current.places.find(p => p.id === pooled.placeId); if (!place) throw new Error('missing pooled core place');
+      const visitId = id('visit');
+      const atIndex = Math.min(change.atIndex ?? day.visitIds.length, day.visitIds.length);
+      apply({ kind: 'schedulePlace', unscheduledId: pooled.id, expectedUnscheduledVersion: pooled.version, expectedDayVersion: day.version,
+        visitId, dayId: day.id, atIndex, title: (change.title ?? '').trim() || place.name,
+        timing: change.timing ?? null, minimumStayMinutes: change.minimumStayMinutes ?? null });
+      doc.placeDetails[place.id] = structuredClone(candidateForPlace(doc, place.id));
+      const averageCost = doc.placeDetails[place.id]?.averageCostMinor ?? null;
+      doc.visitDetails[visitId] = { mustVisit: doc.request.mustVisit.includes(place.name), costMinor: change.costMinor !== undefined ? change.costMinor : averageCost,
+        internalWalkMeters: null, openingWindow: null };
+      affected.add(day.id);
+      break;
+    }
+    case 'addUnscheduledPlace': {
+      const existed = current.places.find(p => p.id === change.place.id);
+      apply({ kind: 'upsertPlace', placeId: change.place.id, expectedEntityVersion: existed?.version ?? snapshotEntityVersion(current, 'place', change.place.id),
+        name: change.place.name, coordinate: change.place.coordinate ? { latitude: change.place.coordinate.latitude, longitude: change.place.coordinate.longitude, crs: 'GCJ-02' } : null,
+        timeZone: current.trip.timeZone });
+      doc.placeDetails[change.place.id] = structuredClone(change.place);
+      if (!current.unscheduledPlaces.some(u => u.placeId === change.place.id)) {
+        const requestedId = change.unscheduledId ?? id('pool');
+        apply({ kind: 'upsertUnscheduledPlace', unscheduledId: requestedId, expectedEntityVersion: snapshotEntityVersion(current, 'unscheduled-place', requestedId),
+          placeId: change.place.id, note: change.note ?? null });
+      }
+      break;
+    }
+    case 'removeUnscheduledPlace': {
+      const pooled = current.unscheduledPlaces.find(u => u.id === change.unscheduledId); if (!pooled) throw new Error('missing pooled place');
+      apply({ kind: 'deleteUnscheduledPlace', unscheduledId: pooled.id, expectedEntityVersion: pooled.version });
+      break;
+    }
+    case 'upsertChecklistItem': {
+      const category = change.category.trim(); const label = change.label.trim();
+      if (!category || !label) throw new Error('checklist category and label must be non-empty');
+      const itemId = change.itemId ?? id('check');
+      const kind: EntityKind = change.scope === 'shared' ? 'shared-checklist-item' : 'private-checklist-item';
+      const existing = change.scope === 'shared'
+        ? current.sharedChecklistItems.find(item => item.id === itemId)
+        : current.privateChecklistItems.find(item => item.id === itemId && item.creatorId === actorId);
+      const checked = change.checked ?? existing?.checked ?? false;
+      apply(change.scope === 'shared'
+        ? { kind: 'upsertSharedChecklistItem', itemId, expectedEntityVersion: existing?.version ?? snapshotEntityVersion(current, kind, itemId), category, label, checked }
+        : { kind: 'upsertPrivateChecklistItem', itemId, expectedEntityVersion: existing?.version ?? snapshotEntityVersion(current, kind, itemId, actorId), category, label, checked });
+      break;
+    }
+    case 'deleteChecklistItem': {
+      if (change.scope === 'shared') {
+        const item = current.sharedChecklistItems.find(entry => entry.id === change.itemId); if (!item) throw new Error('missing shared checklist item');
+        apply({ kind: 'deleteSharedChecklistItem', itemId: item.id, expectedEntityVersion: item.version });
+      } else {
+        const item = current.privateChecklistItems.find(entry => entry.id === change.itemId && entry.creatorId === actorId); if (!item) throw new Error('missing private checklist item');
+        apply({ kind: 'deletePrivateChecklistItem', itemId: item.id, expectedEntityVersion: item.version });
+      }
+      break;
+    }
+    case 'upsertPrivateNote': {
+      const body = change.body.trim(); if (!body) throw new Error('private note body must not be empty');
+      const noteId = change.noteId ?? id('note');
+      const existing = current.privateNotes.find(note => note.id === noteId && note.creatorId === actorId);
+      const visitId = change.visitId === undefined ? (existing?.visitId ?? null) : change.visitId;
+      apply({ kind: 'upsertPrivateNote', noteId, expectedEntityVersion: existing?.version ?? snapshotEntityVersion(current, 'private-note', noteId, actorId), visitId, body });
+      break;
+    }
+    case 'deletePrivateNote': {
+      const note = current.privateNotes.find(entry => entry.id === change.noteId && entry.creatorId === actorId); if (!note) throw new Error('missing private note');
+      apply({ kind: 'deletePrivateNote', noteId: note.id, expectedEntityVersion: note.version });
+      break;
+    }
   }
   doc.core = current;
   if (affected.size) invalidateRouteFacts(before, doc, affected);
@@ -320,6 +442,25 @@ export function protectedAnchorFindings(doc: TripDocument, changes: readonly Pla
   const lockedById = new Map(locked.map((visit) => [visit.id, visit]));
   const finding = (visitId: string, message: string): void => { findings.push({ code: PROTECTED_ANCHOR_CODE, severity: 'FAIL', message, entityId: visitId }); };
   for (const change of changes) {
+    if (change.kind === 'parkVisit') {
+      const anchor = lockedById.get(change.visitId);
+      if (anchor) finding(anchor.id, `“${anchor.title}”已保护，不能暂移至待排池。`);
+      continue;
+    }
+    if (change.kind === 'addUnscheduledPlace') {
+      for (const anchor of locked.filter(visit => visit.placeId === change.place.id)) {
+        const before = doc.core.places.find(place => place.id === anchor.placeId);
+        if (!before) continue;
+        const nextCoordinate = change.place.coordinate
+          ? { latitude: change.place.coordinate.latitude, longitude: change.place.coordinate.longitude, crs: 'GCJ-02' } : null;
+        if (before.name !== change.place.name || JSON.stringify(before.coordinate) !== JSON.stringify(nextCoordinate))
+          finding(anchor.id, `“${anchor.title}”已保护，方案不能改写它的地点资料。`);
+      }
+      continue;
+    }
+    if (change.kind === 'schedulePlace' || change.kind === 'removeUnscheduledPlace' ||
+        change.kind === 'upsertChecklistItem' || change.kind === 'deleteChecklistItem' ||
+        change.kind === 'upsertPrivateNote' || change.kind === 'deletePrivateNote') continue;
     if (change.kind === 'addVisit' || change.kind === 'replaceVisit') {
       for (const anchor of locked.filter((visit) => visit.placeId === change.place.id)) {
         const before = doc.core.places.find((place) => place.id === anchor.placeId);
@@ -331,7 +472,7 @@ export function protectedAnchorFindings(doc: TripDocument, changes: readonly Pla
       }
       if (change.kind === 'addVisit') continue;
     }
-    if (!('visitId' in change)) continue;
+    if (!('visitId' in change) || typeof change.visitId !== 'string') continue;
     const anchor = lockedById.get(change.visitId);
     if (!anchor) continue;
     if (change.kind === 'updateVisit') {
@@ -347,7 +488,7 @@ export function protectedAnchorFindings(doc: TripDocument, changes: readonly Pla
   return findings;
 }
 
-export function applyChanges(docInput: TripDocument, changesInput: PlanChange[], now = new Date().toISOString(), expectedRevision?: number): ApplyResult {
+export function applyChanges(docInput: TripDocument, changesInput: PlanChange[], now = new Date().toISOString(), expectedRevision?: number, actorId?: string): ApplyResult {
   const fail = (code: ApplyErrorCode, finding: ValidationFinding | ValidationFinding[], validation = validatePlan(docInput, now)): ApplyResult =>
     ({ ok: false, document: docInput, code, findings: Array.isArray(finding) ? finding : [finding], validation });
   const parsed = TripDocumentSchema.safeParse(docInput);
@@ -366,7 +507,7 @@ export function applyChanges(docInput: TripDocument, changesInput: PlanChange[],
   try {
     for (const raw of changesInput) {
       const change = raw as PlanChange;
-      ledger = applyOne(working, change, ledger);
+      ledger = applyOne(working, change, ledger, actorId);
     }
     working.revision += 1; working.updatedAt = new Date(instant(now)!).toISOString();
     const validation = validatePlan(working, now);
@@ -398,13 +539,13 @@ export function setStopProtection(docInput: TripDocument, command: SetStopProtec
   return { ok: true, document: working, validation: validatePlan(working, now) };
 }
 /** Restore a prior planning state through domain commands so entity versions and tombstones remain monotonic. */
-export function restoreDocument(currentInput: TripDocument, beforeInput: TripDocument, now = new Date().toISOString()): TripDocument {
+export function restoreDocument(currentInput: TripDocument, beforeInput: TripDocument, now = new Date().toISOString(), requestedActorId?: string): TripDocument {
   const current = TripDocumentSchema.parse(currentInput) as TripDocument;
   const before = TripDocumentSchema.parse(beforeInput) as TripDocument;
   if (!instant(now) || current.core.trip.id !== before.core.trip.id ||
       current.core.days.map((d) => d.id).join('\0') !== before.core.days.map((d) => d.id).join('\0'))
     throw new TypeError('Cannot restore across a different trip or day structure');
-  let snapshot = current.core; let ledger: EvaluationContext['operationLedger'] = []; const actorId = snapshot.trip.creatorId;
+  let snapshot = current.core; let ledger: EvaluationContext['operationLedger'] = []; const actorId = resolveActorId(snapshot, requestedActorId);
   const apply = (payload: Record<string, unknown>) => { const made = command(snapshot, actorId, payload, ledger); snapshot = made.snapshot; ledger = made.ledger; };
   for (const visit of [...snapshot.visits]) {
     const day = snapshot.days.find((d) => d.id === visit.dayId)!;
@@ -422,6 +563,41 @@ export function restoreDocument(currentInput: TripDocument, beforeInput: TripDoc
       snapshot.tombstones.find((t) => t.kind === 'visit' && t.id === visit.id)?.version ?? 0;
     apply({ kind: 'upsertVisit', visitId: visit.id, expectedEntityVersion: existingVersion, expectedDayVersion: day.version,
       dayId: day.id, placeId: visit.placeId, atIndex, title: visit.title, timing: visit.timing, minimumStayMinutes: visit.minimumStayMinutes });
+  }
+  // Reconcile unscheduled pool (public, keyed by id).
+  const beforePoolIds = new Set(before.core.unscheduledPlaces.map(entry => entry.id));
+  for (const entry of [...snapshot.unscheduledPlaces]) if (!beforePoolIds.has(entry.id)) {
+    apply({ kind: 'deleteUnscheduledPlace', unscheduledId: entry.id, expectedEntityVersion: entry.version });
+  }
+  for (const entry of before.core.unscheduledPlaces) {
+    apply({ kind: 'upsertUnscheduledPlace', unscheduledId: entry.id,
+      expectedEntityVersion: snapshotEntityVersion(snapshot, 'unscheduled-place', entry.id), placeId: entry.placeId, note: entry.note });
+  }
+  // Reconcile shared checklist (public).
+  const beforeSharedIds = new Set(before.core.sharedChecklistItems.map(entry => entry.id));
+  for (const item of [...snapshot.sharedChecklistItems]) if (!beforeSharedIds.has(item.id)) {
+    apply({ kind: 'deleteSharedChecklistItem', itemId: item.id, expectedEntityVersion: item.version });
+  }
+  for (const item of before.core.sharedChecklistItems) {
+    apply({ kind: 'upsertSharedChecklistItem', itemId: item.id,
+      expectedEntityVersion: snapshotEntityVersion(snapshot, 'shared-checklist-item', item.id), category: item.category, label: item.label, checked: item.checked });
+  }
+  // Reconcile only this actor's private checklists & notes (never touch peer-private data).
+  const beforePrivateCheckIds = new Set(before.core.privateChecklistItems.filter(i => i.creatorId === actorId).map(i => i.id));
+  for (const item of [...snapshot.privateChecklistItems]) if (item.creatorId === actorId && !beforePrivateCheckIds.has(item.id)) {
+    apply({ kind: 'deletePrivateChecklistItem', itemId: item.id, expectedEntityVersion: item.version });
+  }
+  for (const item of before.core.privateChecklistItems.filter(i => i.creatorId === actorId)) {
+    apply({ kind: 'upsertPrivateChecklistItem', itemId: item.id,
+      expectedEntityVersion: snapshotEntityVersion(snapshot, 'private-checklist-item', item.id, actorId), category: item.category, label: item.label, checked: item.checked });
+  }
+  const beforeNoteIds = new Set(before.core.privateNotes.filter(n => n.creatorId === actorId).map(n => n.id));
+  for (const note of [...snapshot.privateNotes]) if (note.creatorId === actorId && !beforeNoteIds.has(note.id)) {
+    apply({ kind: 'deletePrivateNote', noteId: note.id, expectedEntityVersion: note.version });
+  }
+  for (const note of before.core.privateNotes.filter(n => n.creatorId === actorId)) {
+    apply({ kind: 'upsertPrivateNote', noteId: note.id,
+      expectedEntityVersion: snapshotEntityVersion(snapshot, 'private-note', note.id, actorId), visitId: note.visitId, body: note.body });
   }
   const preservedPlaceIds = new Set(before.core.places.map((p) => p.id));
   const pooledPlaceIds = new Set(snapshot.unscheduledPlaces.map((p) => p.placeId));
@@ -457,7 +633,11 @@ export function applyProposal(doc: TripDocument, proposalInput: PlanProposal, no
     return { ok: false, document: doc, code: 'PROPOSAL_REJECTED', findings: [{ code: 'CONSTRAINT_RELAXATION', severity: 'FAIL', message: '方案不能移除必去地点或放宽约束。', entityId: null }], validation: validatePlan(doc, now) };
   if (proposalInput.changes.some(c => c.kind === 'updateVisit' && (c.protection !== undefined || c.bufferBeforeMinutes !== undefined || c.mustVisit === false || c.booking !== undefined)))
     return { ok: false, document: doc, code: 'PROPOSAL_REJECTED', findings: [{ code: 'PROTECTION_CHANGE', severity: 'FAIL', message: '请手动更改保护设置。', entityId: null }], validation: validatePlan(doc, now) };
-  if (proposalInput.changes.some((c) => (c.kind === 'removeVisit' || c.kind === 'replaceVisit') && (doc.visitDetails[c.visitId]?.mustVisit ||
+  if (proposalInput.changes.some(c => c.kind === 'upsertPrivateNote' || c.kind === 'deletePrivateNote' ||
+      c.kind === 'upsertChecklistItem' || c.kind === 'deleteChecklistItem' ||
+      c.kind === 'addUnscheduledPlace' || c.kind === 'removeUnscheduledPlace'))
+    return { ok: false, document: doc, code: 'PROPOSAL_REJECTED', findings: [{ code: 'PRIVATE_CHANGE', severity: 'FAIL', message: '私人笔记、清单与候选池整理只能由用户手动操作。', entityId: null }], validation: validatePlan(doc, now) };
+  if (proposalInput.changes.some((c) => (c.kind === 'removeVisit' || c.kind === 'replaceVisit' || c.kind === 'parkVisit') && (doc.visitDetails[c.visitId]?.mustVisit ||
       doc.request.mustVisit.some((name) => name.toLocaleLowerCase() === (doc.core.places.find((p) => p.id === doc.core.visits.find((v) => v.id === c.visitId)?.placeId)?.name ?? '').toLocaleLowerCase()))))
     return { ok: false, document: doc, code: 'PROPOSAL_REJECTED', findings: [{ code: 'MUST_VISIT_REMOVAL', severity: 'FAIL', message: '方案不能移除已锁定必去地点。', entityId: null }], validation: validatePlan(doc, now) };
   const result = applyChanges(doc, proposalInput.changes, now, proposalInput.baseRevision);
@@ -525,8 +705,100 @@ function publicDocument(doc: TripDocument): BackupDocument {
   const core = { trip: { id, title, budget, currency, timeZone },
     days: doc.core.days.map(({ id: dayId, date, visitIds }) => ({ id: dayId, date, visitIds })),
     places: doc.core.places.map(({ id: placeId, name, coordinate, timeZone }) => ({ id: placeId, name, coordinate, timeZone })),
-    visits: doc.core.visits.map(({ id: visitId, dayId, placeId, title, timing, minimumStayMinutes }) => ({ id: visitId, dayId, placeId, title, timing, minimumStayMinutes })) };
+    visits: doc.core.visits.map(({ id: visitId, dayId, placeId, title, timing, minimumStayMinutes }) => ({ id: visitId, dayId, placeId, title, timing, minimumStayMinutes })),
+    unscheduledPlaces: doc.core.unscheduledPlaces.map(u => ({ placeId: u.placeId, note: u.note ?? null })),
+    sharedChecklistItems: doc.core.sharedChecklistItems.map(i => ({ category: i.category, label: i.label, checked: i.checked })) };
   return { ...doc, core };
+}
+
+/**
+ * Local deep clone for non-destructive conflict resolution ("save as independent local copy"):
+ * mints fresh doc/trip/day/place/visit/pool/checklist/note IDs while preserving the operator's local
+ * bookings, privateNotes (visitId remapped), privateChecklistItems, actorPreferences, unscheduled pool and shared checklist.
+ * Unlike exportBackup, this never leaves this device unless the user explicitly pushes the new copy.
+ */
+export function cloneTripDocument(docInput: TripDocument, now = new Date().toISOString()): TripDocument {
+  const source = TripDocumentSchema.parse(docInput) as TripDocument;
+  const timestamp = new Date(instant(now)!).toISOString();
+  const out = structuredClone(source);
+  const newTripId = id('trip');
+  const dayMap = new Map(source.core.days.map(day => [day.id, id('day')] as const));
+  const visitMap = new Map(source.core.visits.map(visit => [visit.id, id('visit')] as const));
+  const placeMap = new Map<string, string>();
+  const mappedPlaceId = (oldId: string): string => {
+    let value = placeMap.get(oldId);
+    if (!value) { value = id('place'); placeMap.set(oldId, value); }
+    return value;
+  };
+  const remapCandidate = (candidate: TripDocument['dayDetails'][string]['anchor']) =>
+    candidate ? { ...structuredClone(candidate), id: mappedPlaceId(candidate.id) } : null;
+  const remapFact = (fact: RouteFact): RouteFact =>
+    ({ ...structuredClone(fact), fromPlaceId: mappedPlaceId(fact.fromPlaceId), toPlaceId: mappedPlaceId(fact.toPlaceId) });
+
+  out.id = id('doc');
+  out.revision = 0;
+  out.updatedAt = timestamp;
+  out.core.trip = { ...out.core.trip, id: newTripId };
+  out.core.localRevision = 1;
+  out.core.tombstones = [];
+  out.core.days = source.core.days.map(day => ({
+    ...day, id: dayMap.get(day.id)!, tripId: newTripId, visitIds: day.visitIds.map(vid => visitMap.get(vid)!).filter(Boolean),
+  }));
+  out.core.places = source.core.places.map(place => ({ ...place, id: mappedPlaceId(place.id), tripId: newTripId }));
+  out.core.visits = source.core.visits.map(visit => ({
+    ...visit, id: visitMap.get(visit.id)!, tripId: newTripId, dayId: dayMap.get(visit.dayId)!, placeId: mappedPlaceId(visit.placeId),
+  }));
+  out.core.unscheduledPlaces = source.core.unscheduledPlaces
+    .filter(entry => placeMap.has(entry.placeId) && source.core.places.some(place => place.id === entry.placeId))
+    .map(entry => ({ ...entry, id: id('pool'), tripId: newTripId, placeId: mappedPlaceId(entry.placeId) }));
+  out.core.sharedChecklistItems = source.core.sharedChecklistItems.map(item => ({ ...item, id: id('check'), tripId: newTripId }));
+  out.core.privateChecklistItems = source.core.privateChecklistItems.map(item => ({ ...item, id: id('pcheck'), tripId: newTripId }));
+  out.core.privateNotes = source.core.privateNotes.map(note => ({
+    ...note, id: id('note'), tripId: newTripId,
+    visitId: note.visitId ? (visitMap.get(note.visitId) ?? null) : null,
+  }));
+  out.core.tripPreferences = source.core.tripPreferences.map(item => ({ ...item, id: id('pref'), tripId: newTripId }));
+  out.core.actorPreferences = source.core.actorPreferences.map(item => ({ ...item, id: id('apref'), tripId: newTripId }));
+  // Keep privateRevisions consistent with surviving actor IDs (already member-validated by schema).
+
+  const placeIds = new Set(out.core.places.map(place => place.id));
+  const remappedPlaceDetails: TripDocument['placeDetails'] = {};
+  for (const [oldKey, candidate] of Object.entries(source.placeDetails)) {
+    const newKey = placeMap.get(oldKey) ?? mappedPlaceId(oldKey);
+    if (placeIds.has(newKey)) remappedPlaceDetails[newKey] = { ...structuredClone(candidate), id: newKey };
+  }
+  for (const place of out.core.places) {
+    if (!remappedPlaceDetails[place.id]) {
+      remappedPlaceDetails[place.id] = {
+        id: place.id, name: place.name,
+        coordinate: place.coordinate ? { latitude: place.coordinate.latitude, longitude: place.coordinate.longitude, crs: 'GCJ-02' } : null,
+        address: null, adcode: null, provenance: 'USER', retrievedAt: null, expiresAt: null, applicableDate: null, estimated: place.coordinate === null,
+      };
+    }
+  }
+  out.placeDetails = remappedPlaceDetails;
+
+  const remappedDayDetails: TripDocument['dayDetails'] = {};
+  for (const day of out.core.days) {
+    // Recover matching source day via new ID lookup.
+    const sourceDay = source.core.days.find(item => dayMap.get(item.id) === day.id)!;
+    const detail = source.dayDetails[sourceDay.id] ?? { anchor: null, endAnchor: null, legs: [] };
+    remappedDayDetails[day.id] = {
+      anchor: remapCandidate(detail.anchor),
+      endAnchor: remapCandidate(detail.endAnchor ?? null),
+      legs: detail.legs.map(remapFact),
+      ...(detail.legSlots ? { legSlots: [...detail.legSlots] } : {}),
+    };
+  }
+  out.dayDetails = remappedDayDetails;
+  out.visitDetails = {};
+  for (const [oldVisitId, details] of Object.entries(source.visitDetails)) {
+    const newVisitId = visitMap.get(oldVisitId);
+    if (newVisitId) out.visitDetails[newVisitId] = structuredClone(details); // includes booking on this local copy only
+  }
+  out.facts = source.facts.map(remapFact);
+  out.events = source.events.map(event => ({ ...event, visitId: event.visitId ? (visitMap.get(event.visitId) ?? null) : null }));
+  return TripDocumentSchema.parse(out) as TripDocument;
 }
 
 function planningValues(doc: TripDocument): string {
@@ -584,6 +856,18 @@ export function importBackup(input: string | unknown, now = new Date().toISOStri
       title: v.title, timing: v.timing, minimumStayMinutes: v.minimumStayMinutes }, ledger);
     snap = made.snapshot; ledger = made.ledger;
   }
+  for (const item of core.sharedChecklistItems ?? []) {
+    const made = command(snap, owner, { kind: 'upsertSharedChecklistItem', itemId: id('check'), expectedEntityVersion: 0,
+      category: item.category, label: item.label, checked: item.checked }, ledger);
+    snap = made.snapshot; ledger = made.ledger;
+  }
+  for (const item of core.unscheduledPlaces ?? []) {
+    const mappedPlaceId = placeMap.get(item.placeId);
+    if (!mappedPlaceId || !snap.places.some(place => place.id === mappedPlaceId)) continue;
+    const made = command(snap, owner, { kind: 'upsertUnscheduledPlace', unscheduledId: id('pool'), expectedEntityVersion: 0,
+      placeId: mappedPlaceId, note: item.note ?? null }, ledger);
+    snap = made.snapshot; ledger = made.ledger;
+  }
   doc.core = snap;
   for (const oldId of Object.keys(oldDoc.dayDetails)) {
     const newId = dayMap.get(oldId); if (newId) {
@@ -600,7 +884,7 @@ export function importBackup(input: string | unknown, now = new Date().toISOStri
 }
 
 const escapeHtml = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-export function exportMarkdown(docInput: TripDocument): string {
+export function exportMarkdown(docInput: TripDocument, options: MarkdownExportOptions = {}): string {
   const doc = TripDocumentSchema.parse(docInput) as TripDocument; const validation = validatePlan(doc);
   const lines = [`# ${escapeHtml(doc.request.city)} 行程`, '', `状态：${validation.status}`, `日期：${doc.request.startDate} 起 ${doc.request.dayCount} 天`, ''];
   for (const day of doc.core.days) {
@@ -611,6 +895,23 @@ export function exportMarkdown(docInput: TripDocument): string {
       lines.push(`- ${visit.timing ? `${clock(visit.timing.arrival)}–${clock(visit.timing.depart)} ` : ''}${escapeHtml(place.name)}${doc.visitDetails[visit.id]?.mustVisit ? '（必去）' : ''}`);
     }
     if (!day.visitIds.length) lines.push('- 尚未安排地点'); lines.push('');
+  }
+  if (options.includeUnscheduledPlaces) {
+    lines.push('## 备选 / 待排地点', '');
+    if (!doc.core.unscheduledPlaces.length) lines.push('- 暂无待排地点');
+    for (const pooled of doc.core.unscheduledPlaces) {
+      const name = doc.core.places.find(p => p.id === pooled.placeId)?.name ?? pooled.placeId;
+      lines.push(`- ${escapeHtml(name)}${pooled.note ? `（${escapeHtml(pooled.note)}）` : ''}`);
+    }
+    lines.push('');
+  }
+  if (options.includeSharedChecklist) {
+    lines.push('## 共享清单', '');
+    if (!doc.core.sharedChecklistItems.length) lines.push('- 暂无共享清单项');
+    for (const item of doc.core.sharedChecklistItems) {
+      lines.push(`- [${item.checked ? 'x' : ' '}] [${escapeHtml(item.category)}] ${escapeHtml(item.label)}`);
+    }
+    lines.push('');
   }
   if (validation.findings.length) { lines.push('## 待确认事项', ''); for (const f of validation.findings) lines.push(`- [${f.severity}] ${escapeHtml(f.message)}`); }
   if (doc.confirmedDecisions.length) { lines.push('', '## 已确认决定', ''); for (const decision of doc.confirmedDecisions) lines.push(`- ${escapeHtml(decision)}`); }

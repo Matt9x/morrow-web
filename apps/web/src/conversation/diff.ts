@@ -9,7 +9,7 @@ export function describeChanges(doc: TripDocument, changes: PlanChange[]): DiffL
   const range = (timing?: { arrival: string; depart: string } | null) => timing && Number.isFinite(Date.parse(timing.arrival)) && Number.isFinite(Date.parse(timing.depart))
     ? tripClock(timing.arrival, timeZone) + '–' + tripClock(timing.depart, timeZone) : '时间待定';
   return changes.flatMap<DiffLine>(change => {
-    const visit = 'visitId' in change ? doc.core.visits.find(v => v.id === change.visitId) : undefined;
+    const visit = 'visitId' in change && typeof change.visitId === 'string' ? doc.core.visits.find(v => v.id === change.visitId) : undefined;
     const dayId = 'dayId' in change ? change.dayId : visit?.dayId;
     const row = { dayId, visitId: visit?.id };
     const name = visit?.title ?? '原地点';
@@ -37,6 +37,21 @@ export function describeChanges(doc: TripDocument, changes: PlanChange[]): DiffL
       }
       case 'setAnchor': return { ...row, label: '起终点', after: change.anchor?.name ?? '待定' };
       case 'replaceDayRoutes': return { ...row, label: '路线', route: true, after: '更新 ' + change.legs.length + ' 段交通' };
+      case 'parkVisit': return { ...row, label: '移入待排池', before: name, after: '备选 / 待排地点' };
+      case 'schedulePlace': {
+        const pooled = doc.core.unscheduledPlaces.find(item => item.id === change.unscheduledId);
+        const poolName = pooled && (doc.core.places.find(p => p.id === pooled.placeId)?.name ?? pooled.placeId);
+        return { dayId: change.dayId, label: '从待排池排入', after: (change.title || poolName || '待排地点'), insertAt: change.atIndex ?? Infinity };
+      }
+      case 'addUnscheduledPlace': return { label: '加入待排池', after: change.place.name };
+      case 'removeUnscheduledPlace': {
+        const pooled = doc.core.unscheduledPlaces.find(item => item.id === change.unscheduledId);
+        return { label: '移出待排池', after: (pooled && doc.core.places.find(p => p.id === pooled.placeId)?.name) || change.unscheduledId };
+      }
+      case 'upsertChecklistItem': return { label: change.scope === 'shared' ? '共享清单' : '私人清单', after: `${change.category} · ${change.label}` };
+      case 'deleteChecklistItem': return { label: '删除清单项', after: change.scope === 'shared' ? '共享清单' : '私人清单' };
+      case 'upsertPrivateNote': return { label: '私人笔记', after: change.visitId ? `关联站点笔记` : '行程笔记' };
+      case 'deletePrivateNote': return { label: '删除私人笔记', after: '移除私人笔记' };
     }
   });
 }

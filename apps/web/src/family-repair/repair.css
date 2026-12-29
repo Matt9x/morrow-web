@@ -17,6 +17,15 @@
 .repair-reviews details, .repair-chip { font-size: 13px; }
 .repair-reviews ul { list-style: disc; padding-inline-start: 18px; }
 .repair-chip { margin: 0 6px 6px 0; padding: 4px 8px; cursor: pointer; border: 1px solid var(--line); border-radius: 4px; }
+.repair-online-box { margin: 8px 0 12px; padding: 10px 12px; border: 1px dashed var(--control-line); border-radius: var(--control-radius); background: var(--paper); }
+.repair-online-actions, .repair-bottom-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.repair-online-note { font-size: 12.5px !important; overflow-wrap: anywhere; }
+.repair-online-offline { font-size: 12px !important; color: var(--muted-ink) !important; }
+.repair-nearby-list { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 6px; }
+.repair-nearby-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
+.repair-nearby-name { font-size: 13px; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
+.repair-nearby-tag { font-size: 11.5px; color: var(--muted-ink); }
+.repair-bottom-actions { margin-block: 10px; }
 .family-repair .form-error { color: var(--danger); }
 @media(max-width: 620px){ .family-repair { max-height: calc(100dvh - 16px); width: 100%; } }
 
