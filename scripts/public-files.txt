@@ -136,6 +136,9 @@ apps/web/src/island3d/water.ts
 apps/web/src/island3d/world.css
 apps/web/src/lib/utils.ts
 apps/web/src/main.tsx
+apps/web/src/planning/WorkbenchCollections.tsx
+apps/web/src/planning/collections.css
+apps/web/src/planning/collections.test.tsx
 apps/web/src/providers/amap/index.test.ts
 apps/web/src/providers/amap/index.ts
 apps/web/src/providers/browser.test.ts
@@ -218,12 +221,14 @@ packages/web-core/test/alpha-guards.test.ts
 packages/web-core/test/core.test.ts
 packages/web-core/test/drive-and-privacy.test.ts
 packages/web-core/test/family-trip.test.ts
+packages/web-core/test/pool-checklist-notes.test.ts
 packages/web-core/test/protection.test.ts
 packages/web-core/test/repair-policy.test.ts
 packages/web-core/test/route-cache.test.ts
 packages/web-core/test/trip-locale.test.ts
 packages/web-store/package.json
 packages/web-store/src/index.ts
+packages/web-store/test/collections.test.ts
 packages/web-store/test/protection.test.ts
 packages/web-store/test/store.test.ts
 playwright.config.ts
@@ -312,6 +317,7 @@ services/planner-api/test/review-regressions.test.mjs
 services/planner-api/test/sync-and-security.test.mjs
 services/planner-api/tsconfig.json
 test/web-e2e/alpha-static.spec.ts
+test/web-e2e/collections.spec.ts
 test/web-e2e/connections-trace.spec.ts
 test/web-e2e/editions/editions.spec.ts
 test/web-e2e/family-pilot.spec.ts

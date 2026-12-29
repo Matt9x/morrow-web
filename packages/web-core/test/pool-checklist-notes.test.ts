@@ -1,0 +1,318 @@
+import { describe, expect, it } from 'vitest';
+import { evaluateCommand, type ManualCommand } from '@morrow/domain';
+import {
+  applyChanges, applyProposal, createId, createSampleTrip, createTripDocument, currencyDefinition,
+  exportBackup, exportMarkdown, importBackup, isLocked, protectedAnchorFindings, publicTripDocument,
+  restoreDocument, TripDocumentSchema, type PlaceCandidate, type PlanChange, type PlanProposal, type TripDocument,
+} from '../src/index.ts';
+import { plannerProjection } from '../../../services/planner-api/src/planner-engine.ts';
+
+const now = '2026-12-20T08:00:00.000Z';
+const candidate = (id: string, name: string, extra: Partial<PlaceCandidate> = {}): PlaceCandidate => ({
+  id, name, coordinate: { latitude: 31.3, longitude: 120.6, crs: 'GCJ-02' }, address: null, adcode: '320500',
+  provenance: 'AMAP', retrievedAt: now, expiresAt: '2026-12-21T08:00:00.000Z', applicableDate: null, estimated: false,
+  ...extra,
+});
+
+function ok(doc: TripDocument, changes: PlanChange[]): TripDocument {
+  const result = applyChanges(doc, changes, now, doc.revision);
+  if (!result.ok) throw new Error(`expected applyChanges ok, got ${result.code}: ${JSON.stringify(result.findings)}`);
+  TripDocumentSchema.parse(result.document);
+  return result.document;
+}
+
+describe('P2 domain upsert/delete unscheduled place commands via evaluateCommand', () => {
+  it('supports upsertUnscheduledPlace and deleteUnscheduledPlace with CAS, versions and evaluateUndo', () => {
+    const doc = createTripDocument({ city: '杭州', startDate: '2026-12-25', dayCount: 1, people: 2, hotel: null, hotelCostMinor: null,
+      totalBudgetMinor: null, dailyStart: '09:00', dailyEnd: '20:00', maxWalkMeters: null, maxTransfers: null, mustVisit: [], preferences: [], naturalLanguage: '' }, now);
+    const ctx = { actorId: doc.core.trip.creatorId, operationLedger: [] as never[], currencyDefinitions: [currencyDefinition('CNY')] };
+    let core = doc.core;
+    const placeCmd: ManualCommand = { kind: 'upsertPlace', tripId: core.trip.id, opId: 'p1', expectedMembershipVersion: core.trip.membershipVersion,
+      expectedPlanningVersion: core.trip.planningVersion, placeId: 'pl-pool', expectedEntityVersion: 0, name: '茶馆', coordinate: null, timeZone: 'Asia/Shanghai' };
+    const r1 = evaluateCommand(core, placeCmd, ctx);
+    if (r1.status !== 'TRANSITION') throw new Error('place failed');
+    core = r1.next;
+
+    const upCmd: ManualCommand = { kind: 'upsertUnscheduledPlace', tripId: core.trip.id, opId: 'u1', expectedMembershipVersion: core.trip.membershipVersion,
+      expectedPlanningVersion: core.trip.planningVersion, unscheduledId: 'un-1', expectedEntityVersion: 0, placeId: 'pl-pool', note: '备选喝茶' };
+    const r2 = evaluateCommand(core, upCmd, ctx);
+    if (r2.status !== 'TRANSITION') throw new Error('upsert pool failed');
+    core = r2.next;
+    expect(core.unscheduledPlaces).toHaveLength(1);
+    expect(core.unscheduledPlaces[0]).toMatchObject({ id: 'un-1', placeId: 'pl-pool', note: '备选喝茶', version: 1 });
+
+    // Wrong expectedEntityVersion is rejected with CONFLICT.
+    const stale = evaluateCommand(core, { ...upCmd, opId: 'u-stale', expectedEntityVersion: 0 }, { ...ctx, operationLedger: [...ctx.operationLedger, r1.pendingOperation, r2.pendingOperation] });
+    expect(stale.status).toBe('REJECTED');
+
+    const ledger = [r1.pendingOperation, r2.pendingOperation];
+    const r3 = evaluateCommand(core, { kind: 'deleteUnscheduledPlace', tripId: core.trip.id, opId: 'd1',
+      expectedMembershipVersion: core.trip.membershipVersion, expectedPlanningVersion: core.trip.planningVersion,
+      unscheduledId: 'un-1', expectedEntityVersion: 1 }, { ...ctx, operationLedger: ledger });
+    if (r3.status !== 'TRANSITION') throw new Error('delete pool failed');
+    expect(r3.next.unscheduledPlaces).toHaveLength(0);
+    expect(r3.next.tombstones.some(t => t.kind === 'unscheduled-place' && t.id === 'un-1' && t.version === 2)).toBe(true);
+
+    // Re-creating a tombstoned pool id with tombstone version advances monotonically.
+    const r4 = evaluateCommand(r3.next, { kind: 'upsertUnscheduledPlace', tripId: core.trip.id, opId: 'u2',
+      expectedMembershipVersion: core.trip.membershipVersion, expectedPlanningVersion: r3.next.trip.planningVersion,
+      unscheduledId: 'un-1', expectedEntityVersion: 2, placeId: 'pl-pool', note: '回归' },
+    { ...ctx, operationLedger: [...ledger, r3.pendingOperation] });
+    expect(r4.status).toBe('TRANSITION');
+    if (r4.status === 'TRANSITION') expect(r4.next.unscheduledPlaces[0]?.version).toBe(3);
+  });
+});
+
+describe('P2 web-core PlanChange for pool, checklists and private notes', () => {
+  it('adds candidates directly to pool, schedules them into a chosen day and never invents walk/time facts', () => {
+    const base = createSampleTrip('杭州', 3, now);
+    const poolPlace = candidate('pool-tea', '湖畔茶室', { averageCostMinor: 6800, indoorOutdoor: 'indoor' });
+    const withPool = ok(base, [{ kind: 'addUnscheduledPlace', place: poolPlace, note: '下雨备选' }]);
+    expect(withPool.core.unscheduledPlaces).toHaveLength(1);
+    expect(withPool.placeDetails['pool-tea']?.name).toBe('湖畔茶室');
+    expect(withPool.core.places.some(p => p.id === 'pool-tea')).toBe(true);
+
+    // Adding same place again does not duplicate pool entry.
+    const sameAgain = ok(withPool, [{ kind: 'addUnscheduledPlace', place: poolPlace }]);
+    expect(sameAgain.core.unscheduledPlaces).toHaveLength(1);
+
+    // Projecting for Agent keeps pool candidates visible with POI metadata and no private data.
+    const projection = plannerProjection(withPool);
+    expect(projection.unscheduledPlaces.some(p => p.placeId === 'pool-tea' && p.name === '湖畔茶室' && p.note === '下雨备选')).toBe(true);
+    expect(projection.places.some(p => p.id === 'pool-tea')).toBe(true);
+
+    const poolId = sameAgain.core.unscheduledPlaces[0]!.id;
+    const targetDay = sameAgain.core.days[2]!;
+    const scheduled = ok(sameAgain, [{ kind: 'schedulePlace', unscheduledId: poolId, dayId: targetDay.id }]);
+    expect(scheduled.core.unscheduledPlaces).toHaveLength(0);
+    expect(targetDay.visitIds.length + 1).toBe(scheduled.core.days[2]!.visitIds.length);
+    const newVisitId = scheduled.core.days[2]!.visitIds.at(-1)!;
+    const newVisit = scheduled.core.visits.find(v => v.id === newVisitId)!;
+    expect(newVisit.title).toBe('湖畔茶室');
+    expect(newVisit.timing).toBeNull(); // never fabricate timing
+    expect(scheduled.visitDetails[newVisitId]).toMatchObject({ internalWalkMeters: null, costMinor: 6800 }); // cost from AMap averageCostMinor, walk stays null
+    const validation = TripDocumentSchema.parse(scheduled);
+    expect(validation.id).toBe(scheduled.id);
+
+    // Agent is aware of pool before scheduling and sees scheduled visit after.
+    const projAfter = plannerProjection(scheduled);
+    expect(projAfter.unscheduledPlaces).toHaveLength(0);
+    expect(projAfter.visits.some(v => v.title === '湖畔茶室')).toBe(true);
+  });
+
+  it('parks unlocked visits (invalidating routes and preserving place) and blocks locked visits with protection rules', () => {
+    const base = createSampleTrip('杭州', 1, now);
+    const firstVisitId = base.core.days[0]!.visitIds[0]!;
+    const placeId = base.core.visits[0]!.placeId;
+    const dayLegsBefore = base.dayDetails[base.core.days[0]!.id]!.legs.length;
+    expect(dayLegsBefore).toBeGreaterThan(0);
+
+    const parked = ok(base, [{ kind: 'parkVisit', visitId: firstVisitId, note: '下次再去' }]);
+    expect(parked.core.visits.some(v => v.id === firstVisitId)).toBe(false);
+    expect(parked.core.days[0]!.visitIds.includes(firstVisitId)).toBe(false);
+    expect(parked.core.unscheduledPlaces.some(u => u.placeId === placeId && u.note === '下次再去')).toBe(true);
+    expect(parked.core.places.some(p => p.id === placeId)).toBe(true); // place kept in core.places
+    expect(parked.visitDetails[firstVisitId]).toBeUndefined(); // no orphan visit details
+    expect(parked.revision).toBe(base.revision + 1);
+
+    // Lock second visit and verify parkVisit is rejected by protectedAnchorFindings and applyChanges atomically.
+    const secondVisitId = base.core.days[0]!.visitIds[1]!;
+    const lockedDoc = structuredClone(base);
+    lockedDoc.visitDetails[secondVisitId] = { ...lockedDoc.visitDetails[secondVisitId]!, protection: { locked: true, reason: 'booking' } };
+    const findings = protectedAnchorFindings(lockedDoc, [{ kind: 'parkVisit', visitId: secondVisitId }]);
+    expect(findings).toHaveLength(1);
+    expect(findings[0]).toMatchObject({ severity: 'FAIL', code: 'PROTECTED_ANCHOR_TOUCHED', entityId: secondVisitId });
+    expect(findings[0]!.message).toContain('待排池');
+
+    const mixed = applyChanges(lockedDoc, [
+      { kind: 'addUnscheduledPlace', place: candidate('p-new', '新备选馆') },
+      { kind: 'parkVisit', visitId: secondVisitId },
+    ], now);
+    expect(mixed.ok).toBe(false);
+    if (!mixed.ok) expect(mixed.code).toBe('PROPOSAL_REJECTED');
+    expect(lockedDoc.core.unscheduledPlaces).toHaveLength(0); // whole batch rolled back
+    expect(isLocked(lockedDoc.visitDetails[secondVisitId]?.protection)).toBe(true);
+  });
+
+  it('handles shared vs private checklists with domain scope revisions, upsert edit/toggle and delete', () => {
+    const base = createSampleTrip('杭州', 1, now);
+    const planningBefore = base.core.trip.planningVersion;
+    const withShared = ok(base, [{ kind: 'upsertChecklistItem', scope: 'shared', itemId: 'chk-shared-1', category: '证件', label: '身份证', checked: false }]);
+    expect(withShared.core.sharedChecklistItems).toHaveLength(1);
+    expect(withShared.core.privateChecklistItems).toHaveLength(0);
+    expect(withShared.core.trip.planningVersion).toBe(planningBefore + 1); // shared advances planningVersion
+
+    const withPrivate = ok(withShared, [{ kind: 'upsertChecklistItem', scope: 'private', itemId: 'chk-priv-1', category: '私', label: '胃药（私人）' }]);
+    expect(withPrivate.core.privateChecklistItems).toHaveLength(1);
+    expect(withPrivate.core.trip.planningVersion).toBe(withShared.core.trip.planningVersion); // private does NOT advance planningVersion
+    expect(withPrivate.core.privateRevisions.find(r => r.actorId === withPrivate.core.trip.creatorId)!.revision).toBeGreaterThan(
+      base.core.privateRevisions.find(r => r.actorId === base.core.trip.creatorId)?.revision ?? 0,
+    );
+    expect(withPrivate.revision).toBe(withShared.revision + 1); // doc revision always advances
+
+    // Toggle checked & edit label (preserving checked when omitted).
+    const toggled = ok(withPrivate, [{ kind: 'upsertChecklistItem', scope: 'shared', itemId: 'chk-shared-1', category: '证件', label: '身份证', checked: true }]);
+    expect(toggled.core.sharedChecklistItems[0]!.checked).toBe(true);
+    const renamed = ok(toggled, [{ kind: 'upsertChecklistItem', scope: 'shared', itemId: 'chk-shared-1', category: '证件', label: '身份证+护照' }]);
+    expect(renamed.core.sharedChecklistItems[0]).toMatchObject({ label: '身份证+护照', checked: true });
+
+    // Duplicate category+label in same scope is rejected atomically by domain.
+    const dup = applyChanges(renamed, [{ kind: 'upsertChecklistItem', scope: 'shared', category: '证件', label: '身份证+护照' }], now);
+    expect(dup.ok).toBe(false);
+    expect(dup.document).toEqual(renamed);
+
+    // Delete both scopes.
+    const afterDelete = ok(renamed, [
+      { kind: 'deleteChecklistItem', scope: 'shared', itemId: 'chk-shared-1' },
+      { kind: 'deleteChecklistItem', scope: 'private', itemId: 'chk-priv-1' },
+    ]);
+    expect(afterDelete.core.sharedChecklistItems).toHaveLength(0);
+    expect(afterDelete.core.privateChecklistItems).toHaveLength(0);
+    expect(afterDelete.core.tombstones.some(t => t.kind === 'shared-checklist-item' && t.id === 'chk-shared-1')).toBe(true);
+    expect(afterDelete.core.tombstones.some(t => t.kind === 'private-checklist-item' && t.id === 'chk-priv-1' && t.creatorId === afterDelete.core.trip.creatorId)).toBe(true);
+  });
+
+  it('manages private notes linked to whole trip or a visit (even locked), with validation and undo restore', () => {
+    const base = createSampleTrip('杭州', 1, now);
+    const visitId = base.core.visits[0]!.id;
+    const planningBefore = base.core.trip.planningVersion;
+
+    const step1 = ok(base, [
+      { kind: 'upsertPrivateNote', noteId: 'note-trip', visitId: null, body: '全程备用现金放在内袋' },
+      { kind: 'upsertPrivateNote', noteId: 'note-visit', visitId, body: '这个站点旁边有自家停车位' },
+    ]);
+    expect(step1.core.privateNotes).toHaveLength(2);
+    expect(step1.core.trip.planningVersion).toBe(planningBefore); // private notes advance privateRevision only
+
+    // Lock visit, then update its note body (without passing visitId -> preserved).
+    const locked = ok(step1, [{ kind: 'updateVisit', visitId, protection: { locked: true, reason: 'manual' } }]);
+    const edited = ok(locked, [{ kind: 'upsertPrivateNote', noteId: 'note-visit', body: '改到北门停车场（仅本人可见）' }]);
+    const editedNote = edited.core.privateNotes.find(n => n.id === 'note-visit')!;
+    expect(editedNote.body).toContain('北门');
+    expect(editedNote.visitId).toBe(visitId);
+
+    // Invalid visitId reference is rejected by domain.
+    const bad = applyChanges(edited, [{ kind: 'upsertPrivateNote', visitId: 'no-such-visit', body: '孤儿备注' }], now);
+    expect(bad.ok).toBe(false);
+    expect(bad.document).toEqual(edited);
+
+    // Pool + checklist + notes complex round-trip through restoreDocument (undo).
+    const beforeBig = ok(edited, [
+      { kind: 'addUnscheduledPlace', place: candidate('pool-x', '备用展馆'), unscheduledId: 'pool-x-1', note: '备选' },
+      { kind: 'upsertChecklistItem', scope: 'shared', itemId: 'sc-1', category: '衣物', label: '雨衣', checked: false },
+      { kind: 'upsertChecklistItem', scope: 'private', itemId: 'pc-1', category: '私', label: '身份证', checked: true },
+    ]);
+    const afterBig = ok(beforeBig, [
+      { kind: 'parkVisit', visitId: edited.core.days[0]!.visitIds[1] },
+      { kind: 'schedulePlace', unscheduledId: 'pool-x-1', dayId: beforeBig.core.days[0]!.id },
+      { kind: 'upsertChecklistItem', scope: 'shared', itemId: 'sc-1', category: '衣物', label: '雨衣', checked: true },
+      { kind: 'deleteChecklistItem', scope: 'private', itemId: 'pc-1' },
+      { kind: 'upsertPrivateNote', noteId: 'note-trip', visitId: null, body: '已经花完了' },
+      { kind: 'deletePrivateNote', noteId: 'note-visit' },
+    ]);
+    const restored = restoreDocument(afterBig, beforeBig, '2026-12-20T09:00:00.000Z');
+    expect(restored.core.unscheduledPlaces.map(u => ({ placeId: u.placeId, note: u.note }))).toEqual(
+      beforeBig.core.unscheduledPlaces.map(u => ({ placeId: u.placeId, note: u.note })),
+    );
+    expect(restored.core.sharedChecklistItems.map(i => [i.category, i.label, i.checked])).toEqual(
+      beforeBig.core.sharedChecklistItems.map(i => [i.category, i.label, i.checked]),
+    );
+    expect(restored.core.privateChecklistItems.map(i => [i.label, i.checked])).toEqual(
+      beforeBig.core.privateChecklistItems.map(i => [i.label, i.checked]),
+    );
+    expect(restored.core.privateNotes.map(n => [n.id, n.body, n.visitId])).toEqual(
+      beforeBig.core.privateNotes.map(n => [n.id, n.body, n.visitId]),
+    );
+    expect(restored.core.visits.length).toBe(beforeBig.core.visits.length);
+    expect(restored.revision).toBeGreaterThan(afterBig.revision);
+
+    // Undo all the way back to step1-equivalent state via second restore keeps versions monotonic.
+    const restoredTwice = restoreDocument(restored, edited, '2026-12-20T10:00:00.000Z');
+    expect(restoredTwice.core.unscheduledPlaces).toHaveLength(0);
+    expect(restoredTwice.core.sharedChecklistItems).toHaveLength(0);
+    expect(restoredTwice.core.privateChecklistItems).toHaveLength(0);
+    expect(restoredTwice.core.privateNotes.map(n => n.id).sort()).toEqual(edited.core.privateNotes.map(n => n.id).sort());
+  });
+
+  it('publicTripDocument and plannerProjection never leak private notes/checklists/preferences or booking', () => {
+    let doc = createSampleTrip('杭州', 1, now);
+    const visitId = doc.core.visits[0]!.id;
+    doc = ok(doc, [
+      { kind: 'addUnscheduledPlace', place: candidate('shared-pool-place', '公开待排展馆') },
+      { kind: 'upsertChecklistItem', scope: 'shared', itemId: 'pub-chk', category: '公共', label: ' PUBLIC_CANARY ' },
+      { kind: 'upsertChecklistItem', scope: 'private', itemId: 'priv-chk', category: '私密', label: 'PRIVATE_CHECKLIST_SECRET_X' },
+      { kind: 'upsertPrivateNote', noteId: 'priv-note', visitId, body: 'PRIVATE_NOTE_SECRET_X' },
+    ]);
+    doc.visitDetails[visitId]!.booking = { category: 'activity', confirmedAt: null, trainCode: null, remark: 'BOOKING_SECRET_X' };
+    doc.core.actorPreferences.push({ id: 'ap1', tripId: doc.core.trip.id, version: 1, creatorId: doc.core.trip.creatorId, dimension: 'pace', values: ['relaxed'] });
+
+    const clean = publicTripDocument(doc);
+    const serialized = JSON.stringify(clean);
+    for (const bad of ['PRIVATE_CHECKLIST_SECRET_X', 'PRIVATE_NOTE_SECRET_X', 'BOOKING_SECRET_X']) expect(serialized).not.toContain(bad);
+    expect(clean.core.privateNotes).toEqual([]);
+    expect(clean.core.privateChecklistItems).toEqual([]);
+    expect(clean.core.actorPreferences).toEqual([]);
+    expect(clean.visitDetails[visitId]!.booking).toBeUndefined();
+    // Shared fields survive public projection.
+    expect(clean.core.sharedChecklistItems.some(i => i.label === 'PUBLIC_CANARY')).toBe(true);
+    expect(clean.core.unscheduledPlaces.some(u => u.placeId === 'shared-pool-place')).toBe(true);
+
+    const projText = JSON.stringify(plannerProjection(doc));
+    for (const bad of ['PRIVATE_CHECKLIST_SECRET_X', 'PRIVATE_NOTE_SECRET_X', 'BOOKING_SECRET_X']) expect(projText).not.toContain(bad);
+    expect(projText).toContain('shared-pool-place');
+
+    // Model proposals cannot write private notes/checklists.
+    const proposal: PlanProposal = { id: 'p1', baseRevision: doc.revision, createdAt: now, expiresAt: '2026-12-20T09:00:00.000Z',
+      summary: '尝试写私人字段', changes: [{ kind: 'upsertPrivateNote', body: 'AI 写入私人笔记' }], sources: [], validation: { status: 'DRAFT', findings: [] } };
+    const rejected = applyProposal(doc, proposal, now);
+    expect(rejected.ok).toBe(false);
+    if (!rejected.ok) expect(rejected.code).toBe('PROPOSAL_REJECTED');
+  });
+
+  it('keeps Backup v1 backward compatible while round-tripping pool and shared checklist, and exportMarkdown is optional & private-free', () => {
+    let doc = createSampleTrip('杭州', 1, now);
+    doc = ok(doc, [
+      { kind: 'addUnscheduledPlace', place: candidate('bk-pool-place', '备份备选地点'), note: '备选备注', unscheduledId: 'bk-u1' },
+      { kind: 'upsertChecklistItem', scope: 'shared', itemId: 'bk-sc', category: '证件', label: '身份证', checked: true },
+      { kind: 'upsertChecklistItem', scope: 'private', itemId: 'bk-pc', category: '私', label: 'PRIVATE_MD_CHECK_CANARY' },
+      { kind: 'upsertPrivateNote', body: 'PRIVATE_MD_NOTE_CANARY' },
+    ]);
+    const rawBackup = JSON.parse(exportBackup(doc));
+    expect(rawBackup.version).toBe(1);
+    expect(rawBackup.document.core.privateNotes).toBeUndefined();
+    expect(rawBackup.document.core.privateChecklistItems).toBeUndefined();
+    expect(rawBackup.document.core.unscheduledPlaces).toEqual([{ placeId: 'bk-pool-place', note: '备选备注' }]);
+    expect(rawBackup.document.core.sharedChecklistItems).toEqual([{ category: '证件', label: '身份证', checked: true }]);
+
+    const imported = importBackup(rawBackup, now);
+    expect(imported.id).not.toBe(doc.id);
+    expect(imported.core.unscheduledPlaces).toHaveLength(1);
+    const importedPoolPlaceId = imported.core.unscheduledPlaces[0]!.placeId;
+    expect(imported.core.places.some(p => p.id === importedPoolPlaceId && p.name === '备份备选地点')).toBe(true);
+    expect(imported.core.unscheduledPlaces[0]!.note).toBe('备选备注');
+    expect(imported.core.sharedChecklistItems).toHaveLength(1);
+    expect(imported.core.sharedChecklistItems[0]).toMatchObject({ label: '身份证', checked: true });
+    expect(imported.core.privateNotes).toHaveLength(0); // backups never carry private notes
+
+    // Old v1 backup without pool/sharedChecklist keys still imports cleanly.
+    const legacy = structuredClone(rawBackup);
+    delete legacy.document.core.unscheduledPlaces;
+    delete legacy.document.core.sharedChecklistItems;
+    const legacyImported = importBackup(legacy, now);
+    expect(legacyImported.core.unscheduledPlaces).toEqual([]);
+    expect(legacyImported.core.sharedChecklistItems).toEqual([]);
+
+    // Markdown optional sections.
+    const plainMd = exportMarkdown(doc);
+    expect(plainMd).not.toContain('## 共享清单');
+    expect(plainMd).not.toContain('## 备选 / 待排地点');
+    const richMd = exportMarkdown(doc, { includeSharedChecklist: true, includeUnscheduledPlaces: true });
+    expect(richMd).toContain('## 共享清单');
+    expect(richMd).toContain('[x] [证件] 身份证');
+    expect(richMd).toContain('## 备选 / 待排地点');
+    expect(richMd).toContain('备份备选地点');
+    expect(richMd).not.toContain('PRIVATE_MD_CHECK_CANARY');
+    expect(richMd).not.toContain('PRIVATE_MD_NOTE_CANARY');
+    expect(createId('x')).toContain('x_');
+  });
+});

@@ -196,6 +196,7 @@ export function prewarmDocumentFacts(document: TripDocument, places: Map<string,
 export function plannerProjection(document: TripDocument) {
   const core = document.core;
   const visitPlaceIds = new Set(core.visits.map((visit) => visit.placeId));
+  for (const pooled of core.unscheduledPlaces ?? []) visitPlaceIds.add(pooled.placeId);
   for (const day of core.days) {
     const anchor = document.dayDetails[day.id]?.anchor; const end = document.dayDetails[day.id]?.endAnchor;
     if (anchor) visitPlaceIds.add(anchor.id);
@@ -318,7 +319,7 @@ export function repairContext(document: TripDocument, changes: PlanChange[], fai
   if (!result.ok) return [];
   const candidate = result.document;
   const affected = new Set(failures.map(f => f.entityId));
-  const involvedDays = new Set(changes.flatMap(c => 'dayId' in c ? [c.dayId] : 'visitId' in c ?
+  const involvedDays = new Set(changes.flatMap(c => 'dayId' in c ? [c.dayId] : 'visitId' in c && typeof c.visitId === 'string' ?
     [document.core.visits.find(v => v.id === c.visitId)?.dayId ?? candidate.core.visits.find(v => v.id === c.visitId)?.dayId] : []));
   const timeZone = document.core.trip.timeZone;
   const clock = (value: string | number) => tripClock(typeof value === 'number' ? new Date(value).toISOString() : value, timeZone);
@@ -470,7 +471,7 @@ export function computeRemainingWalk(candidateDoc: TripDocument, baseDoc: TripDo
     if (change.kind === 'addVisit') {
       const idx = change.atIndex ?? Number.MAX_SAFE_INTEGER;
       indicesByDay.set(change.dayId, Math.min(indicesByDay.get(change.dayId) ?? Number.MAX_SAFE_INTEGER, idx));
-    } else if ('visitId' in change) {
+    } else if ('visitId' in change && typeof change.visitId === 'string') {
       const found = baseIndexOf(change.visitId);
       if (found) indicesByDay.set(found.dayId, Math.min(indicesByDay.get(found.dayId) ?? Number.MAX_SAFE_INTEGER, found.idx));
     } else if (change.kind === 'setAnchor') indicesByDay.set(change.dayId, 0);
@@ -711,7 +712,7 @@ export async function runPlanner(input: PlannerInput, options: PlannerOptions, f
     const touchedDays = new Set<string>();
     for (const change of nonRoute) {
       if ('dayId' in change) touchedDays.add(change.dayId);
-      if ('visitId' in change) {
+      if ('visitId' in change && typeof change.visitId === 'string') {
         const visit = input.document.core.visits.find(v => v.id === change.visitId);
         if (visit) touchedDays.add(visit.dayId);
       }

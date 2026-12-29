@@ -315,6 +315,28 @@ export function evaluateCommand(snapshotInput: TripSnapshot | null, commandInput
       removeTombstone(next, 'visit', command.visitId);
       break;
     }
+    case 'upsertUnscheduledPlace': {
+      const current = findItem(snapshot, 'unscheduled-place', command.unscheduledId) as UnscheduledPlace | undefined;
+      if (!expectEntityVersion('unscheduled-place', command.unscheduledId, command.expectedEntityVersion)) return rejected('CONFLICT');
+      if (!snapshot.places.some((entry) => entry.id === command.placeId)) return rejected('NOT_FOUND');
+      saveTarget('unscheduled-place', command.unscheduledId);
+      const entry: UnscheduledPlace = {
+        id: command.unscheduledId, tripId: next.trip.id, version: nextVersion(snapshot, 'unscheduled-place', command.unscheduledId),
+        creatorId: current?.creatorId ?? actorId, placeId: command.placeId, note: command.note,
+      };
+      replaceById(next.unscheduledPlaces, entry);
+      removeTombstone(next, 'unscheduled-place', command.unscheduledId);
+      break;
+    }
+    case 'deleteUnscheduledPlace': {
+      const current = findItem(snapshot, 'unscheduled-place', command.unscheduledId) as UnscheduledPlace | undefined;
+      if (!current) return rejected('NOT_FOUND');
+      if (current.version !== command.expectedEntityVersion) return rejected('CONFLICT');
+      saveTarget('unscheduled-place', current.id);
+      removeById(next.unscheduledPlaces, current.id);
+      next.tombstones.push({ kind: 'unscheduled-place', id: current.id, version: current.version + 1, creatorId: current.creatorId });
+      break;
+    }
     case 'upsertTripPreference': {
       if (!expectEntityVersion('trip-preference', command.preferenceId, command.expectedEntityVersion)) return rejected('CONFLICT');
       // One record per dimension keeps "the current preference" unambiguous.

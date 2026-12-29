@@ -41,6 +41,7 @@ import { ConnectionSessionPanel, TripMenuSyncGroup, type SyncStatusSummary } fro
 import { listGatewayAgentRuns, pullGatewayRunTrace } from './providers/trace';
 import { normalizeBrowserRunTrace, type BrowserTraceRecord } from './conversation/trace-format';
 import type { TraceSource } from './conversation/TracePanel';
+import { ChecklistsPanel, PrivateNotesSection, UnscheduledPoolSection } from './planning/WorkbenchCollections';
 import { searchPlaces as searchAmap, estimateRoute, NetworkError } from './providers/amap';
 import BookingDialog, { BookingLinks } from './booking/BookingDialog';
 import { Count, EditionCover, EditionPicker, EditionStage, RailPrint, useEdition, useReadingProgress, type Edition } from './editions/Edition';
@@ -567,24 +568,44 @@ export default function App() {
   const persist = useCallback(async (next: TripDocument, expectedRevision: number | null, operationId = opId()) => {
     if (!store) throw new Error('本地行程存储尚未就绪。');
     const saved = await store.save(next, { expectedRevision, opId: operationId } satisfies StoreOp);
+    currentTrip.current = saved;
     setDoc(saved); setTrips(items => [saved, ...items.filter(item => item.id !== saved.id)]); setLastOp(null); setFeedback('已保存在此设备'); setError('');
     return saved;
   }, [store]);
 
-  const saveEdits = useCallback(async (changes: PlanChange[]) => {
-      if (!doc || busy) throw new Error('行程正在更新，请稍后重试。');
+  const saveEditsFor = useCallback(async (baseDoc: TripDocument, changes: PlanChange[]) => {
+      if (busy) throw new Error('行程正在更新，请稍后重试。');
       if (!store) throw new Error('本地行程存储尚未就绪。');
       const operationId = opId();
-      const saved = await store.apply(doc.id, changes, { expectedRevision: doc.revision, opId: operationId });
+      const saved = await store.apply(baseDoc.id, changes, { expectedRevision: baseDoc.revision, opId: operationId });
+      currentTrip.current = saved;
       if (liveIsland && changes.some(change=>change.kind==='addVisit')) {
-        const created=saved.core.visits.find(v=>!doc.visitDetails[v.id] && v.dayId===currentDay?.id);
+        const created=saved.core.visits.find(v=>!baseDoc.visitDetails[v.id] && v.dayId===currentDay?.id);
         if (created) setFocusedStop(created.id);
       }
       setDoc(saved); setTrips(items => items.map(item => item.id === saved.id ? saved : item)); setProposal(null); setLastOp(operationId); setFeedback('已保存在此设备'); setError('');
       scheduleSyncPush(saved);
-  }, [doc, busy, store, liveIsland, currentDay?.id, scheduleSyncPush]);
-  const edit = async (changes: PlanChange[]) => {
-    try { await saveEdits(changes); } catch (e) { setError(errText(e)); }
+      return saved;
+  }, [busy, store, liveIsland, currentDay?.id, scheduleSyncPush]);
+
+  const saveEdits = useCallback(async (changes: PlanChange[]) => {
+    if (!doc || busy) throw new Error('行程正在更新，请稍后重试。');
+    const base = currentTrip.current?.id === doc.id ? currentTrip.current : doc;
+    await saveEditsFor(base, changes);
+  }, [doc, busy, saveEditsFor]);
+
+  const editQueue = useRef<Promise<boolean>>(Promise.resolve(true));
+  const edit = (changes: PlanChange[]): Promise<boolean> => {
+    const next = editQueue.current.then(async () => {
+      try {
+        const base = currentTrip.current;
+        if (!base) throw new Error('尚未打开行程。');
+        await saveEditsFor(base, changes);
+        return true;
+      } catch (e) { setError(errText(e)); return false; }
+    });
+    editQueue.current = next.catch(() => false);
+    return next;
   };
 
   const setProtection = async (visitId: string, locked: boolean, reason?: ProtectionReason) => {
@@ -593,6 +614,7 @@ export default function App() {
     try {
       const operationId = opId();
       const saved = await store.setProtection(doc.id, { kind: 'SET_STOP_PROTECTION', visitId, locked, reason }, { opId: operationId, expectedRevision: doc.revision });
+      currentTrip.current = saved;
       setDoc(saved); setTrips(await store.list()); setLastOp(operationId);
       setProposal(null); setTempUnlocks([]);
       setFeedback(locked ? '已保护' : '已解除'); setError('');
@@ -700,6 +722,7 @@ export default function App() {
     tactileSound.play('tap'); flashShift();
     try {
       const restored = await store.undo(doc.id, opId());
+      currentTrip.current = restored;
       setDoc(restored); setTrips(await store.list()); setLastOp(null); setFeedback('已撤销'); setProposal(null);
       scheduleSyncPush(restored);
     } catch (e) { setError(errText(e)); }
@@ -970,11 +993,22 @@ export default function App() {
     addPlace({ id: createId('user'), name, coordinate: null, address: null, adcode: null, provenance: 'USER', retrievedAt: null, expiresAt: null, applicableDate: null, estimated: true });
   };
 
+  const manualPoolCandidate = (name: string): PlaceCandidate => ({
+    id: createId('user'), name, coordinate: null, address: null, adcode: null,
+    provenance: 'USER', retrievedAt: null, expiresAt: null, applicableDate: null, estimated: true,
+  });
+  const addPlaceToPool = (place: PlaceCandidate) => {
+    void edit([{ kind: 'addUnscheduledPlace', place }]);
+    setPlaces([]); setSearchText(''); setManualPlace('');
+  };
+
   const download = (filename: string, contents: string, type: string) => {
     const url = URL.createObjectURL(new Blob([contents], { type })); const anchor = document.createElement('a'); anchor.href = url; anchor.download = filename; anchor.click(); URL.revokeObjectURL(url);
   };
   const exportJson = () => doc && download(`${doc.request.city || 'morrow'}-行程备份.json`, exportBackup(doc), 'application/json');
-  const exportMd = () => doc && download(`${doc.request.city || 'morrow'}-行程.md`, exportMarkdown(doc), 'text/markdown;charset=utf-8');
+  const [exportWithExtras, setExportWithExtras] = useState(false);
+  const exportMd = () => doc && download(`${doc.request.city || 'morrow'}-行程.md`,
+    exportMarkdown(doc, { includeSharedChecklist: exportWithExtras, includeUnscheduledPlaces: exportWithExtras }), 'text/markdown;charset=utf-8');
   const importJson = async (file: File) => {
     if (!store) return;
     setImportError('');
@@ -1304,6 +1338,10 @@ export default function App() {
                       <button type="button" className="booking-trigger" data-cursor="ticket" data-cursor-label={detail?.booking ? '预订详情' : '填回并锁定'} disabled={busy || tempUnlocks.length > 0} onClick={() => setBookingId(visit.id)}>
                         <Ticket />{detail?.booking ? '查看预订' : '已订？填回信息'}
                       </button>
+                      <button type="button" className="pool-trigger" disabled={locked || busy || routeBusy}
+                        title={locked ? '已保护活动不能暂移至待排池' : '移出当日安排并保留在待排地点池（可撤销）'}
+                        aria-label={locked ? `${place.name}已保护，不能暂移至待排池` : `将${place.name}暂移至待排池`}
+                        onClick={() => { tactileSound.play('tap'); void edit([{ kind: 'parkVisit', visitId: visit.id }]); }}>暂移待排</button>
                       <span className={`state-chip state-${visitState}`} title={sourceNote}>{visitStateLabel}</span>
                     </div>
                     {locked && <div className="visit-stub">
@@ -1331,16 +1369,35 @@ export default function App() {
                 <div className="result-place"><MapPin /><div><strong>{place.name}</strong><small>{place.address || '地址待核'}</small></div></div>
                 <div className="result-actions">
                   <Button type="button" variant="outline" size="sm" onClick={() => addPlace(place)} aria-label={`添加${place.name}到行程`}><Plus data-icon="inline-start" />加入</Button>
+                  <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => addPlaceToPool(place)} aria-label={`将${place.name}放入待排池`}>放入待排池</Button>
                   <Button type="button" variant="ghost" size="sm" onClick={() => chooseAnchor(place)} aria-label={`设${place.name}为出发地点`}>设为起点</Button>
                   <Button type="button" variant="ghost" size="sm" onClick={() => chooseAnchor(place, true)} aria-label={`设${place.name}为返回地点`}>设为返回</Button>
                 </div>
               </div>)}</div>}
               <div className="manual-add"><Input id="manual-place" aria-label="手动填写地点名称" value={manualPlace} onChange={(e) => setManualPlace(e.target.value)} placeholder="手动填写地点名称" /><Button type="button" variant="outline" onClick={addManualPlace} disabled={!manualPlace.trim()}><Plus data-icon="inline-start" />加入</Button></div>
+              <div className="manual-pool-row">
+                <Button type="button" variant="ghost" size="sm" disabled={!manualPlace.trim() || busy}
+                  aria-label="将手动填写地点放入待排池"
+                  onClick={() => { const name = manualPlace.trim(); if (name) addPlaceToPool(manualPoolCandidate(name)); }}>手动地点放入待排池</Button>
+              </div>
             </form>
 
             {(doc.request.hotel || currentDayDetails?.endAnchor) && <div className="anchor-row end-anchor">
               <span className="anchor-icon"><Flag /></span><span className="anchor-place"><small>当日返回</small><strong>{currentDayDetails?.endAnchor?.name || doc.request.hotel}</strong></span><span className="anchor-time">未定</span>
             </div>}
+
+            <div className="workbench-collections" aria-label="待排池、清单与私人笔记">
+              <UnscheduledPoolSection doc={doc} currentDayId={currentDay?.id} busy={busy || routeBusy}
+                onSchedule={(unscheduledId, targetDayId) => void edit([{ kind: 'schedulePlace', unscheduledId, dayId: targetDayId }])}
+                onRemove={unscheduledId => void edit([{ kind: 'removeUnscheduledPlace', unscheduledId }])} />
+              <ChecklistsPanel doc={doc} busy={busy || routeBusy}
+                onToggle={(scope, item, checked) => edit([{ kind: 'upsertChecklistItem', scope, itemId: item.id, category: item.category, label: item.label, checked }])}
+                onAdd={(scope, category, label) => void edit([{ kind: 'upsertChecklistItem', scope, category, label, checked: false }])}
+                onDelete={(scope, itemId) => void edit([{ kind: 'deleteChecklistItem', scope, itemId }])} />
+              <PrivateNotesSection doc={doc} busy={busy || routeBusy}
+                onSave={input => void edit([{ kind: 'upsertPrivateNote', ...(input.noteId ? { noteId: input.noteId } : {}), visitId: input.visitId, body: input.body }])}
+                onDelete={noteId => void edit([{ kind: 'deletePrivateNote', noteId }])} />
+            </div>
           </section>
 
           <aside className="workbench-side">
@@ -1405,6 +1462,9 @@ export default function App() {
         <footer className="workspace-footer">
           <span className="save-indicator" role="status"><HardDrive />{feedback || '行程保存在此设备'}</span>
           <div className="export-actions">
+            <label className="export-extras-label" title="在 Markdown 中包含待排地点与共享清单（不含私人笔记与私人清单）">
+              <input type="checkbox" checked={exportWithExtras} onChange={event => setExportWithExtras(event.target.checked)} />含待排与共享清单
+            </label>
             <Button variant="ghost" size="sm" onClick={exportMd}><Download data-icon="inline-start" />导出 Markdown</Button>
             <Button variant="ghost" size="sm" onClick={exportJson}><Download data-icon="inline-start" />备份 JSON</Button>
             <Button variant="ghost" size="sm" onClick={() => fileRef.current?.click()}><Upload data-icon="inline-start" />导入副本</Button>
