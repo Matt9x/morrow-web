@@ -263,9 +263,9 @@ test('sustained slow rendering allows manual recovery without losing the itinera
     const angles = await canvas.evaluate(async (surface, {x,y}) => {
       const node = surface.closest<HTMLElement>('.lake-world')!;
       const angles = new Set<string>();
-      // Software-GL CI runners may already be in adaptive 'compact' quality before the drag starts;
-      // sample at least 3 camera frames so angle movement is measured regardless of starting tier.
-      for (let i = 0; i < 40 && (i < 3 || node.dataset.quality !== 'compact'); i++) {
+      // Software-GL CI runners may already be degraded before the loop, and frames >=0.5s jump straight
+      // to 'basic' per lowerQuality(). Drive at least 3 camera samples, stopping at any economy tier.
+      for (let i = 0; i < 40 && (i < 3 || node.dataset.quality === 'full'); i++) {
         await new Promise(requestAnimationFrame);
         surface.dispatchEvent(new PointerEvent('pointermove', { pointerType: 'mouse', pointerId: 1, buttons: 1,
           bubbles: true, clientX: x + Math.sin(i * .13) * 120, clientY: y }));
@@ -279,7 +279,7 @@ test('sustained slow rendering allows manual recovery without losing the itinera
   } finally {
     await page.mouse.up();
   }
-  await expect(world).toHaveAttribute('data-quality','compact');
+  await expect(world).toHaveAttribute('data-quality',/^(compact|basic)$/);
   await world.getByRole('button', {name:/恢复完整画质/}).click();
   await expect(world).toHaveAttribute('data-quality','full');
   await expect(world).toHaveAttribute('data-route',route!);
