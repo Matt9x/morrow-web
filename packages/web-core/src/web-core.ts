@@ -29,6 +29,23 @@ function command(snapshot: TripSnapshot | null, actorId: string, payload: Record
 
 const blankDetails = () => ({ mustVisit: false, costMinor: null, internalWalkMeters: null, openingWindow: null });
 
+/**
+ * Shared wire-safe projection for any planning/route-estimate request leaving the browser:
+ * strips booking records, private notes, actor preferences, private checklist items,
+ * private revisions and private-scoped tombstones. Never mutates the caller's document.
+ */
+export function publicTripDocument(docInput: TripDocument): TripDocument {
+  const doc = structuredClone(docInput);
+  for (const details of Object.values(doc.visitDetails)) delete details.booking;
+  doc.core.privateNotes = [];
+  doc.core.privateChecklistItems = [];
+  doc.core.privateRevisions = [];
+  doc.core.actorPreferences = [];
+  const privateKinds = new Set(['private-note', 'actor-preference', 'private-checklist-item']);
+  doc.core.tombstones = doc.core.tombstones.filter(entry => !privateKinds.has(entry.kind));
+  return doc;
+}
+
 export function createTripDocument(input: TripRequest & Partial<TripLocale>, now = new Date().toISOString()): TripDocument {
   return initializeTrip(input, now);
 }
@@ -117,11 +134,15 @@ export function validatePlan(docInput: TripDocument, now = new Date().toISOStrin
       if (legWalk === null || legTransfers === null || legFareMissing) transitUnknown = true;
       else {
         walking += legWalk; transfers += legTransfers;
-        // AMap quotes CNY. Never silently add its fares to a foreign budget.
-        if (leg.fareMinor !== null && leg.provenance === 'AMAP' && currency !== DEFAULT_CURRENCY && leg.fareMinor > 0) budgetKnown = false;
-        else if (leg.fareMinor !== null) fare += leg.fareMinor * doc.request.people;
+        // Tolls per vehicle are not a full driving/taxi fare: never multiply drive fareMinor by passengers.
+        if (leg.mode !== 'drive' && leg.fareMinor !== null) {
+          // AMap quotes CNY. Never silently add its fares to a foreign budget.
+          if (leg.provenance === 'AMAP' && currency !== DEFAULT_CURRENCY && leg.fareMinor > 0) budgetKnown = false;
+          else fare += leg.fareMinor * doc.request.people;
+        }
       }
-      if (leg.fareMinor === null) fareUnknown = true;
+      // Any drive leg means total driving/taxi cost is unverified (tolls alone do not cover taxi/fuel).
+      if (leg.mode === 'drive' || leg.fareMinor === null) fareUnknown = true;
       if (leg.durationMinutes === null) transitUnknown = true; else routeMinutes += leg.durationMinutes;
     }
     for (const visit of visits) {

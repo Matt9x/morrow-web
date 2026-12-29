@@ -12,6 +12,8 @@ export type PlaceCandidate = FactProvenance & { id: string; name: string;
 export type RouteFact = FactProvenance & { fromPlaceId: string; toPlaceId: string; departureTime?: string;
   mode: 'walk' | 'transit' | 'drive' | 'unknown'; distanceMeters: number | null; durationMinutes: number | null;
   walkingMeters: number | null; transfers: number | null; fareMinor: number | null;
+  /** Driving tolls per vehicle only. Never a full taxi/fuel fare and never multiplied by passenger count. */
+  tollsMinor?: number | null;
   segments?: Array<{ mode: 'walk' | 'bus' | 'subway' | 'unknown'; name: string; distanceMeters: number | null; durationMinutes: number | null }> };
 
 export type TripRequest = { city: string; startDate: string; dayCount: number; people: number; hotel: string | null;

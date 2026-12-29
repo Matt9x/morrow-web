@@ -159,13 +159,48 @@ export type WeatherSummary = {
   rainExpected: boolean;
 };
 
+/** AMap weatherInfo officially takes a 6-digit district adcode, not a Chinese city name. */
+async function resolveWeatherAdcode(client: AmapClientConfig, cleanCity: string, signal: AbortSignal): Promise<{ adcode: string; label: string }> {
+  if (/^\d{6}$/.test(cleanCity)) return { adcode: cleanCity, label: cleanCity };
+  try {
+    const body = await requestAmap(client, '/v3/config/district', { keywords: cleanCity, subdistrict: 0 }, signal);
+    const districts = Array.isArray(body.districts) ? body.districts : [];
+    for (const item of districts) {
+      const entry = record(item);
+      const adcode = text(entry?.adcode, 20);
+      if (adcode && /^\d{6}$/.test(adcode)) return { adcode, label: text(entry?.name, 100) ?? cleanCity };
+    }
+  } catch (error) {
+    if (signal.aborted) throw signal.reason ?? error;
+    // Non-auth district lookup failures fall back to place/text below; auth/quota errors still surface if weather also fails.
+  }
+  const fallback = await requestAmap(client, '/v3/place/text', { keywords: cleanCity, city: cleanCity, offset: 5, page: 1, extensions: 'base' }, signal)
+    .catch(() => null);
+  const pois = fallback && Array.isArray(fallback.pois) ? fallback.pois : [];
+  for (const item of pois) {
+    const entry = record(item);
+    const adcode = text(entry?.adcode, 20);
+    if (adcode && /^\d{6}$/.test(adcode)) return { adcode, label: text(entry?.cityname, 100) ?? text(entry?.name, 100) ?? cleanCity };
+  }
+  throw new AmapError('INVALID_INPUT', { message: `未能解析“${cleanCity.slice(0, 30)}”的高德行政区代码 adcode。` });
+}
+
 export async function getWeather(client: AmapClientConfig, city: string, signal: AbortSignal): Promise<WeatherSummary> {
   const cleanCity = city.trim();
   if (!cleanCity || cleanCity.length > 100) throw new AmapError('INVALID_INPUT');
-  const body = await requestAmap(client, '/v3/weather/weatherInfo', { city: cleanCity, extensions: 'all' }, signal);
+  const { adcode, label } = await resolveWeatherAdcode(client, cleanCity, signal);
+  // extensions=all returns forecasts (not lives); extensions=base returns lives. Fetch both and tolerate partial success.
+  const [allResult, baseResult] = await Promise.allSettled([
+    requestAmap(client, '/v3/weather/weatherInfo', { city: adcode, extensions: 'all' }, signal),
+    requestAmap(client, '/v3/weather/weatherInfo', { city: adcode, extensions: 'base' }, signal),
+  ]);
+  signal.throwIfAborted();
+  if (allResult.status === 'rejected' && baseResult.status === 'rejected') throw allResult.reason;
+  const allBody = allResult.status === 'fulfilled' ? allResult.value : {};
+  const baseBody = baseResult.status === 'fulfilled' ? baseResult.value : {};
   const now = client.now?.() ?? Date.now();
   const retrievedAt = new Date(now).toISOString();
-  const rawForecasts = Array.isArray(body.forecasts) ? body.forecasts : [];
+  const rawForecasts = Array.isArray(allBody.forecasts) ? allBody.forecasts : Array.isArray(baseBody.forecasts) ? baseBody.forecasts : [];
   const forecasts: WeatherForecast[] = [];
   for (const raw of rawForecasts) {
     const entry = record(raw);
@@ -180,7 +215,7 @@ export async function getWeather(client: AmapClientConfig, city: string, signal:
       });
     }
   }
-  const liveList = Array.isArray(body.lives) ? body.lives : [];
+  const liveList = Array.isArray(baseBody.lives) ? baseBody.lives : Array.isArray(allBody.lives) ? allBody.lives : [];
   const liveRaw = record(liveList[0]);
   const live = liveRaw ? {
     weather: String(liveRaw.weather ?? ''), temperature: numberOrNull(liveRaw.temperature),
@@ -190,10 +225,17 @@ export async function getWeather(client: AmapClientConfig, city: string, signal:
   const rainWords = /雨|雪|雷|冰雹/;
   const rainExpected = forecasts.some(f => rainWords.test(f.dayWeather) || rainWords.test(f.nightWeather)) || Boolean(live && rainWords.test(live.weather));
   if (!forecasts.length && !live) {
-    const failure = classifyAmapFailure(body);
+    const firstBody = Object.keys(allBody).length ? allBody : baseBody;
+    const failure = classifyAmapFailure(firstBody);
     throw failure.code === 'MAP_UPSTREAM' ? new AmapError('MAP_BAD_RESPONSE') : failure;
   }
-  return { city: cleanCity, adcode: text((record(rawForecasts[0]) ?? liveRaw)?.adcode, 20), reportTime: text((record(rawForecasts[0]) ?? liveRaw)?.reporttime, 60), retrievedAt, forecasts: forecasts.slice(0, 8), live, rainExpected };
+  const forecastEntry = record(rawForecasts[0]);
+  const resolvedLabel = text(forecastEntry?.city, 100) ?? text(liveRaw?.city, 100) ?? label;
+  return {
+    city: resolvedLabel, adcode: text(forecastEntry?.adcode ?? liveRaw?.adcode, 20) ?? adcode,
+    reportTime: text(liveRaw?.reporttime ?? forecastEntry?.reporttime, 60),
+    retrievedAt, forecasts: forecasts.slice(0, 8), live, rainExpected,
+  };
 }
 
 export function parseOpeningWindow(hoursText?: string | null): { start: string; end: string } | null {
@@ -208,32 +250,42 @@ export function parseOpeningWindow(hoursText?: string | null): { start: string; 
 export type DerivedPlaceFacts = {
   costMinor: number | null;
   openingWindow: { start: string; end: string } | null;
-  internalWalkMeters: number;
+  /** Always null: AMap POI does not measure venue-internal walking distance. */
+  internalWalkMeters: null;
+  /** Reference-only category heuristic for trade-off discussion; NEVER written to visitDetails or used for FEASIBLE. */
+  estimatedInternalWalkMeters: number;
   internalWalkEstimated: true;
   indoorOutdoor: IndoorOutdoor;
   openingHoursText: string | null;
   assumptions: string[];
 };
 
-/** Deterministic projection from retrieved AMap POI fields. Cost and opening hours are never invented. */
+/**
+ * Deterministic projection from retrieved AMap POI fields.
+ * Only verified/source fields populate `costMinor` (AMap averageCostMinor) and `openingWindow` (parsed opentime).
+ * Venue-internal walk is not measured by AMap, so `internalWalkMeters` stays null (keeps plan DRAFT rather than fake FEASIBLE).
+ */
 export function derivePlaceFacts(place: PlaceCandidate): DerivedPlaceFacts {
   const category = place.category ?? '';
   const typecode = place.typecode ?? '';
   const label = `${place.name} ${category}`;
-  let internalWalkMeters = 800;
-  if (/^(05)|餐|茶室|咖啡|小吃/.test(typecode) || /茶室|咖啡|餐厅|饭店/.test(label)) internalWalkMeters = 200;
-  else if (/博物馆|展览馆|美术馆|商场|购物中心/.test(label) || /^(14|06)/.test(typecode)) internalWalkMeters = 800;
-  else if (/车站|火车站|机场|航站楼/.test(label) || /^15/.test(typecode)) internalWalkMeters = 400;
-  else if (/公园|景区|风景名胜|古镇|乐园/.test(label) || /^(11|10)/.test(typecode)) internalWalkMeters = 1500;
+  let estimatedWalk = 800;
+  if (/^(05)|餐|茶室|咖啡|小吃/.test(typecode) || /茶室|咖啡|餐厅|饭店/.test(label)) estimatedWalk = 200;
+  else if (/博物馆|展览馆|美术馆|商场|购物中心/.test(label) || /^(14|06)/.test(typecode)) estimatedWalk = 800;
+  else if (/车站|火车站|机场|航站楼/.test(label) || /^15/.test(typecode)) estimatedWalk = 400;
+  else if (/公园|景区|风景名胜|古镇|乐园/.test(label) || /^(11|10)/.test(typecode)) estimatedWalk = 1500;
   const openingWindow = parseOpeningWindow(place.openingHoursText);
-  const assumptions: string[] = [`场馆内部步行约 ${internalWalkMeters} 米（按 POI 类别估算，未经实地测量）`];
+  const assumptions: string[] = [
+    `场馆内部步行未经实地/高德核实，已核实字段 internalWalkMeters 保持 null（行程标为待核 DRAFT）；类别参考估计约 ${estimatedWalk} 米仅供取舍参考，不计入已核步行约束`,
+  ];
   if (place.averageCostMinor == null) assumptions.push('人均/门票费用未从高德取得，预算项保持待核');
-  if (!openingWindow) assumptions.push('高德未返回可解析的每日营业时段；仅可填写用户明确提供的时段');
+  if (!openingWindow) assumptions.push('高德未返回可解析的每日营业时段；openingWindow 保持 null（模型不可自填营业时间）');
   else if (place.openingHoursText && /闭馆|休息|节假日/.test(place.openingHoursText)) assumptions.push(`营业说明含特殊闭馆日，请核对出行日：${place.openingHoursText.slice(0, 120)}`);
   return {
     costMinor: place.averageCostMinor ?? null,
     openingWindow,
-    internalWalkMeters,
+    internalWalkMeters: null,
+    estimatedInternalWalkMeters: estimatedWalk,
     internalWalkEstimated: true,
     indoorOutdoor: place.indoorOutdoor ?? classifyIndoorOutdoor(place.category ?? null, place.typecode ?? null, place.name),
     openingHoursText: place.openingHoursText ?? null,

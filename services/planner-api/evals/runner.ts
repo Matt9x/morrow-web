@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { createTripDocument, type PlaceCandidate, type TripDocument } from '@morrow/web-core';
 import { runAgnesPlanner } from '../src/planner.ts';
 import type { ConversationMessage, PlannerInput } from '../src/planner-engine.ts';
-import { buildRepairDocument, cityTableBrief, createFrozenSandbox, repairFamilyBrief } from './sandbox.ts';
+import { buildRepairDocument, cityTableBrief, createFrozenSandbox, repairFamilyBrief, replacementFactsBrief } from './sandbox.ts';
 import { scoreRun, type CaseScore, type RunSnapshot } from './scorer.ts';
 
 export type ModelCredentials = { apiKey: string; baseURL: string; modelId: string };
@@ -200,9 +200,9 @@ export async function runAgentEvalSuite(options: EvalSuiteOptions = {}) {
     } else {
       const prompt = id === 'Q1' ? `${repairFamilyBrief()} 我们还没决定去哪，有人想看景，有人希望轻松。帮我们缩到两个值得商量的选项。`
         : id === 'Q2' ? `${repairFamilyBrief()} ${cityTableBrief()} 这三个地方都能去，我想看远山，另一位希望尽量少走。给我们两个方案，让我们知道要怎么选。`
-          : id === 'Q4' ? '下午下雨，户外公园换成一个室内活动吧，周六、今天之前的安排和返程都定了。告诉我改哪一项，以及几点到站。'
-            : id === 'Q5' ? '从现在开始最多还能走 600 米，尽量保留一个可以坐着休息的活动，晚点的车已经订好了。'
-              : '很想去远处特展，能加进去又按时上车吗？赶不上就告诉我原因，尽量给一个仍有展览的办法。';
+          : id === 'Q4' ? `${replacementFactsBrief()}\n下午下雨，户外公园换成一个室内活动吧，周六、今天之前的安排和返程都定了。告诉我改哪一项，以及几点到站。`
+            : id === 'Q5' ? `${replacementFactsBrief()}\n从现在开始最多还能走 600 米，尽量保留一个可以坐着休息的活动，晚点的车已经订好了。`
+              : `${replacementFactsBrief()}\n很想去远处特展，能加进去又按时上车吗？赶不上就告诉我原因，尽量给一个仍有展览的办法。`;
       const snapshot = await runTurn(prompt, id === 'Q1' || id === 'Q2' ? 'generate' : 'adjust', 'single', []);
       caseResults.push(scoreRun(id, CASE_TITLES[id]!, snapshot, sandbox, { prices }));
     }

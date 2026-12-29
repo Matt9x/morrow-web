@@ -5,5 +5,5 @@ export { amountText, currencyDefinition, currencyUnit, displayMoney, localInstan
 export { canRepairConflict, canRepairRouteGap, canRepairSubmission } from './repair-policy.ts';
 export { PROTECTION_REASONS, canonicalProtection, isLocked, readProtection, requiresDepartureSlot } from './protection.ts';
 export { TripRequestSchema, TripDocumentSchema, ProposalSchema, BackupSchema, ProtectionSchema, PlaceCandidateSchema, RouteFactSchema } from './schemas.ts';
-export { createTripDocument, validatePlan, applyChanges, applyProposal, reviewWithExceptions, protectedAnchorFindings, setStopProtection,
+export { createTripDocument, validatePlan, applyChanges, applyProposal, reviewWithExceptions, protectedAnchorFindings, publicTripDocument, setStopProtection,
   exportBackup, importBackup, exportMarkdown, createSampleTrip, restoreDocument, createId } from './web-core.ts';

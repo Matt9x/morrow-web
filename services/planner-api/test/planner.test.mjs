@@ -27,8 +27,9 @@ test('Agnes SDK loop executes fixture search and submits only the retrieved cand
   };
   const result = await runAgnesPlanner({ document: doc, prompt: '安排一天', mode: 'generate', places: new Map(), routes: new Map(), signal: new AbortController().signal,
     searchPlaces: async () => [place], estimateRoutes: async () => [] }, { apiKey: 'fixture-token', baseURL: 'https://model.fixture/v1', fetch: fetchFixture });
-  // A valid terminal submission ends the SDK loop immediately, without another paid model turn.
-  assert.equal(calls.length, 2);
+  // Route-missing UNKNOWN (no anchors/legs in doc) triggers one canRepairRouteGap REPAIR_ONCE pass (turn 3 returns text);
+  // the first DRAFT proposal is still returned and schema/route failures never consumed extra attempts.
+  assert.equal(calls.length, 3);
   const modelMessages = JSON.stringify(calls[0].messages);
   assert.doesNotMatch(modelMessages, /PRIVATE_ONLY_SENTINEL|PRIVATE_MEMBER_SENTINEL|privateNotes|privateRevisions|members/);
   const systemPrompt = calls[0].messages[0].content;

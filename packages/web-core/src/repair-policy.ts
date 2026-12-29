@@ -19,10 +19,11 @@ export function canRepairConflict(result: ValidationResult): boolean {
     violations.every(finding => repairable.has(finding.code));
 }
 
-/** Route-fact gaps are DRAFT/UNKNOWN; they still deserve an automatic lookup/repair pass. */
+/** Route-fact gaps are DRAFT/UNKNOWN; they still deserve an automatic lookup/repair pass
+ *  even when unrelated UNKNOWN findings (e.g. hotel cost or opening hours) coexist. */
 export function canRepairRouteGap(result: ValidationResult): boolean {
-  return !result.findings.some(finding => finding.severity === 'FAIL') && result.findings.length > 0 &&
-    result.findings.every(finding => finding.severity === 'UNKNOWN' && repairableRouteUnknown.has(finding.code));
+  return !result.findings.some(finding => finding.severity === 'FAIL') &&
+    result.findings.some(finding => finding.severity === 'UNKNOWN' && repairableRouteUnknown.has(finding.code));
 }
 
 export function canRepairSubmission(result: ValidationResult): boolean {

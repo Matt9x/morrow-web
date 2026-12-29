@@ -27,8 +27,8 @@ export function projectForActor(stored: StoredTrip, actorOverride?: string): Tri
   return TripDocumentSchema.parse({ ...doc, core, visitDetails }) as TripDocument;
 }
 
-export function canEdit(stored: StoredTrip): boolean {
-  const member = stored.document.core.trip.members.find(m => m.actorId === stored.actorId && m.active);
+export function canEdit(stored: StoredTrip, actorId: string = stored.actorId): boolean {
+  const member = stored.document.core.trip.members.find(m => m.actorId === actorId && m.active);
   return member?.role === 'owner' || member?.role === 'editor';
 }
 
@@ -66,10 +66,25 @@ export function mergePrivateFields(storedDoc: TripDocument, incomingDoc: TripDoc
     tombstones: [...tombstones.values()],
   };
   const visitDetails: TripDocument['visitDetails'] = { ...incomingDoc.visitDetails };
-  for (const [visitId, details] of Object.entries(storedDoc.visitDetails)) {
-    if (details.booking && visitDetails[visitId] && !visitDetails[visitId]!.booking) {
-      visitDetails[visitId] = { ...visitDetails[visitId]!, booking: structuredClone(details.booking) };
+  const isCreator = domainActorId === storedDoc.core.trip.creatorId;
+  if (!isCreator) {
+    // Booking is creator-private and omitted from peer projections:
+    // - Non-creators can NEVER add or overwrite booking fields.
+    // - Omitting booking (as a peer view does) must never delete creator bookings either.
+    for (const [visitId, details] of Object.entries(visitDetails)) {
+      if (!details || !('booking' in details)) continue;
+      const { booking: _ignoredForged, ...rest } = details;
+      visitDetails[visitId] = rest;
+    }
+    for (const [visitId, details] of Object.entries(storedDoc.visitDetails)) {
+      if (!details.booking) continue;
+      const base = visitDetails[visitId] ?? {
+        mustVisit: details.mustVisit, costMinor: details.costMinor,
+        internalWalkMeters: details.internalWalkMeters, openingWindow: details.openingWindow,
+      };
+      visitDetails[visitId] = { ...base, booking: structuredClone(details.booking) };
     }
   }
+  // Creator is authoritative for booking records, including intentional deletions (never force-restored).
   return TripDocumentSchema.parse({ ...incomingDoc, core, visitDetails }) as TripDocument;
 }

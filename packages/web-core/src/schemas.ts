@@ -32,6 +32,7 @@ export const RouteFactSchema = z.object({ fromPlaceId: nonempty, toPlaceId: none
   departureTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
   distanceMeters: z.number().int().nonnegative().nullable(), durationMinutes: z.number().int().nonnegative().nullable(),
   walkingMeters: z.number().int().nonnegative().nullable(), transfers: z.number().int().nonnegative().nullable(), fareMinor: money,
+  tollsMinor: money.optional(),
   segments: z.array(z.object({ mode: z.enum(['walk', 'bus', 'subway', 'unknown']), name: nonempty,
     distanceMeters: z.number().int().nonnegative().nullable(), durationMinutes: z.number().int().nonnegative().nullable() }).strict()).optional(),
   ...fact.shape }).strict();

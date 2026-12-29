@@ -40,6 +40,16 @@ export function validatePreview(doc: TripDocument, proposal: PlanProposal): Plan
   return { ...proposal, validation };
 }
 
+export function selectAlternativeProposal(doc: TripDocument, current: PlanProposal | null, alternatives: readonly PlanProposal[], alt: PlanProposal): {
+  proposal: PlanProposal; alternatives: PlanProposal[];
+} {
+  const proposal = validatePreview(doc, alt);
+  const nextAlternatives = current && current.id !== alt.id
+    ? [current, ...alternatives.filter(item => item.id !== alt.id)].slice(0, 3)
+    : alternatives.filter(item => item.id !== alt.id);
+  return { proposal, alternatives: nextAlternatives };
+}
+
 export function offlinePlan(doc: TripDocument, day: Day, prompt: string) {
   const { visits, flexible, afternoon, replaceable } = targets(doc, day);
   const suggestions: PlanChange[] = [];

@@ -12,11 +12,13 @@ import {
 import { evaluateCommand, type ManualCommand, type StoredOperation } from '@morrow/domain';
 import { STAGE_ORDER, StreamValidator, stageRank, type ChoicesCard, type PlanCard, type PlanningStage, type SourceItem, type StreamEvent } from '@morrow/protocol';
 import {
-  applyChanges, TripDocumentSchema, type PlaceCandidate, type PlanProposal, type RouteFact,
+  applyChanges, publicTripDocument, TripDocumentSchema, type PlaceCandidate, type PlanProposal, type RouteFact,
   type TripDocument, type ValidationResult,
 } from '@morrow/web-core';
 import { z } from 'zod';
 import { departureTimeSchema, factKey, queryKey, transitDeparture } from './route-query.ts';
+import { createSemaphore } from './route-utils.ts';
+import type { StoredTrip } from './storage.ts';
 import { runAgnesPlanner, type PlannerInput, type PlannerResult, type PlannerStream } from './planner.ts';
 import { prewarmDocumentFacts, type Clarification, type ConversationMessage } from './planner-engine.ts';
 import { PlannerStorage } from './storage.ts';
@@ -44,6 +46,8 @@ export type ApiConfig = {
   storagePath?: string | null; traceDir?: string; sseHeartbeatMs?: number;
   sessionAttemptLimit?: number; sessionAttemptWindowMs?: number;
   modelInputPricePerMillion?: number; modelOutputPricePerMillion?: number; modelCostCurrency?: string;
+  /** Set only inside single-container reverse/port-forward setups (e.g. docker compose 127.0.0.1 mapping). */
+  trustContainerProxy?: boolean;
 };
 export type RunEvent = StreamEvent;
 
@@ -80,6 +84,7 @@ export function loadConfig(overrides: ApiConfig = {}, env: NodeJS.ProcessEnv = p
     instanceCode: env.INSTANCE_CODE,
     allowedHosts: env.ALLOWED_HOSTS?.split(',').map((s) => s.trim()).filter(Boolean),
     allowLan: env.ALLOW_LAN === 'true',
+    trustContainerProxy: env.TRUST_CONTAINER_PROXY === 'true',
     production: env.NODE_ENV === 'production',
     port: Number(env.PORT ?? 4174),
     host: env.HOST ?? (env.ALLOW_LAN === 'true' ? '0.0.0.0' : '127.0.0.1'),
@@ -135,6 +140,18 @@ function isLoopbackAddress(address: string): boolean {
   const clean = address.replace(/^::ffff:/, '');
   return clean === '127.0.0.1' || clean === '::1';
 }
+function isPrivateAddress(address: string): boolean {
+  const clean = address.replace(/^::ffff:/, '').toLowerCase();
+  if (isIP(clean) === 4) {
+    const octets = clean.split('.').map(Number);
+    return octets[0] === 10 || (octets[0] === 172 && octets[1]! >= 16 && octets[1]! <= 31) ||
+      (octets[0] === 192 && octets[1] === 168) || (octets[0] === 169 && octets[1] === 254);
+  }
+  return isIP(clean) === 6 && (clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd'));
+}
+const defaultSessionActorId = (ownerScope: string) => `actor_${digest(ownerScope).slice(0, 20)}`;
+const ACTOR_ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
+
 function isLocalHost(host: string) {
   const value = host.toLowerCase().replace(/:\d+$/, '');
   return value === 'localhost' || value === '127.0.0.1' || value === '[::1]';
@@ -219,7 +236,9 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
   const app = Fastify({ logger: loggerOptions, bodyLimit: maxBodyBytes, trustProxy: false, requestIdHeader: 'x-request-id' });
   const sessions = new Map<string, Session>();
   const runs = new Map<string, { owner: string; controller: AbortController }>();
-  const mapPool: { inFlight: number; waiters: Array<() => void> } = { inFlight: 0, waiters: [] };
+  const mapSemaphore = createSemaphore(3);
+  const dirtySessions = new Set<Session>();
+  let sessionFlushTimer: ReturnType<typeof setTimeout> | null = null;
   const loginFailures = new Map<string, { count: number; windowStart: number }>();
   const mapFetch = deps.mapFetch ?? ((input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init));
   const storage = new PlannerStorage(cfg.storagePath ?? ':memory:');
@@ -296,6 +315,7 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
   const detailTransport = deps.getPlaceDetails ?? defaultDetail;
 
   function persistSession(session: Session) {
+    dirtySessions.delete(session);
     try {
       storage.saveSession({
         id: session.id, csrf: session.csrf, ownerScope: session.ownerScope, actorId: session.actorId,
@@ -304,27 +324,29 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
       });
     } catch (error) { app.log.warn({ err: logError(error, secrets) }, 'failed to persist session'); }
   }
+  function flushDirtySessions() {
+    if (!dirtySessions.size) return;
+    for (const session of [...dirtySessions]) persistSession(session);
+  }
+  function scheduleSessionPersist(session: Session) {
+    dirtySessions.add(session);
+    if (!sessionFlushTimer) {
+      sessionFlushTimer = setTimeout(() => { sessionFlushTimer = null; flushDirtySessions(); }, 500);
+      sessionFlushTimer.unref?.();
+    }
+  }
 
   async function withMapSlot<T>(session: Session, signal: AbortSignal, action: () => Promise<T>): Promise<T> {
-    while (mapPool.inFlight >= 3) {
-      if (signal.aborted) throw signal.reason ?? new Error('ABORTED');
-      await new Promise<void>((resolve, reject) => {
-        const wake = () => { signal.removeEventListener('abort', abort); resolve(); };
-        const abort = () => { const index = mapPool.waiters.indexOf(wake); if (index >= 0) mapPool.waiters.splice(index, 1); reject(signal.reason ?? new Error('ABORTED')); };
-        mapPool.waiters.push(wake);
-        signal.addEventListener('abort', abort, { once: true });
-      });
-    }
-    if (signal.aborted) throw signal.reason ?? new Error('ABORTED');
-    mapPool.inFlight++;
-    try {
-      if (session.mapCalls >= mapLimit) throw new Error('MAP_SESSION_LIMIT');
-      session.mapCalls++;
-      return await action();
-    } finally {
-      mapPool.inFlight--; mapPool.waiters.shift()?.();
-      persistSession(session);
-    }
+    return mapSemaphore.run(signal, async () => {
+      try {
+        if (session.mapCalls >= mapLimit) throw new Error('MAP_SESSION_LIMIT');
+        session.mapCalls++;
+        return await action();
+      } finally {
+        // Debounced batch write instead of rewriting the whole SQLite session after every upstream request.
+        scheduleSessionPersist(session);
+      }
+    });
   }
 
   app.addHook('onRequest', async (req, reply) => {
@@ -345,8 +367,12 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
   app.addHook('preClose', async () => {
     closing = true;
     for (const run of runs.values()) run.controller.abort(new Error('server-shutdown'));
+    if (sessionFlushTimer) { clearTimeout(sessionFlushTimer); sessionFlushTimer = null; }
+    flushDirtySessions();
   });
   app.addHook('onClose', async () => {
+    if (sessionFlushTimer) { clearTimeout(sessionFlushTimer); sessionFlushTimer = null; }
+    flushDirtySessions();
     runs.clear();
     storage.close();
   });
@@ -368,7 +394,15 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
     const cookies = parseCookies(String(req.headers.cookie ?? ''));
     const suppliedCode = typeof req.body?.code === 'string' && req.body.code ? req.body.code : undefined;
     const validSharedCode = Boolean(suppliedCode && cfg.instanceCode && safeEqual(suppliedCode, cfg.instanceCode));
-    const localRequest = isLocalHost(host) && isLoopbackAddress(String(req.ip ?? ''));
+    if (req.body?.actorId !== undefined && (typeof req.body.actorId !== 'string' || !ACTOR_ID_PATTERN.test(req.body.actorId))) {
+      return errorReply(reply, 400, 'INVALID_ACTOR_ID', 'actorId must be 1-80 alphanumeric, dash or underscore characters.');
+    }
+    const requestedActorId = typeof req.body?.actorId === 'string' ? req.body.actorId : undefined;
+    const remoteIp = String(req.ip ?? '');
+    // Bridge-gateway peer IP (e.g. 172.17.0.1) counts as local ONLY when explicitly enabled by compose
+    // (TRUST_CONTAINER_PROXY=true) AND the server is not exposed in LAN mode (ALLOW_LAN=false) AND Host is loopback.
+    const bridgeTrustedLocal = cfg.trustContainerProxy === true && cfg.allowLan !== true && isPrivateAddress(remoteIp);
+    const localRequest = isLocalHost(host) && (isLoopbackAddress(remoteIp) || bridgeTrustedLocal);
     const limit = Math.max(2, Math.floor(cfg.sessionAttemptLimit ?? 8));
     const windowMs = cfg.sessionAttemptWindowMs ?? 600_000;
     const bucket = loginFailures.get(ip);
@@ -406,14 +440,14 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
     const ownerScope = cfg.instanceCode ? `instance:${digest(cfg.instanceCode)}` : `owner:${digest(ownerPart)}`;
     const id = digest(rawCookieValue); const timestamp = now();
     const session: Session = {
-      id, csrf, ownerScope, actorId: `actor_${digest(ownerScope).slice(0, 20)}`, createdAt: timestamp, expiresAt: timestamp + sessionTtlMs,
+      id, csrf, ownerScope, actorId: requestedActorId ?? defaultSessionActorId(ownerScope), createdAt: timestamp, expiresAt: timestamp + sessionTtlMs,
       places: new Map(), routes: new Map(), cache: new Map(), proxyWindowAt: timestamp, proxyRequests: 0, mapCalls: 0,
     };
     sessions.set(id, session);
     persistSession(session);
     reply.header('set-cookie', sessionCookie(rawCookieValue, cfg.production === true));
     reply.header('cache-control', 'no-store');
-    return { csrfToken: csrf };
+    return { csrfToken: csrf, actorId: session.actorId };
   });
 
   function loadSessionById(id: string): Session | undefined {
@@ -515,7 +549,7 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
     if (body?.document !== undefined) {
       const parsedDoc = TripDocumentSchema.safeParse(body.document);
       if (!parsedDoc.success) return errorReply(reply, 400, 'INVALID_DOCUMENT', 'The itinerary document is invalid.');
-      prewarmDocumentFacts(parsedDoc.data as TripDocument, auth.session.places, auth.session.routes, factKey);
+      prewarmDocumentFacts(publicTripDocument(parsedDoc.data as TripDocument), auth.session.places, auth.session.routes, factKey);
     }
     const from = auth.session.places.get(body?.from?.id); const to = auth.session.places.get(body?.to?.id);
     if (!from || !to) return errorReply(reply, 400, 'UNKNOWN_PLACE', 'Select places from the current search results or pass the itinerary document for cold-start prewarm.');
@@ -587,12 +621,28 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
     let finalErrorCode: string | null = null;
     let lastUsageRaw: unknown;
 
-    const canWrite = () => !closing && !controller.signal.aborted && !reply.raw.destroyed && !reply.raw.writableEnded && !terminalSent;
+    // Liveness for normal progress events; socketOpen for terminal frames (cancel/shutdown must still terminate stream).
+    const socketOpen = () => !reply.raw.destroyed && !reply.raw.writableEnded && !terminalSent;
+    const canWrite = () => !closing && !controller.signal.aborted && socketOpen();
     const emit = (event: StreamEvent) => {
       if (!canWrite()) return;
       validator.accept(event);
       reply.raw.write(`data: ${JSON.stringify(event)}\n\n`);
       if (event.type === 'done' || event.type === 'error') terminalSent = true;
+    };
+    const emitTerminal = (event: StreamEvent, allowAfterAbort = false): boolean => {
+      if (event.type !== 'done' && event.type !== 'error') throw new Error('emitTerminal requires a terminal event');
+      if (!(allowAfterAbort ? socketOpen() : canWrite())) return false;
+      try {
+        validator.accept(event);
+        reply.raw.write(`data: ${JSON.stringify(event)}\n\n`);
+        terminalSent = true;
+        validator.finish();
+        return true;
+      } catch (err) {
+        req.log.warn({ runId, err: logError(err, secrets) }, 'failed to finalize SSE stream');
+        return false;
+      }
     };
     const emitStage = (stage: PlanningStage, extra: { status?: string; message?: string } = {}) => {
       const rank = stageRank(stage);
@@ -725,12 +775,10 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
         },
       };
 
-      // Bounded concurrency shared by parallel model tool calls inside a run.
-      let inFlight = 0; const waiters: Array<() => void> = [];
+      // Bounded concurrency shared by parallel model tool calls inside a run; queued calls reject promptly on run abort.
+      const runMapSemaphore = createSemaphore(3);
       async function limitedMapRun<T>(operation: () => Promise<T>): Promise<T> {
-        if (inFlight >= 3) await new Promise<void>((resolve) => waiters.push(resolve));
-        inFlight++;
-        try { return await operation(); } finally { inFlight--; waiters.shift()?.(); }
+        return runMapSemaphore.run(controller.signal, operation);
       }
 
       let modelStageMovedToGenerating = false;
@@ -808,7 +856,7 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
         const summaryMessage = (typeof (result as PlannerResult).reply === 'string' && (result as PlannerResult).reply.trim())
           ? (result as PlannerResult).reply.trim() : proposalWithValidation.summary;
         persistConversationTurn(storage, auth.session.ownerScope, conversationId, prompt, summaryMessage, now());
-        emit({ type: 'done', reason: 'completed', runId, outcome: 'proposal_ready' });
+        emitTerminal({ type: 'done', reason: 'completed', runId, outcome: 'proposal_ready' });
       } else {
         emit({ type: 'validation', result: toProtocolValidation(validation), details: validation, runId });
         const findings = Array.isArray(validation?.findings) ? validation.findings : [];
@@ -826,31 +874,26 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
         persistConversationTurn(storage, auth.session.ownerScope, conversationId, prompt, assistantText, now());
         const tokens = toTokenUsage(result.usage);
         if (tokens) emit({ type: 'usage', usage: tokens, runId });
-        emit({ type: 'done', reason: 'completed', runId, outcome: nextStatus, message: doneMessage });
+        emitTerminal({ type: 'done', reason: 'completed', runId, outcome: nextStatus, message: doneMessage });
       }
-      validator.finish();
     } catch (error) {
       const abortReason = controller.signal.reason instanceof Error ? controller.signal.reason.message : '';
       if (abortReason === 'user-cancelled' || abortReason === 'server-shutdown') {
         outcome = 'cancelled';
-        if (!reply.raw.destroyed && !reply.raw.writableEnded && !terminalSent) {
-          try { emit({ type: 'done', reason: 'manual', runId, outcome: 'cancelled' }); validator.finish(); } catch { /* socket closing */ }
-        }
+        // allowAfterAbort: controller.signal.aborted (and closing on shutdown) is true, but socket is still writable.
+        emitTerminal({ type: 'done', reason: 'manual', runId, outcome: 'cancelled', message: '已停止本次规划。' }, true);
       } else if (!controller.signal.aborted || abortReason === 'deadline') {
         const classified = classifyPlannerError(error);
         finalErrorCode = classified.errorCode;
         outcome = 'incomplete';
         req.log.warn({ runId, err: logError(error, secrets), errorCode: classified.errorCode }, 'planning run failed');
         persistConversationTurn(storage, auth.session.ownerScope, conversationId, prompt, classified.message, now());
-        if (!reply.raw.destroyed && !reply.raw.writableEnded && !terminalSent) {
-          try {
-            emit({ type: 'error', code: classified.stopReason, runId, errorCode: classified.errorCode, message: classified.message });
-            validator.finish();
-          } catch { /* socket closing */ }
-        }
+        emitTerminal({ type: 'error', code: classified.stopReason, runId, errorCode: classified.errorCode, message: classified.message });
       }
     } finally {
       clearInterval(heartbeat);
+      if (sessionFlushTimer) { clearTimeout(sessionFlushTimer); sessionFlushTimer = null; }
+      try { persistSession(auth.session); flushDirtySessions(); } catch { /* best-effort flush */ }
       // Always persist trace (even on cancellation/timeout) for debugging; guard socket-only state.
       try { persistTrace(lastUsageRaw); } catch (error) { req.log.warn({ err: logError(error, secrets) }, 'trace persistence failed'); }
       if (!reply.raw.destroyed && !reply.raw.writableEnded) reply.raw.end();
@@ -879,11 +922,31 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
 
   // ---------- Cross-device trip & conversation sync (SQLite + domain CAS + private view isolation) ----------
 
+  /**
+   * Resolve the caller's domain actor for a stored trip from auth.session.actorId (never stored.actorId):
+   * - If session.actorId is an active member, use it directly.
+   * - Unbound default-scope sessions (same ownerScope household/browser principal) bind once to trip creator
+   *   and persist that binding onto session.actorId.
+   * - Sessions explicitly bound to a non-member identity get null (403), never a silent fallback to creator.
+   */
+  function resolveCallerActor(stored: StoredTrip, session: Session): string | null {
+    const isActiveMember = (id: string) => stored.document.core.trip.members.some(m => m.actorId === id && m.active);
+    if (isActiveMember(session.actorId)) return session.actorId;
+    if (session.actorId === defaultSessionActorId(session.ownerScope)) {
+      session.actorId = stored.document.core.trip.creatorId;
+      persistSession(session);
+      return session.actorId;
+    }
+    return null;
+  }
+
   app.get('/api/sync/trips', async (req: any, reply) => {
     const auth = authorize(req, reply, false); if (!auth) return;
     const documents: TripDocument[] = [];
     for (const stored of storage.listTrips(auth.session.ownerScope)) {
-      try { documents.push(projectForActor(stored)); } catch { /* skip unreadable/non-member */ }
+      const actorId = resolveCallerActor(stored, auth.session);
+      if (!actorId) continue;
+      try { documents.push(projectForActor(stored, actorId)); } catch { /* skip unreadable/non-member */ }
     }
     return { trips: documents };
   });
@@ -892,7 +955,9 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
     const auth = authorize(req, reply, false); if (!auth) return;
     const stored = storage.getTrip(auth.session.ownerScope, String(req.params.id));
     if (!stored) return errorReply(reply, 404, 'TRIP_NOT_FOUND', 'Trip not found.');
-    try { return { document: projectForActor(stored), revision: stored.revision, planningVersion: stored.planningVersion }; }
+    const actorId = resolveCallerActor(stored, auth.session);
+    if (!actorId) return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Not a member of this trip.');
+    try { return { document: projectForActor(stored, actorId), revision: stored.revision, planningVersion: stored.planningVersion }; }
     catch { return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Not a member of this trip.'); }
   });
 
@@ -908,23 +973,31 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
 
     let documentToSave = incoming;
     let ledger: StoredOperation[] = [];
-    let actorId = incoming.core.trip.creatorId;
+    let actorId: string | null;
     if (existing) {
-      if (!canEdit(existing)) return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Only owners and editors can update a shared trip.');
-      try { documentToSave = mergePrivateFields(existing.document, incoming, existing.actorId); }
+      actorId = resolveCallerActor(existing, auth.session);
+      if (!actorId || !canEdit(existing, actorId)) return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Only owners and editors can update a shared trip.');
+      if (incoming.core.trip.creatorId !== existing.document.core.trip.creatorId)
+        return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Trip creatorId cannot be changed.');
+      try { documentToSave = mergePrivateFields(existing.document, incoming, actorId); }
       catch { return errorReply(reply, 400, 'INVALID_DOCUMENT', 'Merged trip document is invalid.'); }
-      ledger = existing.ledger; actorId = existing.actorId;
+      ledger = existing.ledger;
     } else {
+      actorId = resolveCallerActor({ tripId: incoming.id, ownerScope: auth.session.ownerScope, actorId: '', document: incoming, ledger: [], revision: 0, planningVersion: incoming.core.trip.planningVersion, updatedAt: now() }, auth.session);
+      if (!actorId) return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Session actor is not the trip creator.');
       const creatorMember = incoming.core.trip.members.find(m => m.actorId === actorId && m.active);
-      if (!creatorMember || creatorMember.role !== 'owner') return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Creator must be an active owner.');
+      if (incoming.core.trip.creatorId !== actorId || !creatorMember || creatorMember.role !== 'owner')
+        return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Only the creator (an active owner) can initially upload a trip.');
+      try { documentToSave = mergePrivateFields(incoming, incoming, actorId); }
+      catch { return errorReply(reply, 400, 'INVALID_DOCUMENT', 'Trip document is invalid.'); }
     }
     const nextDoc: TripDocument = { ...documentToSave, updatedAt: new Date(now()).toISOString() };
     const stored = storage.saveTrip({
-      tripId: incoming.id, ownerScope: auth.session.ownerScope, actorId, document: nextDoc, ledger,
+      tripId: incoming.id, ownerScope: auth.session.ownerScope, actorId: existing?.actorId ?? actorId, document: nextDoc, ledger,
       revision: existing?.revision ?? 0, planningVersion: nextDoc.core.trip.planningVersion, updatedAt: now(),
     }, expectedRevision, expectedPlanningVersion);
     if (!stored.ok) return errorReply(reply, 409, 'STALE_REVISION', 'Trip changed on another device; pull and retry.', { currentRevision: stored.currentRevision });
-    return { document: projectForActor(stored.trip), revision: stored.trip.revision, planningVersion: stored.trip.planningVersion };
+    return { document: projectForActor(stored.trip, auth.session.actorId), revision: stored.trip.revision, planningVersion: stored.trip.planningVersion };
   });
 
   app.post('/api/sync/trips/:id/commands', async (req: any, reply) => {
@@ -933,13 +1006,15 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
     if (!stored) return errorReply(reply, 404, 'TRIP_NOT_FOUND', 'Trip not found.');
     if (!req.body?.command || typeof req.body.command !== 'object') return errorReply(reply, 400, 'INVALID_COMMAND', 'Provide a domain command.');
 
-    const result = evaluateCommand(stored.document.core, req.body.command as ManualCommand, domainContext(stored.document, stored.ledger, stored.actorId));
+    const actorId = resolveCallerActor(stored, auth.session);
+    if (!actorId) return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Not a member of this trip.');
+    const result = evaluateCommand(stored.document.core, req.body.command as ManualCommand, domainContext(stored.document, stored.ledger, actorId));
     if (result.status === 'REJECTED') {
       const status = result.code === 'NOT_AUTHORIZED' ? 403 : result.code === 'INVALID_INPUT' || result.code === 'CURRENCY_UNKNOWN' ? 400 : 409;
       return errorReply(reply, status, result.code, `Domain command rejected: ${result.code}`, { domainCode: result.code, currentRevision: stored.revision });
     }
     if (result.status === 'REPLAY') {
-      return { document: projectForActor(stored), receipt: result.receipt, replayed: true, revision: stored.revision, planningVersion: stored.planningVersion };
+      return { document: projectForActor(stored, actorId), receipt: result.receipt, replayed: true, revision: stored.revision, planningVersion: stored.planningVersion };
     }
     const dayDetails = { ...stored.document.dayDetails };
     for (const day of result.next.days) if (!dayDetails[day.id]) dayDetails[day.id] = { anchor: null, endAnchor: null, legs: [] };
@@ -953,7 +1028,7 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
     }, stored.revision, stored.planningVersion);
     if (!saved.ok) return errorReply(reply, 409, 'CONFLICT', 'Concurrent update; retry with fresh state.', { currentRevision: saved.currentRevision });
     return {
-      document: projectForActor(saved.trip), receipt: result.pendingOperation.receipt, replayed: false,
+      document: projectForActor(saved.trip, actorId), receipt: result.pendingOperation.receipt, replayed: false,
       revision: saved.trip.revision, planningVersion: saved.trip.planningVersion,
     };
   });
@@ -984,7 +1059,7 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
     if (!session || session.expiresAt < now()) return errorReply(reply, 401, 'SESSION_REQUIRED', 'Open a local session first.');
     const path = String(req.params['*'] ?? '').replace(/^\/+/, '');
     const allowed = new Set(['v3/place/text', 'v3/place/around', 'v3/place/detail', 'v3/geocode/geo', 'v3/geocode/regeo',
-      'v3/weather/weatherInfo', 'v5/direction/walking', 'v5/direction/transit/integrated', 'v5/direction/driving']);
+      'v3/config/district', 'v3/weather/weatherInfo', 'v5/direction/walking', 'v5/direction/transit/integrated', 'v5/direction/driving']);
     if (!allowed.has(path)) return errorReply(reply, 404, 'MAP_PATH_NOT_ALLOWED', 'This map path is not available.');
     try {
       const url = new URL(`https://restapi.amap.com/${path}`);

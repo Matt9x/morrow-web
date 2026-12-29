@@ -92,12 +92,13 @@ export async function planInBrowser(config: Connections, doc: TripDocument, prom
   const mapCap = doc.core.visits.length ? 40 : 80;
   async function lookup<T>(request: () => Promise<T>): Promise<T> {
     if (++mapCalls > mapCap) { failure = new Error('REQUEST_CAP'); throw failure; }
-    try { return await request(); }
+    try { const value = await request(); failure = undefined; return value; }
     catch (error) { failure = error as Error; throw error; }
   }
   try {
     const result = await runPlanner({
       document: doc, mode: doc.core.visits.length ? 'adjust' : 'generate', places, routes, signal,
+      hasMapProvider: hasMap(config),
       history: options.history,
       prompt: prompt + (hasMap(config) ? '' : '\n没有地图连接，只调整已有活动，不编造新地点。'),
       onStatus: (_, message) => onStatus(message),
@@ -113,9 +114,23 @@ export async function planInBrowser(config: Connections, doc: TripDocument, prom
         return lookup(() => fetchWeather(config.amapKey, city, signal));
       },
     }, { apiKey: config.apiKey, baseURL: config.baseURL, modelId: config.model, maxRetries: 2,
-      fetch: async (_, init) => {
-        try { return await modelFetch(config, init ?? {}, signal); }
-        catch (error) { failure = error as Error; throw error; }
+      fetch: async (input, init) => {
+        // Return raw Response objects (including 429/5xx) so AI SDK maxRetries retries HTTP status codes
+        // with backoff; only transport-level failures throw here. Successful attempts clear stale `failure`.
+        try {
+          const response = await fetch(typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url, {
+            ...(init ?? {}), method: init?.method ?? 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + config.apiKey },
+            signal, redirect: 'error', credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store',
+          });
+          failure = undefined;
+          return response;
+        } catch (error) {
+          if (signal.aborted) throw error;
+          const networkFailure = new NetworkError();
+          failure = networkFailure;
+          throw networkFailure;
+        }
       },
     }, factKey, {
       onText,
@@ -126,6 +141,8 @@ export async function planInBrowser(config: Connections, doc: TripDocument, prom
       reply: result.reply, clarifications: result.clarifications, usage: result.usage };
   } catch (error) {
     if (signal.aborted) throw new Error('模型请求超时或已取消。');
+    // `failure` is cleared on every successful model/map call, so it is only the latest unresolved failure
+    // (e.g. NetworkError needed for CORS diagnosis), never a stale error after a successful retry.
     const cause = failure ?? error;
     if (cause instanceof ConnectionIssue || cause instanceof Error) throw cause;
     throw new Error('模型未返回完整提案，请检查流式输出与工具调用支持。');

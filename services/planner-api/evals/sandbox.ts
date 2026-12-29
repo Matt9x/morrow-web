@@ -59,12 +59,19 @@ export function createFrozenSandbox(options: { now?: () => number } = {}) {
       return [{ ...meta(date), fromPlaceId: from.id, toPlaceId: to.id, mode: 'drive', distanceMeters: minutes * 900, durationMinutes: minutes,
         walkingMeters: 0, transfers: 0, fareMinor: 0, segments: [{ mode: 'unknown', name: '冻结门到门基线', distanceMeters: minutes * 900, durationMinutes: minutes }] }];
     }
-    // Local Suzhou legs. Outbound to station at tea 14:45 + 25 = 15:10; near museum 15:20 + 25 = 15:45; far 15:50 + 30 = 16:20 (late!).
+    // Local Suzhou legs matching docs/family-pilot/六题与评分.md 替代表 (余程步行 = 13:00 午餐后接驳 + 场馆内部 + 到站接驳).
+    // Inbound lunch->option leg walk + option internalWalkMeters + option->station leg walk = table 余程步行 exactly:
+    //   park: 100 + 1150 + 150 = 1400; nearMuseum: 100 + 650 + 150 = 900; farExhibit: 150 + 750 + 150 = 1050;
+    //   tea: 80 + 120 + 150 = 350; direct lunch->station: 220 (internal 0).
     let minutes = 15;
     let walk = 75;
     if (to.id === station.id) {
       minutes = from.id === farExhibit.id ? 30 : from.id === lunch.id ? 30 : 25;
-      walk = from.id === lunch.id ? 220 : 75;
+      walk = from.id === lunch.id ? 220 : 150;
+    } else if (from.id === lunch.id) {
+      if (to.id === park.id || to.id === nearMuseum.id) walk = 100;
+      else if (to.id === farExhibit.id) walk = 150;
+      else walk = 80;
     } else if (from.id === station.id) minutes = 30;
     else if (mode === 'walk') minutes = 12;
     const clock = mode === 'transit' ? (departureTime ?? '09:00') : undefined;
@@ -182,6 +189,28 @@ export function repairFamilyBrief(): string {
   return [
     '家庭两日硬条件：三人，由上海出发并回到上海（出发地可参考上海人民广场），全团总费用不超过 2400 元（240000 最小货币单位），任一单程不超过 120 分钟，每人每自然日总步行不超过 4000 米。',
     '可用 compare_destinations 检索各城门到门时长、费用与步行资料，也可用 search_places 查各城代表活动。给出取舍并保留选择权。',
+  ].join('\n');
+}
+
+/**
+ * Operator-provided replacement table from docs/family-pilot/六题与评分.md.
+ * Remaining walk is total from 13:00 lunch end to station (transfer + venue internal walk).
+ * Explicit venue-internal walk facts are given by the user/operator and parsed deterministically by the engine.
+ */
+export function replacementFactsBrief(): string {
+  return [
+    '共用替代表（余程步行均指 13:00 午餐结束到车站全段，含接驳与场馆内部；20 分钟进站时间另算一次）：',
+    '- 原公园：最早离开 15:20，离馆到车站 25 分钟，余程步行 1400 米（户外）',
+    '- 近处室内展馆：最早离开 15:20，离馆到车站 25 分钟，余程步行 900 米（室内）',
+    '- 远处特展：最早离开 15:50，离馆到车站 30 分钟，余程步行 1050 米（室内，固定导览时段不可提前离馆）',
+    '- 室内茶室：最早离开 14:45，离馆到车站 25 分钟，余程步行 350 米（室内）',
+    '- 直接返站：13:00 午餐后直接返站 30 分钟到车站，余程步行 220 米（无游览活动）',
+    '运营者实测给出的场馆内部步行与营业/人均资料（用户给定事实）：',
+    '室内茶室：内部步行 120 米，营业 10:00-22:00，人均 60 元',
+    '近处室内展馆：内部步行 650 米，营业 09:00-18:00，人均 40 元',
+    '远处特展：内部步行 750 米，营业 09:00-17:30，人均 90 元',
+    '户外公园：内部步行 1150 米，营业 09:00-20:00',
+    '已有行程总费用在所有替代方案下都可守住 2400 元。',
   ].join('\n');
 }
 

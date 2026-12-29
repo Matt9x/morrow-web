@@ -7,7 +7,7 @@ import {
 } from 'lucide-react';
 import {
   applyChanges, reviewWithExceptions, createId, createSampleTrip, createTripDocument, exportBackup, exportMarkdown,
-  importBackup, isLocked, protectedAnchorFindings, readProtection, reusableTransit, routeLegAt, validatePlan,
+  importBackup, isLocked, protectedAnchorFindings, publicTripDocument, readProtection, reusableTransit, routeLegAt, validatePlan,
   amountText, currencyUnit, DEFAULT_CURRENCY, DEFAULT_TIME_ZONE, displayMoney, localInstant, parseAmount, tripClock,
 } from '@morrow/web-core';
 import type { PlanChange, PlanProposal, PlaceCandidate, ProtectionReason, TripDocument, TripRequest, ValidationFinding, ValidationResult } from '@morrow/web-core';
@@ -30,14 +30,14 @@ import ConnectionDrawer from './connections/ConnectionDrawer';
 import { CONNECTIONS_KEY, hasMap, hasModel, readConnections, readSavedConnections, type Connections } from './connections/config';
 import { testConnections, planInBrowser } from './providers/browser';
 import { gatewayRequest, planViaGateway } from './providers/gateway';
-import { pushSyncTrip } from './providers/sync';
+import { pushSyncTripAfterApply } from './providers/sync';
 import { searchPlaces as searchAmap, estimateRoute, NetworkError } from './providers/amap';
 import BookingDialog, { BookingLinks } from './booking/BookingDialog';
 import { Count, EditionCover, EditionPicker, EditionStage, RailPrint, useEdition, useReadingProgress, type Edition } from './editions/Edition';
 import { cities, cityIds, islandCity, type City } from './island3d/cities';
 import { Conversation, type Turn } from './conversation/Conversation';
 import { describeChanges, type ReviewTarget } from './conversation/diff';
-import { offlinePlan, validatePreview } from './conversation/suggestions';
+import { offlinePlan, selectAlternativeProposal, validatePreview } from './conversation/suggestions';
 
 const Discovery = lazy(() => import('./family-discovery/Discovery.tsx'));
 const Repair = lazy(() => import('./family-repair/Repair.tsx'));
@@ -116,7 +116,6 @@ export default function App() {
   const [turns, setTurns] = useState<Turn[]>([]);
   const [alternatives, setAlternatives] = useState<PlanProposal[]>([]);
   const turnsDocId = useRef<string | undefined>(undefined);
-  const serverRevisions = useRef(new Map<string, number>());
   const [pinned, setPinned] = useState<ReviewFocus | null>(null);
   const [hovered, setHovered] = useState<ReviewFocus | null>(null);
   const [useGateway, setUseGateway] = useState(false);
@@ -355,7 +354,7 @@ export default function App() {
   };
 
   const discardKeepingProtection = () => {
-    setProposal(null); setAlternatives([]); updateTurn({ status: '已保留原安排' });
+    setProposal(null); setAlternatives([]); setTempUnlocks([]); updateTurn({ status: '已保留原安排' });
   };
 
   const createTrip = async (request: TripRequest) => {
@@ -553,6 +552,7 @@ export default function App() {
       if (currentTrip.current?.id !== doc.id || currentTrip.current.revision !== doc.revision)
         throw new Error('行程已改变，请基于当前版本重新规划。');
       if (draft && (directModel || gatewayModel)) draft = validatePreview(doc, draft);
+      result.alternatives = (result.alternatives ?? []).map(alt => validatePreview(doc, alt)).filter(alt => alt.id !== draft?.id);
       const conflicts = draft?.validation.findings.filter(f => f.severity === 'FAIL').length ?? 0;
       const affected = draft ? protectedAnchorFindings(doc, draft.changes).length : 0;
       const locks = affected ? '触及 ' + affected + ' 项保护' : '已保护 ' + protectedVisits.length + ' 项未动';
@@ -593,11 +593,12 @@ export default function App() {
     try {
       const operationId = opId();
       const saved = await store.applyProposal(doc.id, proposal, { opId: operationId, unlockOnce: tempUnlocks });
-      setDoc(saved); setTrips(items => items.map(item => item.id === saved.id ? saved : item)); setLastOp(operationId); setProposal(null); setAlternatives([]);
+      setDoc(saved); setTrips(items => items.map(item => item.id === saved.id ? saved : item)); setLastOp(operationId);
+      setProposal(null); setAlternatives([]); setTempUnlocks([]);
       if (gatewayModel && csrfToken) {
-        void pushSyncTrip(saved, csrfToken, serverRevisions.current.get(saved.id) ?? null).then(synced => {
-          serverRevisions.current.set(saved.id, synced.revision);
-        }).catch(() => undefined); // Non-blocking; conflict-safe (never overwrites a newer server revision).
+        void pushSyncTripAfterApply(saved, csrfToken).then(outcome => {
+          if (outcome.status === 'conflict') setFeedback('本地已保存；云端有其他设备更新，未覆盖远端');
+        }).catch(() => { setFeedback('本地已保存；云端同步暂未成功'); });
       }
       if (view !== 'classic') tactileSound.perform(view, 'confirm', dayIndex);
       updateTurn({ status: '已应用' });
@@ -674,7 +675,7 @@ export default function App() {
         const cached = missingLegs > 0 && reusableTransit(routeLegAt(details, index), from.id, to!.id, currentDay.date, departureTime, now);
         if (cached) return cached;
         if (directMap) return estimateRoute(connections.amapKey, from, to!, 'transit', currentDay.date, departureTime, doc.request.city, signal);
-        const response = await gatewayRequest('routes/estimate', csrfToken, { city: doc.request.city, from, to, mode: 'transit', date: currentDay.date, departureTime, document: doc }, signal);
+        const response = await gatewayRequest('routes/estimate', csrfToken, { city: doc.request.city, from, to, mode: 'transit', date: currentDay.date, departureTime, document: publicTripDocument(doc) }, signal);
         const data = await response.json() as { routes?: TripDocument['facts'] };
         const route = data.routes?.[0];
         if (!route) throw new Error(`“${from.name} → ${to!.name}”没有可用路线结果。`);
@@ -1107,9 +1108,11 @@ export default function App() {
             prompt={prompt} setPrompt={setPrompt} onSend={question => void runPlan(question)} onStop={cancelPlan}
             proposal={proposal} changes={changes} previewing={previewing} trace={trace} protectedNames={protectedVisits.map(v => v.title)}
             alternatives={alternatives} onSelectAlternative={alt => {
-              if (!proposal) { setProposal(alt); return; }
-              setAlternatives(previous => [proposal, ...previous.filter(item => item.id !== alt.id)].slice(0, 3));
-              setProposal(alt);
+              if (!doc) return;
+              const next = selectAlternativeProposal(doc, proposal, alternatives, alt);
+              setTempUnlocks([]);
+              setAlternatives(next.alternatives);
+              setProposal(next.proposal);
             }}
             conflicts={anchorConflicts} temporary={tempUnlocks.length} onPreview={selectPreview} onUnlock={id => void unlockOnceAndRecompute(id)}
             onApply={() => void applyPlanProposal()} onDiscard={discardKeepingProtection} />}

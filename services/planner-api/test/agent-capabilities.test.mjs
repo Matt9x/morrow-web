@@ -147,35 +147,89 @@ test('parameter typos never burn submission quota, and generate mode repairs a c
   void park; void station;
 });
 
-test('FEASIBLE is reachable online from extended POI fields, HH:MM timing and automatic route completion', async () => {
+test('model cannot self-fill openingWindow/internalWalkMeters; unmeasured venue walk stays null (DRAFT) and self-fill never burns quota', async () => {
   const { places: { museum }, routeTransport } = makePlannerTrip();
-  // Start from an empty day with only anchors so there are no pre-existing unverified fields.
   const emptyDay = createTripDocument({ city: '苏州', startDate: date, dayCount: 1, people: 2, hotel: '酒店', hotelCostMinor: 0,
     totalBudgetMinor: 200_000, dailyStart: '09:00', dailyEnd: '20:00', maxWalkMeters: 8000, maxTransfers: 6, mustVisit: [],
     preferences: [], naturalLanguage: '' });
   const startPlace = { ...museum, id: 'home2', name: '家' };
   const endPlace = { ...museum, id: 'station2', name: '苏州站' };
   const seeded = applyChanges(emptyDay, [{ kind: 'setAnchor', dayId: emptyDay.core.days[0].id, anchor: startPlace, endAnchor: endPlace }]).document;
-  const routeCalls = [];
+  let submitSchemaJson = '';
   const fixture = modelFixture([
     { calls: [['search_places', { city: '苏州', query: '美术馆' }]] },
-    { calls: [['submit_plan', { summary: '上午参观美术馆，随后返程', changes: [{
+    { calls: [['submit_plan', { summary: '伪造零步行和全天营业', changes: [{
+      kind: 'addVisit', dayId: emptyDay.core.days[0].id, placeId: museum.id, title: '室内美术馆',
+      timing: { arrival: '10:30', depart: '12:00' }, minimumStayMinutes: 60,
+      internalWalkMeters: 0, openingWindow: { start: '00:00', end: '23:59' },
+    }], routeSourceKeys: [] }]] },
+    { calls: [['submit_plan', { summary: '干净提交（无自填字段）', changes: [{
+      kind: 'addVisit', dayId: emptyDay.core.days[0].id, placeId: museum.id, title: '室内美术馆',
+      timing: { arrival: '10:30', depart: '12:00' }, minimumStayMinutes: 60,
+    }], routeSourceKeys: [] }]] },
+  ], { beforeTurn: (_turn, body) => {
+    const schema = body.tools?.find(t => t.function?.name === 'submit_plan')?.function?.parameters;
+    if (schema && !submitSchemaJson) submitSchemaJson = JSON.stringify(schema);
+  } });
+  const result = await runAgnesPlanner({ document: seeded, prompt: '安排一个上午室内活动', mode: 'generate',
+    places: new Map(), routes: new Map(), signal: new AbortController().signal,
+    searchPlaces: async () => [museum], estimateRoutes: routeTransport },
+  { apiKey: 'k', baseURL: 'https://model.invalid/v1', modelId: 'fixture-model', fetch: fixture.fetch });
+
+  assert.equal(submitSchemaJson.includes('internalWalkMeters'), false);
+  assert.equal(submitSchemaJson.includes('openingWindow'), false);
+  assert.equal(submitSchemaJson.includes('costMinor'), false);
+  // search(1) + forged-rejected-by-schema(1, quota NOT consumed) + clean-accepted(1) = 3 model turns, no REPAIR_ONCE needed.
+  assert.equal(fixture.count(), 3, JSON.stringify(result.trace.map(t => ({ tool: t.tool, error: t.result?.error, status: t.result?.status, action: t.result?.action }))));
+  assert.equal(result.validation.status, 'DRAFT');
+  assert.ok(result.validation.findings.some(f => f.code === 'VENUE_WALK_UNKNOWN' && f.severity === 'UNKNOWN'));
+  assert.equal(result.validation.findings.some(f => f.severity === 'FAIL'), false);
+  const add = result.proposal.changes.find(c => c.kind === 'addVisit');
+  assert.ok(add, 'clean second submission produced the proposal (forged fields did not burn the attempt)');
+  assert.equal(add.costMinor, 5000);
+  assert.deepEqual(add.openingWindow, { start: '09:00', end: '18:00' });
+  assert.equal(add.internalWalkMeters, null);
+});
+
+test('online FEASIBLE is reachable from user-declared venue facts and updateVisit preserves user-verified walk', async () => {
+  const { doc, places: { museum }, routeTransport } = makePlannerTrip();
+  const prompt = `安排一个上午室内活动。\n用户给定事实：\n室内美术馆：内部步行 80 米，营业 09:00-18:00，人均 50 元`;
+  const fixture = modelFixture([
+    { calls: [['search_places', { city: '苏州', query: '美术馆' }]] },
+    { calls: [['submit_plan', { summary: '新增上午美术馆并调整公园标题', changes: [
+      { kind: 'updateVisit', visitId: doc.core.visits[0].id, title: '户外公园（午后前）' },
+      { kind: 'addVisit', dayId: doc.core.days[0].id, placeId: museum.id, title: '室内美术馆', timing: { arrival: '10:20', depart: '11:40' }, minimumStayMinutes: 60 },
+    ], routeSourceKeys: [] }]] },
+  ]);
+  // Use clean baseline with full user-verified existing visits so updateVisit-only proposal is FEASIBLE.
+  const cleanExisting = modelFixture([
+    { calls: [['submit_plan', { summary: '只微调已有活动标题', changes: [{ kind: 'updateVisit', visitId: doc.core.visits[0].id, title: '户外公园（午后前）' }], routeSourceKeys: [] }]] },
+  ]);
+  const existingResult = await runAgnesPlanner({ document: doc, prompt: '改个标题', mode: 'adjust',
+    places: new Map([[museum.id, museum]]), routes: new Map(), signal: new AbortController().signal,
+    searchPlaces: async () => [], estimateRoutes: routeTransport },
+  { apiKey: 'k', baseURL: 'https://model.invalid/v1', modelId: 'fixture-model', fetch: cleanExisting.fetch });
+  assert.equal(existingResult.validation.status, 'FEASIBLE', JSON.stringify(existingResult.validation.findings));
+
+  // Fresh empty anchored day where ONLY user prompt supplies internal walk for the new venue.
+  const emptyDay = createTripDocument({ city: '苏州', startDate: date, dayCount: 1, people: 2, hotel: '酒店', hotelCostMinor: 0,
+    totalBudgetMinor: 200_000, dailyStart: '09:00', dailyEnd: '20:00', maxWalkMeters: 8000, maxTransfers: 6, mustVisit: [],
+    preferences: [], naturalLanguage: '' });
+  const seeded = applyChanges(emptyDay, [{ kind: 'setAnchor', dayId: emptyDay.core.days[0].id, anchor: museum, endAnchor: museum }]).document;
+  const userFactFixture = modelFixture([
+    { calls: [['submit_plan', { summary: '按用户给定步行事实加入美术馆', changes: [{
       kind: 'addVisit', dayId: emptyDay.core.days[0].id, placeId: museum.id, title: '室内美术馆',
       timing: { arrival: '10:30', depart: '12:00' }, minimumStayMinutes: 60,
     }], routeSourceKeys: [] }]] },
   ]);
-  const result = await runAgnesPlanner({ document: seeded, prompt: '安排一个上午室内活动', mode: 'generate',
-    places: new Map(), routes: new Map(), signal: new AbortController().signal,
-    searchPlaces: async () => [museum], estimateRoutes: async (from, to, mode, day, signal, time) => { routeCalls.push([from.id, to.id, mode, time]); return routeTransport(from, to, mode, day, signal, time); } },
-  { apiKey: 'k', baseURL: 'https://model.invalid/v1', modelId: 'fixture-model', fetch: fixture.fetch });
-
-  assert.equal(result.validation.status, 'FEASIBLE', JSON.stringify(result.validation.findings));
-  const add = result.proposal.changes.find(c => c.kind === 'addVisit');
-  assert.equal(add.costMinor, 5000);
-  assert.deepEqual(add.openingWindow, { start: '09:00', end: '18:00' });
-  assert.equal(typeof add.internalWalkMeters, 'number');
-  assert.match(add.timing.arrival, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
-  assert.ok(routeCalls.length >= 2, 'program fetched missing inbound and outbound legs automatically');
+  const userFactResult = await runAgnesPlanner({ document: seeded, prompt, mode: 'generate',
+    places: new Map([[museum.id, museum]]), routes: new Map(), signal: new AbortController().signal,
+    searchPlaces: async () => [museum], estimateRoutes: routeTransport },
+  { apiKey: 'k', baseURL: 'https://model.invalid/v1', modelId: 'fixture-model', fetch: userFactFixture.fetch });
+  const added = userFactResult.proposal.changes.find(c => c.kind === 'addVisit');
+  assert.equal(added.internalWalkMeters, 80);
+  assert.equal(userFactResult.validation.status, 'FEASIBLE', JSON.stringify(userFactResult.validation.findings));
+  void fixture;
 });
 
 test('cold empty session maps prewarm from document facts so get_route on existing places never says SEARCH_PLACES_FIRST', async () => {

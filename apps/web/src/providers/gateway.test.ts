@@ -98,6 +98,50 @@ describe('gateway canonical protocol client', () => {
     expect(JSON.stringify(sent.document)).not.toContain('CANARY_NOTE');
   });
 
+  it('reports canonical runId via onRun so stop button can issue DELETE, and strips privateChecklistItems/booking', async () => {
+    const doc = createSampleTrip('杭州', 1);
+    const visitId = doc.core.visits[0]!.id;
+    doc.core.privateChecklistItems.push({ id: 'pci-1', tripId: doc.core.trip.id, version: 1, creatorId: doc.core.trip.creatorId, category: 'other', label: 'CANARY_PRIVATE_CHECKLIST', checked: false });
+    doc.core.actorPreferences.push({ id: 'ap-1', tripId: doc.core.trip.id, version: 1, creatorId: doc.core.trip.creatorId, dimension: 'pace', values: ['relaxed'] });
+    doc.visitDetails[visitId]!.booking = { category: 'transit', confirmedAt: null, trainCode: 'G123', remark: 'CANARY_BOOKING' };
+    const events: StreamEvent[] = [
+      { type: 'stage', stage: 'understanding', at: '2030-01-01T00:00:00Z', runId: 'run-canonical-123' },
+      { type: 'stage', stage: 'retrieving', at: '2030-01-01T00:00:01Z', runId: 'run-canonical-123' },
+      { type: 'token', text: '已停止本次规划。', runId: 'run-canonical-123' },
+      { type: 'done', reason: 'manual', outcome: 'cancelled', runId: 'run-canonical-123', message: '已停止本次规划。' },
+    ];
+    vi.stubGlobal('fetch', vi.fn(async () => streamResponse(events.map(dataFrame))));
+    const runIds: string[] = [];
+    const result = await planViaGateway(doc, 'csrf', 'x', new AbortController().signal, {
+      onRun: id => runIds.push(id), onStatus: () => undefined, onTrace: () => undefined, onPreview: () => undefined,
+    });
+    expect(runIds).toEqual(['run-canonical-123']);
+    expect(result.proposal).toBeUndefined();
+    expect(result.reply).toContain('已停止');
+    const sent = JSON.parse(String((fetch as unknown as ReturnType<typeof vi.fn>).mock.calls[0]![1].body));
+    expect(sent.document.core.privateChecklistItems).toEqual([]);
+    expect(sent.document.core.actorPreferences).toEqual([]);
+    expect(JSON.stringify(sent.document)).not.toMatch(/CANARY_PRIVATE_CHECKLIST|CANARY_BOOKING/);
+  });
+
+  it('never returns a stale preview proposal when stream ends cancelled', async () => {
+    const doc = createSampleTrip('杭州', 1);
+    const proposal: PlanProposal = {
+      id: 'stale-p', baseRevision: doc.revision, createdAt: '2030-01-01T00:00:00Z', expiresAt: '2030-01-01T00:15:00Z', summary: '旧预览',
+      changes: [{ kind: 'updateVisit', visitId: doc.core.visits[0]!.id, title: '旧预览' }], sources: [], validation: { status: 'DRAFT', findings: [] },
+    };
+    const events: StreamEvent[] = [
+      { type: 'card', index: 0, card: { kind: 'plan', proposalId: 'stale-p', days: [] }, payload: { proposal, validation: proposal.validation, role: 'primary' }, runId: 'rc' },
+      { type: 'done', reason: 'manual', outcome: 'cancelled', runId: 'rc' },
+    ];
+    vi.stubGlobal('fetch', vi.fn(async () => streamResponse(events.map(dataFrame))));
+    const result = await planViaGateway(doc, 'csrf', 'x', new AbortController().signal, {
+      onRun: () => undefined, onStatus: () => undefined, onTrace: () => undefined, onPreview: () => undefined,
+    });
+    expect(result.proposal).toBeUndefined();
+    expect(result.alternatives).toEqual([]);
+  });
+
   it('rejects out-of-order stages, card index jumps and truncated streams', async () => {
     const doc = createSampleTrip('杭州', 1);
     const callbacks = { onRun: () => undefined, onStatus: () => undefined, onTrace: () => undefined, onPreview: () => undefined };

@@ -81,11 +81,15 @@ function fareMinor(path: AmapRecord, segments: AmapRecord[], mode: RouteMode): n
       : decimal(record(path.cost)?.transit_fee ?? record(path.cost)?.cost);
     return rawFare === null ? null : Math.round(rawFare * 100);
   }
-  if (mode === 'drive') {
-    const tolls = decimal(record(path.cost)?.tolls);
-    return tolls !== null && tolls > 0 ? Math.round(tolls * 100) : null;
-  }
+  // Driving route facts only carry tolls (per vehicle), never the full taxi/fuel fare.
+  // Never expose tolls as `fareMinor`, or validatePlan would mistake partial cost for known fare.
   return null;
+}
+
+function tollsMinor(path: AmapRecord, mode: RouteMode): number | null | undefined {
+  if (mode !== 'drive') return undefined;
+  const tolls = decimal(record(path.cost)?.tolls);
+  return tolls === null ? null : Math.round(tolls * 100);
 }
 
 function validDate(value: string): boolean {
@@ -127,7 +131,9 @@ export function routeFromPath(pathValue: unknown, from: PlaceCandidate, to: Plac
     ...(mode === 'transit' ? { departureTime: departureTime ?? '09:00' } : {}),
     mode, distanceMeters: numeric(path.distance),
     durationMinutes: secondsToMinutes(record(path.cost)?.duration) ?? secondsToMinutes(path.duration),
-    walkingMeters, transfers, fareMinor: fareMinor(path, rawSegments, mode), segments,
+    walkingMeters, transfers, fareMinor: fareMinor(path, rawSegments, mode),
+    ...(mode === 'drive' ? { tollsMinor: tollsMinor(path, mode) } : {}),
+    segments,
     provenance: 'AMAP', retrievedAt: new Date(now).toISOString(),
     expiresAt: new Date(now + 30 * 60 * 1000).toISOString(), applicableDate: date, estimated: false,
   };

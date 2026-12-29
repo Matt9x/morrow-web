@@ -1,5 +1,8 @@
 name: Check Morrow
-on: [workflow_dispatch]
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
 permissions:
   contents: read
 jobs:
@@ -24,6 +27,7 @@ jobs:
       - run: pnpm web:test
       - run: pnpm web:cases
       - run: pnpm web:eval
+      - run: pnpm web:eval:agent
       - run: pnpm web:build
       - run: pnpm web:build:demo
   browser:

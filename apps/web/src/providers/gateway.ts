@@ -1,4 +1,4 @@
-import { ProposalSchema, type PlanProposal, type TripDocument } from '@morrow/web-core';
+import { ProposalSchema, publicTripDocument, type PlanProposal, type TripDocument } from '@morrow/web-core';
 import { STREAM_EVENT_TYPES, StreamValidator, type ChoicesCard, type TokenUsage } from '@morrow/protocol';
 
 type Callbacks = {
@@ -40,12 +40,8 @@ const TOOL_LABELS: Record<string, string> = {
 
 export async function planViaGateway(doc: TripDocument, token: string, prompt: string, signal: AbortSignal, callbacks: Callbacks,
   options: GatewayPlanOptions = {}): Promise<GatewayPlanResult> {
-  // Never send creator-private booking metadata, private notes or private revisions to a planning endpoint.
-  const document = structuredClone(doc);
-  for (const details of Object.values(document.visitDetails)) delete details.booking;
-  document.core.privateNotes = [];
-  document.core.privateRevisions = [];
-  document.core.actorPreferences = [];
+  // Shared wire-safe projection: strips booking, privateNotes, privateChecklistItems, actorPreferences, privateRevisions and private tombstones.
+  const document = publicTripDocument(doc);
   const response = await gatewayRequest('plan-runs', token, {
     document, prompt, mode: doc.core.visits.length ? 'adjust' : 'generate',
     ...(options.history?.length ? { history: options.history.slice(-16) } : {}),
@@ -65,6 +61,10 @@ export async function planViaGateway(doc: TripDocument, token: string, prompt: s
   let clarification: ChoicesCard | undefined;
   let usage: TokenUsage | undefined;
   const alternatives: PlanProposal[] = [];
+  let reportedRunId = '';
+  const reportRun = (id: unknown) => {
+    if (typeof id === 'string' && id && id !== reportedRunId) { reportedRunId = id; callbacks.onRun(id); }
+  };
 
   const acceptProposal = (raw: unknown, role: 'primary' | 'alternative', fallbackValidation?: unknown) => {
     const record = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
@@ -84,6 +84,7 @@ export async function planViaGateway(doc: TripDocument, token: string, prompt: s
 
   function handleCanonical(raw: unknown) {
     const event = validator.accept(raw);
+    reportRun('runId' in event ? event.runId : undefined);
     switch (event.type) {
       case 'stage':
         if (event.message) callbacks.onStatus(event.message);
@@ -137,7 +138,7 @@ export async function planViaGateway(doc: TripDocument, token: string, prompt: s
   }
 
   function handleLegacy(event: Record<string, any>) {
-    if (event.type === 'started') callbacks.onRun(event.runId);
+    if (event.type === 'started') reportRun(event.runId);
     if (event.type === 'error') throw new Error(event.message || '本机网关规划失败，请检查模型连接。');
     if (event.type === 'status' && event.message) {
       callbacks.onStatus(event.message);
@@ -183,8 +184,10 @@ export async function planViaGateway(doc: TripDocument, token: string, prompt: s
   signal.throwIfAborted();
   if (!canonical && !legacyTerminal && !done) throw new Error('规划连接提前结束，未确认的提案已丢弃。');
 
-  const blocked = Boolean(clarification) || outcome === 'needs_input' || outcome === 'conflict' || outcome === 'incomplete';
-  const reply = clarification
+  const blocked = Boolean(clarification) || outcome === 'needs_input' || outcome === 'conflict' || outcome === 'incomplete' || outcome === 'cancelled';
+  const reply = outcome === 'cancelled'
+    ? explanation || '已停止本次规划。'
+    : clarification
     ? `${clarification.prompt}（可选：${clarification.options.join(' / ')}）`
     : blocked
       ? explanation || '请补充条件后再试。'

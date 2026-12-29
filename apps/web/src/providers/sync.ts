@@ -32,6 +32,62 @@ export async function pushSyncTrip(document: TripDocument, token: string, expect
   }, signal) as { document: TripDocument; revision: number; planningVersion: number };
 }
 
+const SYNC_REVISION_STORAGE_KEY = 'morrow.syncRevisions.v1';
+
+/** Persist known server CAS revisions in localStorage so a page reload never falls back to expectedRevision=null on existing trips. */
+export function readSyncRevisions(): Record<string, number> {
+  try {
+    const raw = globalThis.localStorage?.getItem(SYNC_REVISION_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const out: Record<string, number> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) out[key] = value;
+    }
+    return out;
+  } catch { return {}; }
+}
+
+export function saveSyncRevision(tripId: string, revision: number): void {
+  try {
+    const all = readSyncRevisions();
+    all[tripId] = revision;
+    globalThis.localStorage?.setItem(SYNC_REVISION_STORAGE_KEY, JSON.stringify(all));
+  } catch { /* localStorage unavailable; push still works for this session */ }
+}
+
+function sameSharedPlan(a: TripDocument, b: TripDocument): boolean {
+  return a.core.trip.planningVersion === b.core.trip.planningVersion &&
+    JSON.stringify(a.core.days) === JSON.stringify(b.core.days) &&
+    JSON.stringify(a.core.visits) === JSON.stringify(b.core.visits) &&
+    JSON.stringify(a.core.tripPreferences) === JSON.stringify(b.core.tripPreferences);
+}
+
+export type SyncPushOutcome = { status: 'synced'; revision: number } | { status: 'conflict'; currentRevision: number | null };
+
+/**
+ * CAS push after applying a local proposal:
+ * - Uses persisted last-known server revision (survives refresh).
+ * - On STALE_REVISION, pulls remote: only converges without re-pushing when remote already equals local;
+ *   when remote diverged, never overwrites remote and reports conflict so the UI can surface it.
+ */
+export async function pushSyncTripAfterApply(document: TripDocument, token: string, signal?: AbortSignal): Promise<SyncPushOutcome> {
+  const known = readSyncRevisions()[document.id];
+  try {
+    const result = await pushSyncTrip(document, token, known ?? null, undefined, signal);
+    saveSyncRevision(document.id, result.revision);
+    return { status: 'synced', revision: result.revision };
+  } catch (error) {
+    if ((error as { code?: string } | null)?.code !== 'STALE_REVISION') throw error;
+    const remote = await pullSyncTrip(document.id, token, signal);
+    if (sameSharedPlan(remote.document, document)) {
+      saveSyncRevision(document.id, remote.revision);
+      return { status: 'synced', revision: remote.revision };
+    }
+    return { status: 'conflict', currentRevision: remote.revision };
+  }
+}
+
 export async function sendSyncCommand(tripId: string, command: unknown, token: string, signal?: AbortSignal) {
   return await syncFetch(`trips/${encodeURIComponent(tripId)}/commands`, token, 'POST', { command }, signal) as {
     document: TripDocument; revision: number; planningVersion: number; replayed: boolean; receipt: unknown;

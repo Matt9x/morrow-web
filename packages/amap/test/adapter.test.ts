@@ -40,7 +40,8 @@ describe('shared AMap adapter', () => {
 
     const drive = await estimateRoutes(client(fetchMock), from, to, { mode: 'drive', date: '2026-12-10', signal: new AbortController().signal });
     expect(urls[2]!.pathname).toBe('/v5/direction/driving');
-    expect(drive[0]).toMatchObject({ mode: 'drive', durationMinutes: 15, fareMinor: 500, transfers: 0 });
+    // Tolls stay in tollsMinor (per vehicle), never in fareMinor (would be treated as total fare).
+    expect(drive[0]).toMatchObject({ mode: 'drive', durationMinutes: 15, fareMinor: null, tollsMinor: 500, transfers: 0 });
   });
 
   it('retains citycode and extended POI metadata (hours, average cost, indoor/outdoor) and supports around search', async () => {
@@ -87,25 +88,45 @@ describe('shared AMap adapter', () => {
     });
   });
 
-  it('does not invent cost or opening hours when POI metadata lacks them', () => {
+  it('does not invent cost, opening hours or venue-internal walk when POI metadata lacks them', () => {
     const bare: PlaceCandidate = { ...base, id: 'x', name: '无名茶馆', coordinate: null, address: null, adcode: null };
     const facts = derivePlaceFacts(bare);
     expect(facts.costMinor).toBeNull();
     expect(facts.openingWindow).toBeNull();
-    expect(facts.internalWalkMeters).toBeGreaterThan(0);
-    expect(facts.assumptions.length).toBeGreaterThan(0);
+    expect(facts.internalWalkMeters).toBeNull();
+    expect(facts.estimatedInternalWalkMeters).toBeGreaterThan(0);
+    expect(facts.assumptions.join(' ')).toContain('null');
+    // Even with category metadata, AMap walk estimate never populates verified internalWalkMeters.
+    const categorized = derivePlaceFacts({ ...bare, category: '餐饮服务;茶艺馆', typecode: '050100' });
+    expect(categorized.internalWalkMeters).toBeNull();
   });
 
-  it('fetches POI detail and weather forecasts with rain indicator', async () => {
+  it('fetches POI detail and weather by resolved adcode combining all-forecast and base-live responses', async () => {
+    const weatherParams: Array<{ city: string | null; extensions: string | null }> = [];
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
       if (url.pathname === '/v3/place/detail') return Response.json({ status: '1', pois: [{ id: 'a', name: '新名字展馆', type: '科教文化服务', typecode: '140100', location: '120.1,30.2', citycode: '0571', biz_ext: { cost: '20' } }] });
-      return Response.json({ status: '1', forecasts: [{ adcode: '330100', reporttime: '2026-12-01 08:00', casts: [{ date: '2026-12-10', dayweather: '中雨', nightweather: '小雨', daytemp: '18', nighttemp: '12', daywind: '东北风', nightwind: '东北风', daypower: '3', nightpower: '3' }] }] });
+      if (url.pathname === '/v3/config/district') return Response.json({ status: '1', districts: [{ adcode: '330100', name: '杭州市' }] });
+      if (url.pathname === '/v3/weather/weatherInfo') {
+        weatherParams.push({ city: url.searchParams.get('city'), extensions: url.searchParams.get('extensions') });
+        if (url.searchParams.get('extensions') === 'all') {
+          // extensions=all only returns forecasts (no lives).
+          return Response.json({ status: '1', forecasts: [{ city: '杭州', adcode: '330100', reporttime: '2026-12-01 08:00', casts: [{ date: '2026-12-10', dayweather: '中雨', nightweather: '小雨', daytemp: '18', nighttemp: '12', daywind: '东北风', nightwind: '东北风', daypower: '3', nightpower: '3' }] }] });
+        }
+        return Response.json({ status: '1', lives: [{ city: '杭州', adcode: '330100', weather: '晴', temperature: '20', winddirection: '东', windpower: '2', humidity: '60%', reporttime: '2026-12-01 09:00' }] });
+      }
+      return Response.json({ status: '0', info: 'unexpected' });
     }) as unknown as typeof fetch;
     const detail = await getPlaceDetail(client(fetchMock), 'a', new AbortController().signal, from);
     expect(detail).toMatchObject({ name: '新名字展馆', citycode: '0571', averageCostMinor: 2000 });
     const weather = await getWeather(client(fetchMock), '杭州', new AbortController().signal);
-    expect(weather).toMatchObject({ rainExpected: true, forecasts: [{ date: '2026-12-10', dayWeather: '中雨' }] });
+    expect(weather).toMatchObject({ adcode: '330100', rainExpected: true, forecasts: [{ date: '2026-12-10', dayWeather: '中雨' }], live: { weather: '晴' } });
+    expect(weatherParams).toHaveLength(2);
+    for (const param of weatherParams) expect(param.city).toBe('330100'); // never Chinese city name
+
+    weatherParams.length = 0;
+    await getWeather(client(fetchMock), '330106', new AbortController().signal);
+    expect(weatherParams.map(p => p.city)).toEqual(['330106', '330106']); // adcode passed directly, district lookup skipped
     expect(AmapError).toBeDefined();
     void resolveCityCode;
   });
