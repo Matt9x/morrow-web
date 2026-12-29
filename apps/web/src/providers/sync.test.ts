@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createSampleTrip } from '@morrow/web-core';
-import { pushSyncTrip, pushSyncTripAfterApply, readSyncRevisions, sendSyncCommand, pullSyncConversation } from './sync.ts';
+import { pushSyncTrip, pushSyncTripAfterApply, readSyncRevisions, sameSharedPlan, sendSyncCommand, pullSyncConversation } from './sync.ts';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -75,5 +75,48 @@ describe('sync API client', () => {
     const converged = await pushSyncTripAfterApply(doc, 'tok');
     expect(converged).toEqual({ status: 'synced', revision: 6 });
     expect(readSyncRevisions()[doc.id]).toBe(6);
+  });
+
+  it('sameSharedPlan compares request, dayDetails and visitDetails while ignoring private-only differences', async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, String(v)); },
+      removeItem: (k: string) => { store.delete(k); },
+    });
+    const doc = createSampleTrip('杭州', 1);
+    const vid = doc.core.visits[0]!.id;
+    doc.visitDetails[vid] = { ...doc.visitDetails[vid]!, booking: { category: 'activity', confirmedAt: null, trainCode: null, remark: 'LOCAL_ONLY_BOOKING' } };
+    doc.core.privateNotes = [{ id: 'n1', tripId: doc.core.trip.id, creatorId: doc.core.trip.creatorId, visitId: null, body: 'PRIVATE', version: 1 }];
+
+    // Remote without local creator-private fields, but identical shared plan -> converged.
+    const remoteSharedEqual = structuredClone(doc);
+    delete remoteSharedEqual.visitDetails[vid]!.booking;
+    remoteSharedEqual.core.privateNotes = [];
+    expect(sameSharedPlan(remoteSharedEqual, doc)).toBe(true);
+
+    // Only request.maxWalkMeters changed on remote -> NOT equal (previously misreported as converged).
+    const diffRequest = structuredClone(remoteSharedEqual);
+    diffRequest.request.maxWalkMeters = (diffRequest.request.maxWalkMeters ?? 4000) + 1;
+    expect(sameSharedPlan(diffRequest, doc)).toBe(false);
+
+    // Only dayDetails changed -> NOT equal.
+    const dayId = doc.core.days[0]!.id;
+    const diffDayDetails = structuredClone(remoteSharedEqual);
+    diffDayDetails.dayDetails[dayId] = { ...diffDayDetails.dayDetails[dayId]!, legs: [{ ...doc.core.visits[0]!.timing!, fromPlaceId: 'a', toPlaceId: 'b', mode: 'walk', distanceMeters: 10, durationMinutes: 3, walkingMeters: 10, transfers: 0, fareMinor: 0, provenance: 'USER', retrievedAt: null, expiresAt: null, applicableDate: doc.request.startDate, estimated: false } as never] };
+    expect(sameSharedPlan(diffDayDetails, doc)).toBe(false);
+
+    // Only visitDetails.protection changed -> NOT equal.
+    const diffVisitDetails = structuredClone(remoteSharedEqual);
+    diffVisitDetails.visitDetails[vid] = { ...diffVisitDetails.visitDetails[vid]!, protection: { locked: true, reason: 'manual' } };
+    expect(sameSharedPlan(diffVisitDetails, doc)).toBe(false);
+
+    // End-to-end: 409 with remote differing ONLY in request constraint surfaces conflict (no blind convergence).
+    const staleThenRemote = vi.fn()
+      .mockResolvedValueOnce(Response.json({ error: { code: 'STALE_REVISION', message: 'stale' }, currentRevision: 9 }, { status: 409 }))
+      .mockResolvedValueOnce(Response.json({ document: diffRequest, revision: 9, planningVersion: doc.core.trip.planningVersion }));
+    vi.stubGlobal('fetch', staleThenRemote);
+    const outcome = await pushSyncTripAfterApply(doc, 'tok');
+    expect(outcome).toEqual({ status: 'conflict', currentRevision: 9 });
   });
 });

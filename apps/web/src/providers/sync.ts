@@ -1,4 +1,4 @@
-import type { TripDocument } from '@morrow/web-core';
+import { publicTripDocument, type TripDocument } from '@morrow/web-core';
 
 async function syncFetch(path: string, token: string, method: 'GET' | 'PUT' | 'POST', body?: unknown, signal?: AbortSignal): Promise<any> {
   const response = await fetch('/api/sync/' + path, {
@@ -56,11 +56,16 @@ export function saveSyncRevision(tripId: string, revision: number): void {
   } catch { /* localStorage unavailable; push still works for this session */ }
 }
 
-function sameSharedPlan(a: TripDocument, b: TripDocument): boolean {
-  return a.core.trip.planningVersion === b.core.trip.planningVersion &&
-    JSON.stringify(a.core.days) === JSON.stringify(b.core.days) &&
-    JSON.stringify(a.core.visits) === JSON.stringify(b.core.visits) &&
-    JSON.stringify(a.core.tripPreferences) === JSON.stringify(b.core.tripPreferences);
+export function sameSharedPlan(a: TripDocument, b: TripDocument): boolean {
+  const pa = publicTripDocument(a);
+  const pb = publicTripDocument(b);
+  return pa.core.trip.planningVersion === pb.core.trip.planningVersion &&
+    JSON.stringify(pa.core.days) === JSON.stringify(pb.core.days) &&
+    JSON.stringify(pa.core.visits) === JSON.stringify(pb.core.visits) &&
+    JSON.stringify(pa.core.tripPreferences) === JSON.stringify(pb.core.tripPreferences) &&
+    JSON.stringify(pa.request) === JSON.stringify(pb.request) &&
+    JSON.stringify(pa.dayDetails) === JSON.stringify(pb.dayDetails) &&
+    JSON.stringify(pa.visitDetails) === JSON.stringify(pb.visitDetails);
 }
 
 export type SyncPushOutcome = { status: 'synced'; revision: number } | { status: 'conflict'; currentRevision: number | null };

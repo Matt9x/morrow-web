@@ -637,7 +637,8 @@ export async function runPlanner(input: PlannerInput, options: PlannerOptions, f
         // Preserve user-verified document fields ONLY when keeping the exact same placeId on replaceVisit.
         const previousVisit = change.kind === 'replaceVisit' ? input.document.core.visits.find(v => v.id === change.visitId) : undefined;
         const keepVerified = change.kind === 'replaceVisit' && previousVisit?.placeId === place.id ? input.document.visitDetails[change.visitId] : undefined;
-        const userFact = matchUserPlaceFact(userPlaceFacts, place.name) ?? matchUserPlaceFact(userPlaceFacts, change.title);
+        // Match user-declared facts only by the retrieved POI's own name — never by model-controlled change.title.
+        const userFact = matchUserPlaceFact(userPlaceFacts, place.name);
         const common = {
           place, title: change.title, timing, minimumStayMinutes: change.minimumStayMinutes,
           costMinor: userFact?.costMinor ?? derived.costMinor ?? keepVerified?.costMinor ?? null,
@@ -655,7 +656,7 @@ export async function runPlanner(input: PlannerInput, options: PlannerOptions, f
         const existing = input.document.visitDetails[visit.id];
         const place = facts.get(visit.placeId);
         const derived = place ? derivePlaceFacts(place) : undefined;
-        const userFact = matchUserPlaceFact(userPlaceFacts, place?.name ?? visit.title) ?? matchUserPlaceFact(userPlaceFacts, change.title ?? visit.title);
+        const userFact = matchUserPlaceFact(userPlaceFacts, place?.name ?? visit.title);
         const timing = change.timing ? {
           arrival: normalizeInstant(change.timing.arrival, day.date, timeZone),
           depart: normalizeInstant(change.timing.depart, day.date, timeZone),

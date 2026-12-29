@@ -1,13 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync, readdirSync as readDir } from 'node:fs';
-import { resolve, dirname } from 'node:path';
+import { readFileSync, existsSync, readdirSync as readDir, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { evaluateCommand } from '@morrow/domain';
 import { validateStream } from '@morrow/protocol';
 import { applyChanges, createSampleTrip, createTripDocument } from '@morrow/web-core';
 import { createApp } from '../src/app.ts';
+import { mergePrivateFields } from '../src/sync-projection.ts';
 import { runAgnesPlanner } from '../src/planner.ts';
 import { computeRemainingWalk, parseUserPlaceFacts } from '../src/planner-engine.ts';
 import { createSemaphore } from '../src/route-utils.ts';
@@ -392,7 +394,119 @@ test('sync HTTP routes act as auth.session.actorId, isolate peers over HTTP, and
   void curRev;
 });
 
-// ---------------- Medium 6: completeRoutes explicit mode & no fabricated timestamps ----------------
+test('one default (unbound) browser session can create/sync multiple trips with different random creatorIds (never mutated to trip 1 owner)', async (t) => {
+  const storagePath = join(mkdtempSync(join(tmpdir(), 'morrow-multitrip-')), 'morrow.sqlite');
+  const cfg = { logger: false, storagePath, instanceCode: 'house-multi', allowLan: true, allowedHosts: ['192.168.1.9:4174'] };
+  let app = await createApp(cfg);
+  t.after(() => app.close().catch(() => undefined));
+  const baseHeaders = { host: '192.168.1.9:4174', origin: 'http://192.168.1.9:4174', 'content-type': 'application/json' };
+  const login = await app.inject({ method: 'POST', url: '/api/session', headers: baseHeaders, payload: { code: 'house-multi' } });
+  assert.equal(login.statusCode, 200);
+  const defaultActorId = login.json().actorId;
+  const headers = { ...baseHeaders, cookie: login.headers['set-cookie'].split(';')[0], 'x-csrf-token': login.json().csrfToken };
+
+  const makeOwnedTrip = (city, noteBody, bookingRemark) => {
+    let doc = createSampleTrip(city, 1);
+    const visitId = doc.core.visits[0].id;
+    doc.visitDetails[visitId] = { ...doc.visitDetails[visitId], booking: { category: 'activity', confirmedAt: null, trainCode: null, remark: bookingRemark } };
+    const ev = evaluateCommand(doc.core, { kind: 'upsertPrivateNote', opId: 'op-' + noteBody, tripId: doc.core.trip.id, expectedMembershipVersion: doc.core.trip.membershipVersion,
+      noteId: 'note-' + noteBody, expectedEntityVersion: 0, visitId: null, body: noteBody },
+      { actorId: doc.core.trip.creatorId, operationLedger: [], currencyDefinitions: [{ code: doc.core.trip.currency, minorUnitExponent: 2 }] });
+    assert.equal(ev.status, 'TRANSITION');
+    doc = { ...doc, core: ev.next };
+    return { doc, visitId };
+  };
+
+  const trip1 = makeOwnedTrip('杭州', 'TRIP1_NOTE', 'TRIP1_BOOKING');
+  const trip2 = makeOwnedTrip('苏州', 'TRIP2_NOTE', 'TRIP2_BOOKING');
+  assert.notEqual(trip1.doc.core.trip.creatorId, trip2.doc.core.trip.creatorId, 'each trip must have its own random creatorId');
+
+  // 1) Default session uploads trip 1: response must be projected as trip 1's creator (resolved actorId), not session.actorId.
+  const put1 = await app.inject({ method: 'PUT', url: `/api/sync/trips/${trip1.doc.id}`, headers, payload: { document: trip1.doc, expectedRevision: null } });
+  assert.equal(put1.statusCode, 200, put1.body);
+  assert.equal(put1.json().document.core.trip.creatorId, trip1.doc.core.trip.creatorId);
+  assert.equal(put1.json().document.core.privateNotes.some(n => n.body === 'TRIP1_NOTE'), true);
+  assert.equal(put1.json().document.visitDetails[trip1.visitId].booking?.remark, 'TRIP1_BOOKING');
+
+  // 2) SAME default session uploads trip 2 (different creatorId): must succeed (previously locked to trip 1 creator -> 403).
+  const put2 = await app.inject({ method: 'PUT', url: `/api/sync/trips/${trip2.doc.id}`, headers, payload: { document: trip2.doc, expectedRevision: null } });
+  assert.equal(put2.statusCode, 200, put2.body);
+  assert.equal(put2.json().document.core.trip.creatorId, trip2.doc.core.trip.creatorId);
+  assert.equal(put2.json().document.core.privateNotes.some(n => n.body === 'TRIP2_NOTE'), true);
+  assert.equal(put2.json().document.visitDetails[trip2.visitId].booking?.remark, 'TRIP2_BOOKING');
+
+  // Both readable individually and together via GET /api/sync/trips.
+  const list = (await app.inject({ method: 'GET', url: '/api/sync/trips', headers })).json().trips;
+  assert.deepEqual(list.map(t => t.id).sort(), [trip1.doc.id, trip2.doc.id].sort());
+  for (const item of list) {
+    const single = await app.inject({ method: 'GET', url: `/api/sync/trips/${item.id}`, headers });
+    assert.equal(single.statusCode, 200);
+  }
+
+  // Commands via default session on trip 2 attribute to trip 2 creator (not trip 1 owner or default placeholder).
+  const cmd = await app.inject({ method: 'POST', url: `/api/sync/trips/${trip2.doc.id}/commands`, headers, payload: {
+    command: { kind: 'upsertPrivateNote', opId: 'cmd-trip2-note', tripId: trip2.doc.core.trip.id,
+      expectedMembershipVersion: trip2.doc.core.trip.membershipVersion, noteId: 'cmd-note-t2', expectedEntityVersion: 0, visitId: null, body: 'TRIP2_CMD_NOTE' },
+  } });
+  assert.equal(cmd.statusCode, 200, cmd.body);
+  assert.equal(cmd.json().receipt.actorId, trip2.doc.core.trip.creatorId);
+
+  // 3) Restart server on same SQLite file with SAME cookie: persisted session.actorId must STILL be the unbound default actor.
+  await app.close();
+  app = await createApp(cfg);
+  const afterRestartPut2 = await app.inject({ method: 'PUT', url: `/api/sync/trips/${trip2.doc.id}`, headers,
+    payload: { document: trip2.doc, expectedRevision: (await app.inject({ method: 'GET', url: `/api/sync/trips/${trip2.doc.id}`, headers })).json().revision } });
+  assert.equal(afterRestartPut2.statusCode, 200, afterRestartPut2.body);
+  const afterRestartCmd1 = await app.inject({ method: 'POST', url: `/api/sync/trips/${trip1.doc.id}/commands`, headers, payload: {
+    command: { kind: 'upsertPrivateNote', opId: 'cmd-trip1-after-restart', tripId: trip1.doc.core.trip.id,
+      expectedMembershipVersion: trip1.doc.core.trip.membershipVersion, noteId: 'cmd-note-t1', expectedEntityVersion: 0, visitId: null, body: 'AFTER_RESTART_T1' },
+  } });
+  assert.equal(afterRestartCmd1.statusCode, 200, afterRestartCmd1.body);
+  assert.equal(afterRestartCmd1.json().receipt.actorId, trip1.doc.core.trip.creatorId);
+  assert.ok(defaultActorId && defaultActorId !== trip1.doc.core.trip.creatorId);
+});
+
+test('editor deleting a visit with booking leaves no orphan visitDetails key (HTTP + pure merge)', async (t) => {
+  const app = await createApp({ logger: false, instanceCode: 'orphan-booking-house', allowLan: true, allowedHosts: ['192.168.1.10:4174'] });
+  t.after(() => app.close());
+  const loginAs = async (payload) => {
+    const headers = { host: '192.168.1.10:4174', origin: 'http://192.168.1.10:4174', 'content-type': 'application/json' };
+    const res = await app.inject({ method: 'POST', url: '/api/session', headers, payload });
+    return { ...headers, cookie: res.headers['set-cookie'].split(';')[0], 'x-csrf-token': res.json().csrfToken };
+  };
+  const creatorHeaders = await loginAs({ code: 'orphan-booking-house' });
+  const editorHeaders = await loginAs({ code: 'orphan-booking-house', actorId: 'editor-del' });
+
+  let doc = createSampleTrip('杭州', 1);
+  doc.core.trip.members.push({ actorId: 'editor-del', role: 'editor', active: true });
+  const victimId = doc.core.visits[0].id;
+  const survivorId = doc.core.visits[1]?.id;
+  doc.visitDetails[victimId] = { ...doc.visitDetails[victimId], booking: { category: 'activity', confirmedAt: null, trainCode: null, remark: 'BOOKING_TO_DELETE_WITH_VISIT' } };
+  if (survivorId) doc.visitDetails[survivorId] = { ...doc.visitDetails[survivorId], booking: { category: 'activity', confirmedAt: null, trainCode: null, remark: 'SURVIVOR_BOOKING' } };
+
+  const up = await app.inject({ method: 'PUT', url: `/api/sync/trips/${doc.id}`, headers: creatorHeaders, payload: { document: doc, expectedRevision: null } });
+  assert.equal(up.statusCode, 200, up.body);
+
+  const peerView = (await app.inject({ method: 'GET', url: `/api/sync/trips/${doc.id}`, headers: editorHeaders })).json();
+  const removed = applyChanges(peerView.document, [{ kind: 'removeVisit', visitId: victimId }]);
+  assert.equal(removed.ok, true, JSON.stringify(removed.findings));
+  const putDel = await app.inject({ method: 'PUT', url: `/api/sync/trips/${doc.id}`, headers: editorHeaders,
+    payload: { document: removed.document, expectedRevision: peerView.revision } });
+  assert.equal(putDel.statusCode, 200, putDel.body);
+
+  const creatorAfter = (await app.inject({ method: 'GET', url: `/api/sync/trips/${doc.id}`, headers: creatorHeaders })).json().document;
+  assert.equal(creatorAfter.core.visits.some(v => v.id === victimId), false);
+  assert.equal(victimId in creatorAfter.visitDetails, false, 'no orphan visitDetails entry for deleted visit');
+  for (const key of Object.keys(creatorAfter.visitDetails)) assert.ok(creatorAfter.core.visits.some(v => v.id === key));
+  if (survivorId) assert.equal(creatorAfter.visitDetails[survivorId].booking?.remark, 'SURVIVOR_BOOKING');
+
+  // Pure merge check even when peer injects a stray visitDetails key for a non-existent visit.
+  const stray = structuredClone(removed.document);
+  stray.visitDetails['visit-nonexistent'] = { mustVisit: false, costMinor: null, internalWalkMeters: null, openingWindow: null };
+  const merged = mergePrivateFields(doc, stray, 'editor-del');
+  assert.equal('visit-nonexistent' in merged.visitDetails, false);
+  assert.equal(victimId in merged.visitDetails, false);
+});
 
 function routeScenario() {
   const date = '2030-07-10';

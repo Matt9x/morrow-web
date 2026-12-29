@@ -191,6 +191,43 @@ test('model cannot self-fill openingWindow/internalWalkMeters; unmeasured venue 
   assert.equal(add.internalWalkMeters, null);
 });
 
+test('user-declared place facts NEVER graft onto a different POI via model-controlled change.title', async () => {
+  const { doc, places: { museum, park }, routeTransport } = makePlannerTrip();
+  // Give museum NO cost/opening/walk so we can tell grafted facts apart from POI facts.
+  const bareMuseum = { ...museum, name: '现代美术馆', averageCostMinor: null, openingHoursText: null };
+  const baseDoc = applyChanges(doc, [{ kind: 'replaceVisit', visitId: doc.core.visits[0].id, place: bareMuseum, title: '现代美术馆',
+    timing: null, minimumStayMinutes: null, costMinor: null, internalWalkMeters: null, openingWindow: null }]);
+  assert.equal(baseDoc.ok, true, JSON.stringify(baseDoc.findings));
+  const cleanDoc = baseDoc.document;
+  const prompt = '参考用户给定事实：\n茶室小憩：内部步行 120 米，营业 10:00-22:00，人均 60 元';
+
+  const fixture = modelFixture([
+    { calls: [['search_places', { city: '苏州', query: '现代美术馆' }]] },
+    { calls: [['submit_plan', { summary: '试图通过改名嫁接茶室事实', changes: [
+      { kind: 'addVisit', dayId: cleanDoc.core.days[0].id, placeId: bareMuseum.id, title: '茶室小憩', timing: { arrival: '14:00', depart: '15:30' }, minimumStayMinutes: 60 },
+      { kind: 'updateVisit', visitId: cleanDoc.core.visits.find(v => v.placeId === park.id)?.id ?? cleanDoc.core.visits[1].id, title: '茶室小憩' },
+    ], routeSourceKeys: [] }]] },
+  ]);
+  const result = await runAgnesPlanner({ document: cleanDoc, prompt, mode: 'adjust',
+    places: new Map([[bareMuseum.id, bareMuseum]]), routes: new Map(), signal: new AbortController().signal,
+    searchPlaces: async () => [bareMuseum], estimateRoutes: routeTransport },
+  { apiKey: 'k', baseURL: 'https://model.invalid/v1', modelId: 'fixture-model', fetch: fixture.fetch });
+
+  const adds = result.proposal.changes.filter(c => c.kind === 'addVisit');
+  assert.equal(adds.length, 1, JSON.stringify(result.validation));
+  assert.equal(adds[0].place.id, bareMuseum.id);
+  assert.equal(adds[0].title, '茶室小憩');
+  assert.equal(adds[0].internalWalkMeters, null, 'title match must NOT graft 120m user walk onto bareMuseum');
+  assert.equal(adds[0].costMinor, null, 'title match must NOT graft 60 CNY cost');
+  assert.equal(adds[0].openingWindow, null, 'title match must NOT graft opening hours');
+
+  const updates = result.proposal.changes.filter(c => c.kind === 'updateVisit');
+  for (const u of updates) {
+    assert.equal(u.internalWalkMeters, undefined, 'updateVisit must not graft internalWalkMeters via title');
+    assert.equal(u.costMinor, undefined, 'updateVisit must not graft costMinor via title');
+  }
+});
+
 test('online FEASIBLE is reachable from user-declared venue facts and updateVisit preserves user-verified walk', async () => {
   const { doc, places: { museum }, routeTransport } = makePlannerTrip();
   const prompt = `安排一个上午室内活动。\n用户给定事实：\n室内美术馆：内部步行 80 米，营业 09:00-18:00，人均 50 元`;

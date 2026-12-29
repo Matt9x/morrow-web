@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { evaluateCommand } from '@morrow/domain';
 import { AmapError } from '@morrow/amap';
-import { createSampleTrip, createTripDocument } from '@morrow/web-core';
+import { applyChanges, createSampleTrip, createTripDocument } from '@morrow/web-core';
 import { createApp, mergePrivateFields, projectForActor } from '../src/app.ts';
 
 function sseEvents(body) {
@@ -115,7 +115,11 @@ test('cross-device sync uses domain CAS, idempotent replay, and isolates private
   assert.equal(conflict.json().error.code, 'OP_ID_CONFLICT');
 
   // Private projection & merge invariants across creator and editor member-b.
-  const baseDoc = tripNow;
+  const seededPlace = { id: 'poi-sync-1', name: '测试展馆', coordinate: null, address: null, adcode: null, provenance: 'USER', retrievedAt: null, expiresAt: null, applicableDate: null, estimated: false };
+  const seededVisit = applyChanges(tripNow, [{ kind: 'addVisit', dayId: tripNow.core.days[0].id, place: seededPlace, title: '测试展馆', timing: null, minimumStayMinutes: null, costMinor: 1000 }]);
+  assert.equal(seededVisit.ok, true, JSON.stringify(seededVisit.findings));
+  const baseDoc = seededVisit.document;
+  const realVisitId = baseDoc.core.visits.at(-1).id;
   let core = baseDoc.core; const ledger = [];
   for (const [actorId, opId, body] of [[creator, 'n-a', 'A的私密备注'], ['member-b', 'n-b', 'B的私密备注']]) {
     const ev = evaluateCommand(core, { kind: 'upsertPrivateNote', opId, tripId: core.trip.id, expectedMembershipVersion: core.trip.membershipVersion,
@@ -123,7 +127,7 @@ test('cross-device sync uses domain CAS, idempotent replay, and isolates private
     assert.equal(ev.status, 'TRANSITION', JSON.stringify(ev));
     core = ev.next; ledger.push(ev.pendingOperation);
   }
-  const withBooking = { ...baseDoc, core, visitDetails: { ...baseDoc.visitDetails, [baseDoc.core.visits[0]?.id ?? 'v-none']: { mustVisit: false, costMinor: null, internalWalkMeters: null, openingWindow: null, booking: { category: 'other', confirmedAt: null, trainCode: null, remark: '私有票据' } } } };
+  const withBooking = { ...baseDoc, core, visitDetails: { ...baseDoc.visitDetails, [realVisitId]: { ...baseDoc.visitDetails[realVisitId], booking: { category: 'other', confirmedAt: null, trainCode: null, remark: '私有票据' } } } };
   const stored = { tripId: baseDoc.id, ownerScope: 's', actorId: creator, document: withBooking, ledger, revision: 1, planningVersion: core.trip.planningVersion, updatedAt: Date.now() };
   const viewA = projectForActor(stored, creator);
   const viewB = projectForActor(stored, 'member-b');

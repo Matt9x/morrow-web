@@ -923,20 +923,17 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
   // ---------- Cross-device trip & conversation sync (SQLite + domain CAS + private view isolation) ----------
 
   /**
-   * Resolve the caller's domain actor for a stored trip from auth.session.actorId (never stored.actorId):
+   * Resolve the caller's domain actor for a stored trip (never stored.actorId):
    * - If session.actorId is an active member, use it directly.
-   * - Unbound default-scope sessions (same ownerScope household/browser principal) bind once to trip creator
-   *   and persist that binding onto session.actorId.
+   * - Unbound default-scope sessions (same ownerScope household/browser principal) act as THIS trip's creator
+   *   per request WITHOUT mutating or persisting session.actorId, so the same browser can own many trips
+   *   (each TripDocument gets its own random creatorId).
    * - Sessions explicitly bound to a non-member identity get null (403), never a silent fallback to creator.
    */
   function resolveCallerActor(stored: StoredTrip, session: Session): string | null {
     const isActiveMember = (id: string) => stored.document.core.trip.members.some(m => m.actorId === id && m.active);
     if (isActiveMember(session.actorId)) return session.actorId;
-    if (session.actorId === defaultSessionActorId(session.ownerScope)) {
-      session.actorId = stored.document.core.trip.creatorId;
-      persistSession(session);
-      return session.actorId;
-    }
+    if (session.actorId === defaultSessionActorId(session.ownerScope)) return stored.document.core.trip.creatorId;
     return null;
   }
 
@@ -997,7 +994,7 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
       revision: existing?.revision ?? 0, planningVersion: nextDoc.core.trip.planningVersion, updatedAt: now(),
     }, expectedRevision, expectedPlanningVersion);
     if (!stored.ok) return errorReply(reply, 409, 'STALE_REVISION', 'Trip changed on another device; pull and retry.', { currentRevision: stored.currentRevision });
-    return { document: projectForActor(stored.trip, auth.session.actorId), revision: stored.trip.revision, planningVersion: stored.trip.planningVersion };
+    return { document: projectForActor(stored.trip, actorId), revision: stored.trip.revision, planningVersion: stored.trip.planningVersion };
   });
 
   app.post('/api/sync/trips/:id/commands', async (req: any, reply) => {
@@ -1018,8 +1015,10 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
     }
     const dayDetails = { ...stored.document.dayDetails };
     for (const day of result.next.days) if (!dayDetails[day.id]) dayDetails[day.id] = { anchor: null, endAnchor: null, legs: [] };
+    const liveVisitIds = new Set(result.next.visits.map(v => v.id));
+    const visitDetails = Object.fromEntries(Object.entries(stored.document.visitDetails).filter(([id]) => liveVisitIds.has(id)));
     const nextDoc: TripDocument = {
-      ...stored.document, core: result.next, dayDetails, updatedAt: new Date(now()).toISOString(),
+      ...stored.document, core: result.next, dayDetails, visitDetails, updatedAt: new Date(now()).toISOString(),
     };
     try { TripDocumentSchema.parse(nextDoc); } catch { return errorReply(reply, 409, 'INVALID_COMMAND', 'Command would produce an incompatible trip projection.'); }
     const nextLedger = [...stored.ledger, result.pendingOperation];

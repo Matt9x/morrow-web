@@ -65,7 +65,10 @@ export function mergePrivateFields(storedDoc: TripDocument, incomingDoc: TripDoc
     ],
     tombstones: [...tombstones.values()],
   };
-  const visitDetails: TripDocument['visitDetails'] = { ...incomingDoc.visitDetails };
+  const liveVisitIds = new Set(incomingCore.visits.map(v => v.id));
+  const visitDetails: TripDocument['visitDetails'] = Object.fromEntries(
+    Object.entries(incomingDoc.visitDetails).filter(([id]) => liveVisitIds.has(id)),
+  );
   const isCreator = domainActorId === storedDoc.core.trip.creatorId;
   if (!isCreator) {
     // Booking is creator-private and omitted from peer projections:
@@ -77,7 +80,8 @@ export function mergePrivateFields(storedDoc: TripDocument, incomingDoc: TripDoc
       visitDetails[visitId] = rest;
     }
     for (const [visitId, details] of Object.entries(storedDoc.visitDetails)) {
-      if (!details.booking) continue;
+      // Only keep bookings on visits that still exist in the merged itinerary (never resurrect orphan details).
+      if (!details.booking || !incomingCore.visits.some(v => v.id === visitId)) continue;
       const base = visitDetails[visitId] ?? {
         mustVisit: details.mustVisit, costMinor: details.costMinor,
         internalWalkMeters: details.internalWalkMeters, openingWindow: details.openingWindow,

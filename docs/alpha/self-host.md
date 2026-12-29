@@ -51,7 +51,7 @@
 
 成员身份与视图隔离规则（HTTP 层严格以调用方 `auth.session.actorId` 为准，绝不回退使用行程 `stored.actorId`）：
 
-- 默认家庭会话（未显式指定 `actorId`）首次访问行程时绑定为该行程的创建者，实现「电脑排、手机改」无感同步；也可在 `POST /api/session` 请求体传 `actorId`（1–80 位字母数字/`-`/`_`），把该会话显式绑定为某个行程成员身份。
+- 默认会话（未显式指定 `actorId`）按每次请求解析为**当前所访问行程**的创建者（不修改也不落盘 `session.actorId`，因此同一浏览器可同时拥有并同步多个各自独立 `creatorId` 的行程），实现「电脑排、手机改」无感同步；也可在 `POST /api/session` 请求体传 `actorId`（1–80 位字母数字/`-`/`_`），把该会话显式绑定为某个固定成员身份。
 - 显式绑定的 `session.actorId` 必须是该行程 `members` 中的 `active` 成员才能读取或写入：非成员一律返回 `403 NOT_AUTHORIZED`（不会冒充创建者）；`viewer` 角色可被 `evaluateCommand` 拒绝公共编辑命令，但仍能写自己的私人备注（`receipt.actorId` 为 `viewer` 自身）。
 - `booking` 是创建者私人字段：创建者提交时以创建者输入为准（允许删除预订）；非创建者提交的对等视图不含 `booking`，服务端既保留原预订不被误删，也会剥除伪造写入的 `booking`。
 
