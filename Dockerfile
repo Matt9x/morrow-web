@@ -4,6 +4,7 @@ RUN corepack enable && corepack prepare pnpm@11.25.0 --activate
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc tsconfig.web.json ./
 COPY packages/domain ./packages/domain
 COPY packages/protocol ./packages/protocol
+COPY packages/amap ./packages/amap
 COPY packages/web-core ./packages/web-core
 COPY packages/web-store ./packages/web-store
 COPY services/planner-api ./services/planner-api

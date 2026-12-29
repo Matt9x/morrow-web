@@ -11,4 +11,6 @@ playwright-report/
 !.env.example
 *.log
 *.tsbuildinfo
+.data/
+eval-results/
 __pycache__/

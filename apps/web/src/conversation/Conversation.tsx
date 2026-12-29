@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowRight, Check, ChevronDown, Eye, Lock, Send, Square, X } from 'lucide-react';
 import type { PlanProposal, TripDocument, ValidationFinding } from '@morrow/web-core';
 import { BrandMark } from '../components/brand-mark';
@@ -7,18 +7,28 @@ import { Textarea } from '../components/ui/textarea';
 import { shortcuts } from './suggestions';
 import type { DiffLine, ReviewTarget } from './diff';
 
-export type Turn = { question: string; reply: string; detail: string; status?: string };
+export type Turn = {
+  question: string; reply: string; detail: string; status?: string;
+  clarification?: { kind: 'choices' | 'question'; prompt: string; options: string[]; multi?: boolean };
+};
 type Props = {
   doc: TripDocument; day: TripDocument['core']['days'][number]; turns: Turn[];
   busy: boolean; routeBusy: boolean; prompt: string; setPrompt: (text: string) => void; onSend: (text: string) => void; onStop: () => void;
   proposal: PlanProposal | null; changes: DiffLine[]; previewing: boolean; status: string; trace: string[];
   protectedNames: string[]; conflicts: ValidationFinding[]; temporary: number;
+  alternatives?: PlanProposal[];
+  onSelectAlternative?: (proposal: PlanProposal) => void;
   onPreview: (mode: 'hover' | 'pin' | 'leave', dayId?: string, item?: ReviewTarget) => void; onUnlock: (id: string) => void;
   onApply: () => void; onDiscard: () => void;
 };
 
 export function Conversation({ doc, day, turns, busy, routeBusy, prompt, setPrompt, onSend, onStop, proposal, changes, previewing,
-  protectedNames, conflicts, temporary, onPreview, onUnlock, onApply, onDiscard, trace, status }: Props) {
+  protectedNames, conflicts, temporary, onPreview, onUnlock, onApply, onDiscard, trace, status, alternatives = [], onSelectAlternative }: Props) {
+  const [multiSelections, setMultiSelections] = useState<Record<string, string[]>>({});
+  const toggleMulti = (promptText: string, option: string) => setMultiSelections(current => {
+    const selected = current[promptText] ?? [];
+    return { ...current, [promptText]: selected.includes(option) ? selected.filter(item => item !== option) : [...selected, option] };
+  });
   const feed = useRef<HTMLDivElement>(null);
   const current = turns.at(-1);
   const validation = proposal?.validation;
@@ -64,11 +74,33 @@ export function Conversation({ doc, day, turns, busy, routeBusy, prompt, setProm
           <div><strong>向野</strong>
             <p>{turn.reply || (index === turns.length - 1 && busy ? status : '')}{index === turns.length - 1 && busy && <span className="stream-caret" />}</p>
             {turn.detail && <div className="execution">{turn.detail}{turn.status && <span> · {turn.status}</span>}</div>}
+            {turn.clarification && turn.clarification.options.length > 0 && <div className="clarification-card" role="group" aria-label="澄清选项">
+              <p className="clarification-prompt">{turn.clarification.prompt}</p>
+              <div className="clarification-options">
+                {turn.clarification.options.map(option => {
+                  const selected = (multiSelections[turn.clarification!.prompt] ?? []).includes(option);
+                  return <button type="button" key={option} disabled={busy || routeBusy || temporary > 0}
+                    className={turn.clarification!.multi && selected ? 'choice-chip selected' : 'choice-chip'}
+                    aria-pressed={turn.clarification!.multi ? selected : undefined}
+                    onClick={() => { if (turn.clarification!.multi) toggleMulti(turn.clarification!.prompt, option); else onSend(option); }}>
+                    {option}
+                  </button>;
+                })}
+              </div>
+              {turn.clarification.multi && <Button size="sm" variant="outline" disabled={busy || routeBusy || temporary > 0 || !(multiSelections[turn.clarification.prompt]?.length)}
+                onClick={() => onSend((multiSelections[turn.clarification!.prompt] ?? []).join('、'))}>发送所选</Button>}
+            </div>}
           </div>
         </div>
       </div>)}
       {busy && current?.reply && <p className="stream-status">{status}</p>}
       {trace.length > 0 && <details className="chat-trace"><summary>本次修正记录</summary><ol className="agent-trace">{trace.map((message,i) => <li key={i}>{message}</li>)}</ol></details>}
+      {proposal && alternatives.length > 0 && onSelectAlternative && <div className="alternative-switcher" role="group" aria-label="对比备选方案">
+        <span>对比方案</span>
+        {alternatives.map((alt, index) => <Button key={alt.id} size="sm" variant="outline" disabled={busy} onClick={() => onSelectAlternative(alt)}>
+          {alt.summary.length > 24 ? alt.summary.slice(0, 24) + '…' : alt.summary || `备选 ${index + 1}`}
+        </Button>)}
+      </div>}
       {proposal && <article className="proposal-review"
         onMouseEnter={hoverCard}
         onMouseLeave={() => onPreview('leave')}>

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { createTripDocument, applyChanges, applyProposal } from '@morrow/web-core';
 import { runAgnesPlanner } from '../src/planner.ts';
 import { factKey } from '../src/route-query.ts';
-import { createApp, loadConfig } from '../src/app.ts';
+import { createApp, loadConfig, runMapRequestCap } from '../src/app.ts';
+import { StreamValidator } from '@morrow/protocol';
 
 const date = '2030-02-03';
 const at = clock => date + 'T' + clock + ':00+08:00';
@@ -69,8 +70,7 @@ async function runRepair(outcome) {
     if (turn===3) return [submit('15:50',30)];
     if (turn===4 && outcome==='ask') return [['ask_clarification',{question:'能否换到近馆？',choices:['换馆','保留原计划']}]];
     if (turn===4) return [routeQuery('15:15')];
-    if (turn===5 && outcome==='never-submit') return [['search_places',{city:'苏州',query:'备选'}]];
-    if (turn===6 && outcome==='never-submit') return [['search_places',{city:'苏州',query:'再找'}]];
+    if (turn>=5 && outcome==='never-submit') return [['search_places',{city:'苏州',query:'备选'+turn}]];
     if (outcome==='missing') {
       const [name,args]=submit('15:15',25);
       args.changes[1].routeKeys = legs.filter(r=>r.fromPlaceId!=='gallery').map(factKey);
@@ -82,7 +82,7 @@ async function runRepair(outcome) {
     routes:new Map(legs.map(r=>[factKey(r),r])), signal:signal.signal, searchPlaces: async()=>[],
     estimateRoutes:async(from,to,_mode,_day,_signal,time)=>{ queries.push(time);return outcome==='missing'&&time==='15:15'?[]:[route(from.id,to.id,time,time==='15:50'?30:outcome==='second-conflict'?80:25)]; },
     onStatus: (status,message)=>{stages.push({status,message});if(outcome==='cancel'&&status==='first_proposal_rejected')signal.abort(new Error('cancel fixture'));} };
-  const result = await runAgnesPlanner(input,{...config,fetch});
+  const result = await runAgnesPlanner(input,{...config,maxSteps:{adjust:6},repairSteps:3,fetch});
   assert.deepEqual(doc,original);
   return {result, doc, stages, turns,queries};
 }
@@ -102,7 +102,7 @@ test('timed repair rejects a missed train, queries an alternative, then validate
   }
 });
 
-test('repair stops after the second conflict or the three extra model steps',async()=>{
+test('repair stops after the second evaluated conflict or the configured step budget',async()=>{
   for(const [outcome,limit] of [['second-conflict',5],['never-submit',6]]) {
     const {result,turns,stages}=await runRepair(outcome);
     assert.equal(result.validation.status,'CONFLICT');
@@ -136,9 +136,9 @@ test('a cold planning session streams conflict as a terminal status without an a
   const {doc}=makeTrip();
   const settings=loadConfig({}, {MORROW_MODEL_API_KEY:'test',MORROW_MODEL_BASE_URL:'https://model.invalid/v1',MORROW_MODEL_ID:'test-id'});
   assert.equal(settings.modelId,'test-id');assert.equal(settings.modelApiKey,'test');assert.equal(settings.modelBaseUrl,'https://model.invalid/v1');
-  const app = await createApp({...settings,liveEnabled:true,quotaConfirmed:true,amapWebKey:'test-map'},{
+  const app = await createApp({logger:false,...settings,liveEnabled:true,quotaConfirmed:true,amapWebKey:'test-map'},{
     runPlanner:async input=>{
-      assert.equal(input.places.size,0);
+      assert.ok(input.places.size >= 5, 'cold session places are prewarmed from document placeDetails/anchors');
       input.onStatus('first_proposal_rejected','首案赶不上车');
       return {proposal:{changes:[{}]},validation:{status:'CONFLICT',findings:[{code:'CONNECTION_TOO_LATE',severity:'FAIL',message:'仍然赶不上车'}]}};
     }
@@ -148,19 +148,22 @@ test('a cold planning session streams conflict as a terminal status without an a
     const session=await app.inject({method:'POST',url:'/api/session',headers,payload:{}});
     const response=await app.inject({method:'POST',url:'/api/plan-runs',headers:{...headers,cookie:session.headers['set-cookie'].split(';')[0],
       'x-csrf-token':session.json().csrfToken},payload:{document:doc,prompt:'雨天改程',mode:'adjust'}});
-    assert.equal(response.statusCode,200);const events=response.body.trim().split('\n\n').map(s=>JSON.parse(s.slice(6)));
-    assert.ok(events.every(e=>e.type!=='proposal')); assert.equal(events.at(-1).status,'conflict');
-    assert.equal(events.filter(e=>e.type==='status'&&e.status==='first_proposal_rejected').length,1);
+    assert.equal(response.statusCode,200);
+    const events=response.body.trim().split(/\r?\n\r?\n/).map(s=>JSON.parse(s.replace(/^data: /,''))).filter(Boolean);
+    const validator = new StreamValidator(); for (const event of events) validator.accept(event); validator.finish();
+    assert.ok(events.every(e=>!(e.type==='card'&&e.card.kind==='plan'))); assert.equal(events.at(-1).outcome,'conflict');
+    assert.equal(events.filter(e=>e.status==='first_proposal_rejected').length,1);
   } finally {await app.close();}
 });
 
 test('map spending is shared across rejection and repair within the same run',async()=>{
   const {doc}=makeTrip();
   let calls=0;
-  const app=await createApp({liveEnabled:true,quotaConfirmed:true,modelApiKey:'fixture',amapWebKey:'fixture',mapSessionLimit:25},{
+  const cap = runMapRequestCap('adjust');
+  const app=await createApp({logger:false,liveEnabled:true,quotaConfirmed:true,modelApiKey:'fixture',amapWebKey:'fixture',mapSessionLimit:cap+10},{
     searchPlaces:async()=>{ calls++; return []; },
     runPlanner:async input=>{
-      for(let i=0;i<19;i++) await input.searchPlaces('苏州','原方案地点'+i,input.signal);
+      for(let i=0;i<cap-1;i++) await input.searchPlaces('苏州','原方案地点'+i,input.signal);
       input.onStatus('first_proposal_rejected','首案冲突');
       await input.searchPlaces('苏州','替代地点',input.signal);
       await assert.rejects(input.searchPlaces('苏州','额外地点',input.signal),/REQUEST_CAP/);
@@ -172,7 +175,7 @@ test('map spending is shared across rejection and repair within the same run',as
     const session=await app.inject({method:'POST',url:'/api/session',headers,payload:{}});
     const response=await app.inject({method:'POST',url:'/api/plan-runs',headers:{...headers,cookie:session.headers['set-cookie'].split(';')[0],
       'x-csrf-token':session.json().csrfToken},payload:{document:doc,prompt:'比较替代安排',mode:'adjust'}});
-    assert.equal(calls,20); assert.match(response.body,/"status":"incomplete"/);
+    assert.equal(calls,cap); assert.match(response.body,/"outcome":"incomplete"/);
   } finally {await app.close();}
 });
 
@@ -180,7 +183,7 @@ test('adjustment timeout stays at 90 seconds across the repair boundary',async t
   const {doc}=makeTrip();
   let report, started;
   const entered = new Promise(resolve=>{started=resolve;});
-  const app=await createApp({liveEnabled:true,quotaConfirmed:true,modelApiKey:'fixture',amapWebKey:'fixture'},{
+  const app=await createApp({logger:false,liveEnabled:true,quotaConfirmed:true,modelApiKey:'fixture',amapWebKey:'fixture'},{
     runPlanner:async input=>{
       report=input.onStatus;
       started();
@@ -198,7 +201,8 @@ test('adjustment timeout stays at 90 seconds across the repair boundary',async t
     report('first_proposal_rejected','首案冲突');
     t.mock.timers.tick(1_000);
     const response=await result;
-    assert.match(response.body,/"status":"TIMEOUT"/);
-    assert.doesNotMatch(response.body,/"type":"proposal"/);
+    assert.match(response.body,/"errorCode":"TIMEOUT"/);
+    assert.match(response.body,/"code":"timeout"/);
+    assert.doesNotMatch(response.body,/"kind":"plan"/);
   } finally {t.mock.timers.reset();await app.close();}
 });

@@ -10,4 +10,8 @@ services:
       NODE_ENV: production
       HOST: 0.0.0.0
       PORT: 4174
+      # Port is published on host 127.0.0.1 only; keep LAN mode off and trust only bridge-gateway peers
+      # that also send a loopback Host header (container sees gateway IP, not 127.0.0.1).
+      ALLOW_LAN: 'false'
+      TRUST_CONTAINER_PROXY: 'true'
     restart: "no"

@@ -6,6 +6,9 @@ import { runAgnesPlanner } from '../src/planner.ts';
 test('Agnes SDK loop executes fixture search and submits only the retrieved candidate', async () => {
   const doc = createSampleTrip('杭州', 1);
   doc.request.totalBudgetMinor = 1_000_000; // Explicit current constraint differs from the legacy snapshot budget.
+  doc.request.naturalLanguage = 'INJECT_NATURAL_LANGUAGE_SENTINEL';
+  doc.core.tripPreferences.push({ id: 'pref-1', tripId: doc.core.trip.id, version: 1, creatorId: doc.core.trip.creatorId, dimension: 'pace', values: ['relaxed'] });
+  doc.confirmedDecisions.push('用户已确认保留早班高铁');
   doc.core.trip.currency = 'JPY';
   doc.core.privateNotes.push({ id: 'private-note-canary', tripId: doc.core.trip.id, version: 1, creatorId: doc.core.trip.creatorId, visitId: null, body: 'PRIVATE_ONLY_SENTINEL' });
   doc.core.privateRevisions.push({ actorId: 'PRIVATE_MEMBER_SENTINEL', revision: 9 });
@@ -24,15 +27,22 @@ test('Agnes SDK loop executes fixture search and submits only the retrieved cand
   };
   const result = await runAgnesPlanner({ document: doc, prompt: '安排一天', mode: 'generate', places: new Map(), routes: new Map(), signal: new AbortController().signal,
     searchPlaces: async () => [place], estimateRoutes: async () => [] }, { apiKey: 'fixture-token', baseURL: 'https://model.fixture/v1', fetch: fetchFixture });
-  // A valid terminal submission ends the SDK loop immediately, without another paid model turn.
-  assert.equal(calls.length, 2);
+  // Route-missing UNKNOWN (no anchors/legs in doc) triggers one canRepairRouteGap REPAIR_ONCE pass (turn 3 returns text);
+  // the first DRAFT proposal is still returned and schema/route failures never consumed extra attempts.
+  assert.equal(calls.length, 3);
   const modelMessages = JSON.stringify(calls[0].messages);
   assert.doesNotMatch(modelMessages, /PRIVATE_ONLY_SENTINEL|PRIVATE_MEMBER_SENTINEL|privateNotes|privateRevisions|members/);
   const systemPrompt = calls[0].messages[0].content;
-  const projectionStart = systemPrompt.indexOf('当前公开规划视图=') + '当前公开规划视图='.length;
-  const projectionEnd = systemPrompt.indexOf('。模式=', projectionStart);
-  const projection = JSON.parse(systemPrompt.slice(projectionStart, projectionEnd));
-  assert.deepEqual(Object.keys(projection).sort(), ['budget', 'days', 'places', 'visits']);
+  const contextMessage = calls[0].messages.find(message => message.role === 'user' && typeof message.content === 'string' && message.content.includes('<morrow_context>\n')).content;
+  assert.doesNotMatch(systemPrompt, /INJECT_NATURAL_LANGUAGE_SENTINEL/);
+  assert.match(contextMessage, /INJECT_NATURAL_LANGUAGE_SENTINEL/);
+  const rawContext = contextMessage.split('<morrow_context>\n')[1].split('\n</morrow_context>')[0];
+  const context = JSON.parse(rawContext);
+  const projection = context.projection;
+  assert.deepEqual(Object.keys(projection).sort(), ['budget', 'confirmedDecisions', 'days', 'places', 'preferences', 'tripPreferences', 'unscheduledPlaces', 'visits']);
+  assert.deepEqual(projection.confirmedDecisions, ['用户已确认保留早班高铁']);
+  assert.deepEqual(projection.tripPreferences, [{ dimension: 'pace', values: ['relaxed'] }]);
+  assert.ok(!JSON.stringify(calls[0].messages).includes('actorPreferences'));
   assert.equal(projection.budget.amountMinor, doc.request.totalBudgetMinor);
   assert.equal(projection.budget.currency, 'JPY');
   assert.equal(projection.budget.minorUnitExponent, 0);
@@ -65,9 +75,9 @@ test('fake model cannot promote an unknown visit cost by supplying zero', async 
   assert.equal(result.proposal.validation.status, 'DRAFT');
 });
 
-test('tool loop stops at six generation calls and three adjustment calls', async () => {
+test('tool loop uses widened generation (18) and adjustment (10) step budgets by default', async () => {
   const doc = createSampleTrip('杭州', 1);
-  for (const [mode, expected] of [['generate', 6], ['adjust', 3]]) {
+  for (const [mode, expected] of [['generate', 18], ['adjust', 10]]) {
     let calls = 0;
     const fetchFixture = async (_url, init) => {
       JSON.parse(init.body); calls++;
@@ -123,7 +133,8 @@ test('a timed route lookup exposes distinct references and a replacement preview
   assert.equal(new Set(toolResponses[1].routeKeys).size, 2);
   assert.deepEqual(toolResponses[1].routeKeys, toolResponses[2].routeKeys);
   assert.equal(toolResponses[3].error, 'PLACE_NOT_RETRIEVED');
-  const projection = JSON.parse(calls[0].messages[0].content.split('当前公开规划视图=')[1].split('。模式=')[0]);
+  const ctxText = calls[0].messages.find(m => m.role === 'user' && typeof m.content === 'string' && m.content.includes('<morrow_context>\n')).content;
+  const projection = JSON.parse(ctxText.split('<morrow_context>\n')[1].split('\n</morrow_context>')[0]).projection;
   assert.deepEqual(projection.visits[0].protection, { locked: true, reason: 'manual' });
   assert.equal(projection.visits[0].bufferBeforeMinutes, 20);
   assert.equal(result.proposal.changes[0].place.id, 'last');

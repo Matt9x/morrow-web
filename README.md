@@ -54,10 +54,11 @@ pnpm web:demo
 
 ## 工作原理
 
-1. 用户输入目的地与行程要求，标记已完成活动、预约、固定车次和进站余量。
-2. 在线 Agent 用只读工具查询地点和按出发时刻匹配的路线，提出绑定原版本的改动。程序复算硬条件，标示超时、步行超限与证据不足。
-3. 调整模式遇到可修的硬冲突时，Agent 有一次补查与重提机会。两轮共享预算与截止时间。用户决定采用哪份方案；过期提案不能覆盖新编辑。
-4. 重要事实缺失时会保留草案。如果没有同时满足约束的方案，会说明哪条要求需要用户做决定。
+1. 用户输入目的地与行程要求，标记已完成活动、预约、固定车次和进站余量。刷新或打开旧行程时，网关与浏览器直连都会从 `placeDetails`、`dayDetails`、`facts` 预热既有地点与路线事实。
+2. 在线 Agent 用工具检索地点（含分类、室内外、营业说明、人均费用与城市代码）、周边候选、天气、步行/公交/驾车路线，也可跨城检索与对比门到门时长。程序自动保留未改动路段、按实际离开时刻补查缺失路段并把 `HH:MM` 转成带时区时间，再用规则引擎复算硬条件。
+3. 生成与调整模式遇到可修冲突或路线缺口时都有一次补查与重提机会；参数拼写错误不会消耗提交次数。也可用 `evaluate_candidates` 只读对比 2–3 个候选，界面支持切换对比多个方案；锁定项与硬约束不会被自动放宽。
+4. Agent 通过共享的 `@morrow/protocol` 事件流（单调阶段、`token`、`tool` 进度、`QuestionCard`/`ChoicesCard`/`PlanCard`、`usage` 与区分原因的终止事件）输出，SSE 带心跳保活。澄清选项可直接点击回复，多轮对话历史与 `confirmedDecisions`、共享偏好一起参与下一轮规划。
+5. 重要事实缺失时会保留草案。如果没有同时满足约束的方案，会说明哪条要求需要用户做决定。前后端共用 `@morrow/amap` 高德适配器（v5 `H-MM` 时间、`show_fields=cost`、`cost.duration` 与 `citycode`）。绝不冒认已核：`costMinor`、营业时间 `openingWindow`、场馆内部步行 `internalWalkMeters` 均禁止模型自填；高德未测的场馆内部步行保持 `null` 并判 `DRAFT` 待核（除非用户在原文档或对话中明确给出该场馆事实）；驾车过路费只记入按车计的 `tollsMinor`，不会按人数倍乘，也不会被当成完整打车/油费而误判预算已核。
 
 ## 开发与反馈
 
@@ -65,12 +66,14 @@ pnpm web:demo
 pnpm web:typecheck
 pnpm web:test
 pnpm web:cases
+pnpm web:eval
+pnpm web:eval:agent   # 默认离线脚本自检，不访问网络；真实模型评测见 docs/alpha/self-host.md
 pnpm web:build
 pnpm web:build:demo
 pnpm web:e2e:demo
 ```
 
-浏览器测试使用 Chrome。开发时可运行 `pnpm web:dev`。提交一个新冲突场景的方法见 [贡献指南](CONTRIBUTING.md)。本地候选、在线联测与公开部署的当前状态见 [发布记录](docs/alpha/release.md)。
+浏览器测试使用 Chrome。开发时可运行 `pnpm web:dev`。提交一个新冲突场景的方法见 [贡献指南](CONTRIBUTING.md)。本地候选、在线联测与公开部署的当前状态见 [发布记录](docs/alpha/release.md)。GitHub Actions `Check Morrow` 在针对 `main` 的 Pull Request 和手动 `workflow_dispatch` 时运行（覆盖 Ubuntu/Windows 类型检查与测试、离线 Agent 沙箱自检与构建、Chrome E2E）。
 
 代码采用 [MIT](LICENSE)。外部服务和第三方组件的归属见 [第三方说明](THIRD_PARTY_NOTICES.md)。
 

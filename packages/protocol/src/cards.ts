@@ -7,7 +7,8 @@
  *  starts narrow. */
 export type TextCard = { kind: 'text'; body: string };
 
-export type PlanCard = { kind: 'plan'; proposalId: string; days: PlanCardDay[] };
+export type PlanCard = { kind: 'plan'; proposalId: string; days: PlanCardDay[];
+  summary?: string; validationStatus?: 'FEASIBLE' | 'DRAFT' | 'CONFLICT' };
 
 export type PlanCardDay = { dayId: string; date: string; visits: PlanCardVisit[] };
 

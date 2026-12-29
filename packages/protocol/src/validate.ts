@@ -51,6 +51,9 @@ export class StreamValidator {
     }
     this.eventCount += 1;
 
+    if ('runId' in candidate && candidate.runId !== undefined && typeof candidate.runId !== 'string') {
+      throw new StreamProtocolError('MALFORMED_EVENT', 'runId must be a string when present');
+    }
     switch (candidate.type) {
       case 'stage': {
         const stage = (event as { stage?: unknown }).stage;
@@ -88,6 +91,16 @@ export class StreamValidator {
       case 'error':
         this.terminal = candidate.type;
         break;
+      case 'tool': {
+        const tool = event as { name?: unknown; phase?: unknown };
+        if (typeof tool.name !== 'string' || !tool.name) {
+          throw new StreamProtocolError('MALFORMED_EVENT', 'tool event requires a name');
+        }
+        if (tool.phase !== 'start' && tool.phase !== 'result') {
+          throw new StreamProtocolError('MALFORMED_EVENT', 'tool event phase must be start or result');
+        }
+        break;
+      }
       case 'token':
       case 'sources':
       case 'validation':

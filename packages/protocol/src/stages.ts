@@ -6,6 +6,7 @@
  *  `unknown` visible preserves the distinction between "the user stopped" and
  *  "we do not know why it stopped". */
 export type StopReason =
+  | 'completed'
   | 'timeout'
   | 'manual'
   | 'system_error'
@@ -14,7 +15,7 @@ export type StopReason =
   | 'unknown';
 
 export const KNOWN_STOP_REASONS: readonly StopReason[] = Object.freeze([
-  'timeout', 'manual', 'system_error', 'server_error', 'network_error',
+  'completed', 'timeout', 'manual', 'system_error', 'server_error', 'network_error',
 ]);
 
 /** Map a wire value onto a StopReason. Unrecognised values become `unknown`

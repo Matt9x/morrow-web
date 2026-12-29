@@ -23,11 +23,16 @@ export const TripRequestSchema = z.object({ city: nonempty, startDate: z.iso.dat
   mustVisit: z.array(nonempty), preferences: z.array(z.string()), naturalLanguage: z.string() }).strict();
 export const PlaceCandidateSchema = z.object({ id: nonempty, name: nonempty,
   coordinate: z.object({ latitude: z.number().min(-90).max(90), longitude: z.number().min(-180).max(180), crs: z.literal('GCJ-02') }).nullable(),
-  address: z.string().nullable(), adcode: z.string().nullable(), citycode: z.string().regex(/^\d{2,6}$/).optional(), ...fact.shape }).strict();
+  address: z.string().nullable(), adcode: z.string().nullable(), citycode: z.string().regex(/^\d{2,6}$/).optional(),
+  city: z.string().max(100).nullable().optional(), category: z.string().max(300).nullable().optional(),
+  typecode: z.string().max(30).nullable().optional(), openingHoursText: z.string().max(500).nullable().optional(),
+  averageCostMinor: money.optional(), indoorOutdoor: z.enum(['indoor', 'outdoor', 'mixed', 'unknown']).optional(),
+  distanceMeters: z.number().int().nonnegative().nullable().optional(), ...fact.shape }).strict();
 export const RouteFactSchema = z.object({ fromPlaceId: nonempty, toPlaceId: nonempty, mode: z.enum(['walk', 'transit', 'drive', 'unknown']),
   departureTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
   distanceMeters: z.number().int().nonnegative().nullable(), durationMinutes: z.number().int().nonnegative().nullable(),
   walkingMeters: z.number().int().nonnegative().nullable(), transfers: z.number().int().nonnegative().nullable(), fareMinor: money,
+  tollsMinor: money.optional(),
   segments: z.array(z.object({ mode: z.enum(['walk', 'bus', 'subway', 'unknown']), name: nonempty,
     distanceMeters: z.number().int().nonnegative().nullable(), durationMinutes: z.number().int().nonnegative().nullable() }).strict()).optional(),
   ...fact.shape }).strict();

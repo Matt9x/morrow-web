@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { applyProposal, createSampleTrip } from '@morrow/web-core';
 import { describeChanges } from './diff';
-import { offlinePlan, shortcuts, validatePreview } from './suggestions';
+import { offlinePlan, selectAlternativeProposal, shortcuts, validatePreview } from './suggestions';
 
 describe('offline conversation', () => {
   it('shows the trip currency and local time in a preview', () => {
@@ -55,5 +55,16 @@ describe('offline conversation', () => {
     doc.visitDetails[day.visitIds[1]!]!.protection = { locked: true };
     const checked = validatePreview(doc, { ...preview, validation: { status: 'FEASIBLE', findings: [] } });
     expect(checked.validation.status).toBe('CONFLICT');
+  });
+
+  it('selectAlternativeProposal revalidates locally and swaps without mutating temp unlock state', () => {
+    const doc = createSampleTrip();
+    const day = doc.core.days[0]!;
+    const primary = offlinePlan(doc, day, '下午下雨换室内').proposal!;
+    const optimisticAlt = { ...primary, id: 'alt-bad', baseRevision: 999, validation: { status: 'FEASIBLE' as const, findings: [] } };
+    const next = selectAlternativeProposal(doc, primary, [optimisticAlt], optimisticAlt);
+    expect(next.proposal.id).toBe('alt-bad');
+    expect(next.proposal.validation.status).toBe('CONFLICT'); // local validatePreview ran instead of trusting alt.validation
+    expect(next.alternatives.map(p => p.id)).toEqual([primary.id]);
   });
 });

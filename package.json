@@ -19,6 +19,7 @@
     "web:typecheck": "tsc --noEmit -p tsconfig.web.json",
     "web:e2e": "playwright test",
     "web:eval": "node scripts/web-eval.ts",
+    "web:eval:agent": "node --experimental-strip-types services/planner-api/evals/run.ts",
     "web:check": "pnpm web:typecheck && pnpm web:test && pnpm web:build"
   },
   "devDependencies": {

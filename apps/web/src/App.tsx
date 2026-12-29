@@ -7,7 +7,7 @@ import {
 } from 'lucide-react';
 import {
   applyChanges, reviewWithExceptions, createId, createSampleTrip, createTripDocument, exportBackup, exportMarkdown,
-  importBackup, isLocked, protectedAnchorFindings, readProtection, reusableTransit, routeLegAt, validatePlan,
+  importBackup, isLocked, protectedAnchorFindings, publicTripDocument, readProtection, reusableTransit, routeLegAt, validatePlan,
   amountText, currencyUnit, DEFAULT_CURRENCY, DEFAULT_TIME_ZONE, displayMoney, localInstant, parseAmount, tripClock,
 } from '@morrow/web-core';
 import type { PlanChange, PlanProposal, PlaceCandidate, ProtectionReason, TripDocument, TripRequest, ValidationFinding, ValidationResult } from '@morrow/web-core';
@@ -30,13 +30,14 @@ import ConnectionDrawer from './connections/ConnectionDrawer';
 import { CONNECTIONS_KEY, hasMap, hasModel, readConnections, readSavedConnections, type Connections } from './connections/config';
 import { testConnections, planInBrowser } from './providers/browser';
 import { gatewayRequest, planViaGateway } from './providers/gateway';
+import { pushSyncTripAfterApply } from './providers/sync';
 import { searchPlaces as searchAmap, estimateRoute, NetworkError } from './providers/amap';
 import BookingDialog, { BookingLinks } from './booking/BookingDialog';
 import { Count, EditionCover, EditionPicker, EditionStage, RailPrint, useEdition, useReadingProgress, type Edition } from './editions/Edition';
 import { cities, cityIds, islandCity, type City } from './island3d/cities';
 import { Conversation, type Turn } from './conversation/Conversation';
 import { describeChanges, type ReviewTarget } from './conversation/diff';
-import { offlinePlan, validatePreview } from './conversation/suggestions';
+import { offlinePlan, selectAlternativeProposal, validatePreview } from './conversation/suggestions';
 
 const Discovery = lazy(() => import('./family-discovery/Discovery.tsx'));
 const Repair = lazy(() => import('./family-repair/Repair.tsx'));
@@ -64,6 +65,18 @@ const placeFreshness = (source: PlaceCandidate | undefined, dayDate: string) => 
     : !source.retrievedAt || !source.expiresAt ? '时效未知' : placeFresh(source, dayDate) ? '有效' : '已过期';
 const itineraryDate = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', weekday: 'short' });
 const dateLabel = (date: string) => itineraryDate.format(new Date(`${date}T12:00:00`));
+function loadSavedTurns(tripId: string): Turn[] {
+  try {
+    const raw = localStorage.getItem(`morrow.turns.${tripId}`);
+    const parsed = raw ? JSON.parse(raw) as unknown : null;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(item => item && typeof item === 'object' && typeof (item as Turn).question === 'string' && typeof (item as Turn).reply === 'string')
+      .slice(-16) as Turn[];
+  } catch { return []; }
+}
+function saveLocalTurns(tripId: string, turns: Turn[]) {
+  try { localStorage.setItem(`morrow.turns.${tripId}`, JSON.stringify(turns.slice(-16))); } catch { /* Storage is optional. */ }
+}
 function errText(error: unknown) {
   if (!(error instanceof Error)) return '暂时无法完成，请重试。';
   if (error.message === 'STALE_REVISION' || error.message === 'CONFLICT') return '行程版本已更新或建议已过期，请刷新后重试。';
@@ -101,6 +114,8 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [bookingId, setBookingId] = useState<string | null>(null);
   const [turns, setTurns] = useState<Turn[]>([]);
+  const [alternatives, setAlternatives] = useState<PlanProposal[]>([]);
+  const turnsDocId = useRef<string | undefined>(undefined);
   const [pinned, setPinned] = useState<ReviewFocus | null>(null);
   const [hovered, setHovered] = useState<ReviewFocus | null>(null);
   const [useGateway, setUseGateway] = useState(false);
@@ -257,10 +272,15 @@ export default function App() {
   useEffect(clearReview, [doc?.id, doc?.revision]);
 
   useEffect(() => {
-    setTurns([]); setPrompt(''); setTrace([]); setProposal(null); setRightView(null); setMobilePane('itinerary');
+    turnsDocId.current = doc?.id;
+    setTurns(doc ? loadSavedTurns(doc.id) : []); setPrompt(''); setTrace([]); setProposal(null); setAlternatives([]);
+    setRightView(null); setMobilePane('itinerary');
     setBookingId(null); setPlaces([]); setSearchText(''); setManualPlace('');
     return () => { abortRef.current?.abort(); searchController.current?.abort(); routeController.current?.abort(); };
   }, [doc?.id]);
+  useEffect(() => {
+    if (doc && turnsDocId.current === doc.id) saveLocalTurns(doc.id, turns);
+  }, [doc, turns]);
 
   const switchConnections = (config: Connections, gateway = false) => {
     if (abortRef.current) cancelPlan();
@@ -334,7 +354,7 @@ export default function App() {
   };
 
   const discardKeepingProtection = () => {
-    setProposal(null); updateTurn({ status: '已保留原安排' });
+    setProposal(null); setAlternatives([]); setTempUnlocks([]); updateTurn({ status: '已保留原安排' });
   };
 
   const createTrip = async (request: TripRequest) => {
@@ -457,27 +477,60 @@ export default function App() {
     const started = performance.now();
     const { signal } = controller;
     const running = () => !signal.aborted && abortRef.current === controller;
+    const history = turns.slice(-8).flatMap(turn => [
+      { role: 'user' as const, content: turn.question },
+      { role: 'assistant' as const, content: turn.clarification
+        ? `${turn.reply}\n待选问题：${turn.clarification.prompt}\n选项：${turn.clarification.options.map((option, i) => `${i + 1}. ${option}`).join('；')}`
+        : turn.reply },
+    ]).filter(item => item.content.trim());
     setTurns(items => [...items.slice(-15), { question, reply: '', detail: '' }]);
-    setRightView('assistant'); setBusy(true); setTrace([]); setError(''); setOfferGateway(false); setFeedback(''); setProposal(null);
+    setRightView('assistant'); setBusy(true); setTrace([]); setError(''); setOfferGateway(false); setFeedback(''); setProposal(null); setAlternatives([]);
     setRunStatus('正在核对第 ' + (dayIndex + 1) + ' 天的安排…');
     const request = '当前查看第 ' + (dayIndex + 1) + ' 天（' + currentDay.date + '）。' + question;
     let streamed = '';
-    let result: { proposal?: PlanProposal; reply: string };
+    let usageLabel = '';
+    let clarification: Turn['clarification'];
+    let result: { proposal?: PlanProposal; reply: string; alternatives?: PlanProposal[]; clarification?: Turn['clarification'] };
     const showStatus = (message: string) => { if (running()) setRunStatus(message); };
     try {
       if (directModel) {
-        const draft = await planInBrowser(connections, doc, request, signal, chunk => {
-          if (!running() || streamed.length >= 160) return;
-          streamed = (streamed + chunk).slice(0, 160);
+        const direct = await planInBrowser(connections, doc, request, signal, chunk => {
+          if (!running() || streamed.length >= 2000) return;
+          streamed = (streamed + chunk).slice(0, 2000);
           updateTurn({ reply: streamed });
-        }, showStatus);
-        result = { proposal: draft, reply: streamed || '我整理了一份调整建议。' };
+        }, showStatus, {
+          history,
+          onClarification: item => {
+            clarification = { kind: 'choices', prompt: item.question, options: item.choices, multi: item.multi };
+            if (running()) updateTurn({ clarification });
+          },
+        });
+        const rawUsage = direct.usage as { inputTokens?: number; outputTokens?: number } | undefined;
+        if (rawUsage?.inputTokens !== undefined) usageLabel = `${(rawUsage.inputTokens ?? 0) + (rawUsage.outputTokens ?? 0)} tokens`;
+        const firstChoice = direct.clarifications[0];
+        clarification = clarification ?? (firstChoice ? { kind: 'choices', prompt: firstChoice.question, options: firstChoice.choices, multi: firstChoice.multi } : undefined);
+        result = {
+          proposal: firstChoice ? undefined : direct.proposal, alternatives: firstChoice ? [] : direct.alternatives.map(a => a.proposal),
+          reply: clarification ? `${clarification.prompt}（可选：${clarification.options.join(' / ')}）` : direct.reply || streamed || '我整理了一份调整建议。',
+          ...(clarification ? { clarification } : {}),
+        };
       } else if (gatewayModel) {
-        result = await planViaGateway(doc, csrfToken, request, signal, {
+        const gatewayResult = await planViaGateway(doc, csrfToken, request, signal, {
           onRun: id => { activeRunId.current = id; }, onStatus: showStatus,
           onTrace: message => setTrace(steps => [...steps, message]),
           onPreview: draft => { if (running()) setProposal(draft); },
-        });
+          onText: chunk => {
+            if (!running() || streamed.length >= 2000) return;
+            streamed = (streamed + chunk).slice(0, 2000);
+            updateTurn({ reply: streamed });
+          },
+          onClarification: card => {
+            clarification = card;
+            if (running()) updateTurn({ clarification: card });
+          },
+          onUsage: usage => { usageLabel = `${usage.promptTokens + usage.completionTokens} tokens`; },
+        }, { history, conversationId: doc.id });
+        result = { ...gatewayResult, ...(clarification ? { clarification } : {}) };
       } else {
         result = offlinePlan(doc, currentDay, question);
       }
@@ -499,12 +552,14 @@ export default function App() {
       if (currentTrip.current?.id !== doc.id || currentTrip.current.revision !== doc.revision)
         throw new Error('行程已改变，请基于当前版本重新规划。');
       if (draft && (directModel || gatewayModel)) draft = validatePreview(doc, draft);
+      result.alternatives = (result.alternatives ?? []).map(alt => validatePreview(doc, alt)).filter(alt => alt.id !== draft?.id);
       const conflicts = draft?.validation.findings.filter(f => f.severity === 'FAIL').length ?? 0;
       const affected = draft ? protectedAnchorFindings(doc, draft.changes).length : 0;
       const locks = affected ? '触及 ' + affected + ' 项保护' : '已保护 ' + protectedVisits.length + ' 项未动';
-      const detail = draft ? '规则校验 · ' + locks + ' · ' + conflicts + ' 硬冲突' : '未改动行程';
-      updateTurn({ reply, detail: detail + ' · ' + ((performance.now() - started) / 1000).toFixed(1) + 's' });
+      const detail = (draft ? '规则校验 · ' + locks + ' · ' + conflicts + ' 硬冲突' : '未改动行程') + (usageLabel ? ' · ' + usageLabel : '');
+      updateTurn({ reply, detail: detail + ' · ' + ((performance.now() - started) / 1000).toFixed(1) + 's', ...(result.clarification ?? clarification ? { clarification: result.clarification ?? clarification } : {}) });
       setProposal(draft ?? null);
+      setAlternatives(result.alternatives ?? []);
       if (draft && question === prompt.trim()) setPrompt('');
     } catch (e) {
       if (!running()) return;
@@ -538,7 +593,13 @@ export default function App() {
     try {
       const operationId = opId();
       const saved = await store.applyProposal(doc.id, proposal, { opId: operationId, unlockOnce: tempUnlocks });
-      setDoc(saved); setTrips(items => items.map(item => item.id === saved.id ? saved : item)); setLastOp(operationId); setProposal(null);
+      setDoc(saved); setTrips(items => items.map(item => item.id === saved.id ? saved : item)); setLastOp(operationId);
+      setProposal(null); setAlternatives([]); setTempUnlocks([]);
+      if (gatewayModel && csrfToken) {
+        void pushSyncTripAfterApply(saved, csrfToken).then(outcome => {
+          if (outcome.status === 'conflict') setFeedback('本地已保存；云端有其他设备更新，未覆盖远端');
+        }).catch(() => { setFeedback('本地已保存；云端同步暂未成功'); });
+      }
       if (view !== 'classic') tactileSound.perform(view, 'confirm', dayIndex);
       updateTurn({ status: '已应用' });
       const checked = validatePlan(saved); setFeedback(checked.status === 'FEASIBLE' ? '建议已应用' : '已应用，留有待核');
@@ -614,7 +675,7 @@ export default function App() {
         const cached = missingLegs > 0 && reusableTransit(routeLegAt(details, index), from.id, to!.id, currentDay.date, departureTime, now);
         if (cached) return cached;
         if (directMap) return estimateRoute(connections.amapKey, from, to!, 'transit', currentDay.date, departureTime, doc.request.city, signal);
-        const response = await gatewayRequest('routes/estimate', csrfToken, { city: doc.request.city, from, to, mode: 'transit', date: currentDay.date, departureTime }, signal);
+        const response = await gatewayRequest('routes/estimate', csrfToken, { city: doc.request.city, from, to, mode: 'transit', date: currentDay.date, departureTime, document: publicTripDocument(doc) }, signal);
         const data = await response.json() as { routes?: TripDocument['facts'] };
         const route = data.routes?.[0];
         if (!route) throw new Error(`“${from.name} → ${to!.name}”没有可用路线结果。`);
@@ -1046,6 +1107,13 @@ export default function App() {
           {currentDay && <Conversation doc={doc} day={currentDay} turns={turns} busy={busy} routeBusy={routeBusy} status={runStatus}
             prompt={prompt} setPrompt={setPrompt} onSend={question => void runPlan(question)} onStop={cancelPlan}
             proposal={proposal} changes={changes} previewing={previewing} trace={trace} protectedNames={protectedVisits.map(v => v.title)}
+            alternatives={alternatives} onSelectAlternative={alt => {
+              if (!doc) return;
+              const next = selectAlternativeProposal(doc, proposal, alternatives, alt);
+              setTempUnlocks([]);
+              setAlternatives(next.alternatives);
+              setProposal(next.proposal);
+            }}
             conflicts={anchorConflicts} temporary={tempUnlocks.length} onPreview={selectPreview} onUnlock={id => void unlockOnceAndRecompute(id)}
             onApply={() => void applyPlanProposal()} onDiscard={discardKeepingProtection} />}
           </aside>

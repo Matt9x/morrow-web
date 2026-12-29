@@ -69,12 +69,23 @@ describe('direct AMap web provider', () => {
     expect(route.expiresAt).toBeTruthy();
   });
 
-  it('requires AMap city codes for transit instead of substituting city names or adcodes', async () => {
-    const fetchMock = vi.fn();
+  it('resolves a missing citycode via regeo and fails with a dedicated error when resolution fails (never substitutes adcode)', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/v3/geocode/regeo') return response({ status: '1', regeocode: { addressComponent: { citycode: '0571' } } });
+      return response({ status: '1', route: { transits: [{ distance: '1000', duration: '600', segments: [] }] } });
+    });
     vi.stubGlobal('fetch', fetchMock);
-    await expect(estimateRoute(key, { ...place, citycode: undefined }, { ...place, id: 'poi-2' }, 'transit', '2026-12-15', undefined, '杭州', new AbortController().signal))
+    const route = await estimateRoute(key, { ...place, citycode: undefined }, { ...place, id: 'poi-2' }, 'transit', '2026-12-15', undefined, '杭州', new AbortController().signal);
+    expect(route.mode).toBe('transit');
+    const transitUrl = fetchMock.mock.calls.map(call => new URL(String(call[0]))).find(url => url.pathname.includes('transit'))!;
+    expect(transitUrl.searchParams.get('city1')).toBe('0571');
+
+    const failingFetch = vi.fn(async (_input: RequestInfo | URL) => response({ status: '1', regeocode: { addressComponent: {} } }));
+    vi.stubGlobal('fetch', failingFetch);
+    await expect(estimateRoute(key, { ...place, citycode: undefined, adcode: null }, { ...place, id: 'poi-2' }, 'transit', '2026-12-15', undefined, '杭州', new AbortController().signal))
       .rejects.toThrow('地点缺少高德公交城市代码，请重新搜索地点。');
-    expect(fetchMock).not.toHaveBeenCalled();
+    for (const call of failingFetch.mock.calls) expect(String(call[0])).not.toContain('transit');
   });
 
   it('estimates driving routes while retaining unrecognized segment modes as unknown', async () => {

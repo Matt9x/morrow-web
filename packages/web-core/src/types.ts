@@ -3,11 +3,17 @@ import type { TripSnapshot } from '@morrow/domain';
 export type Provenance = 'AMAP' | 'USER' | 'SYNTHETIC';
 export type FactProvenance = { provenance: Provenance; retrievedAt: string | null; expiresAt: string | null;
   applicableDate: string | null; estimated: boolean };
+export type IndoorOutdoor = 'indoor' | 'outdoor' | 'mixed' | 'unknown';
 export type PlaceCandidate = FactProvenance & { id: string; name: string;
-  coordinate: { latitude: number; longitude: number; crs: 'GCJ-02' } | null; address: string | null; adcode: string | null; citycode?: string };
+  coordinate: { latitude: number; longitude: number; crs: 'GCJ-02' } | null; address: string | null; adcode: string | null; citycode?: string;
+  /** AMap POI metadata (extensions=all), optional so older stored documents remain valid. */
+  city?: string | null; category?: string | null; typecode?: string | null; openingHoursText?: string | null;
+  averageCostMinor?: number | null; indoorOutdoor?: IndoorOutdoor; distanceMeters?: number | null };
 export type RouteFact = FactProvenance & { fromPlaceId: string; toPlaceId: string; departureTime?: string;
   mode: 'walk' | 'transit' | 'drive' | 'unknown'; distanceMeters: number | null; durationMinutes: number | null;
   walkingMeters: number | null; transfers: number | null; fareMinor: number | null;
+  /** Driving tolls per vehicle only. Never a full taxi/fuel fare and never multiplied by passenger count. */
+  tollsMinor?: number | null;
   segments?: Array<{ mode: 'walk' | 'bus' | 'subway' | 'unknown'; name: string; distanceMeters: number | null; durationMinutes: number | null }> };
 
 export type TripRequest = { city: string; startDate: string; dayCount: number; people: number; hotel: string | null;

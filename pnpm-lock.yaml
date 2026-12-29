@@ -41,9 +41,15 @@ importers:
       '@fontsource/noto-serif-sc':
         specifier: 5.3.2
         version: 5.3.2
+      '@morrow/amap':
+        specifier: workspace:*
+        version: link:../../packages/amap
       '@morrow/domain':
         specifier: workspace:*
         version: link:../../packages/domain
+      '@morrow/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
       '@morrow/web-core':
         specifier: workspace:*
         version: link:../../packages/web-core
@@ -106,6 +112,12 @@ importers:
         specifier: 8.3.6
         version: 8.3.6(@types/node@24.19.2)(jiti@2.7.0)
 
+  packages/amap:
+    dependencies:
+      '@morrow/web-core':
+        specifier: workspace:*
+        version: link:../web-core
+
   packages/domain: {}
 
   packages/protocol: {}
@@ -130,6 +142,15 @@ importers:
       '@ai-sdk/openai-compatible':
         specifier: 3.0.86
         version: 3.0.86(zod@4.6.7)
+      '@morrow/amap':
+        specifier: workspace:*
+        version: link:../../packages/amap
+      '@morrow/domain':
+        specifier: workspace:*
+        version: link:../../packages/domain
+      '@morrow/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
       '@morrow/web-core':
         specifier: workspace:*
         version: link:../../packages/web-core

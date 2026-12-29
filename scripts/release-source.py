@@ -103,7 +103,7 @@ def read_public(name):
     if name == ".gitattributes":
         return b"* text=auto eol=lf\n*.mp4 binary\n*.blend binary\n*.glb binary\n*.webp binary\n*.woff2 binary\n"
     if name == ".gitignore":
-        return b"node_modules/\n.pnpm-store/\n.cache/\ndist/\ndist-demo/\noutputs/\ntest-results/\nplaywright-report/\n.env\n.env.*\n!.env.example\n*.log\n*.tsbuildinfo\n__pycache__/\n"
+        return b"node_modules/\n.pnpm-store/\n.cache/\n.data/\ndist/\ndist-demo/\noutputs/\ntest-results/\nplaywright-report/\neval-results/\n.env\n.env.*\n!.env.example\n*.log\n*.tsbuildinfo\n__pycache__/\n"
     # Internal working-tree README discusses historical modules; the public entry is maintained separately.
     src = "README.web.md" if name == "README.md" and (ROOT / "README.web.md").exists() else name
     data = source_bytes(ROOT, src)
@@ -112,7 +112,7 @@ def read_public(name):
         pkg.update(name="morrow-web", version="0.1.0-alpha", license="MIT")
         pkg["scripts"] = {key: value for key, value in pkg["scripts"].items() if key.startswith("web:")}
         data = json_bytes(pkg)
-    elif name in {"packages/domain/package.json", "packages/protocol/package.json"}:
+    elif name in {"packages/domain/package.json", "packages/protocol/package.json", "packages/amap/package.json"}:
         pkg = json.loads(data)
         pkg.pop("scripts", None)  # Internal test commands refer to siblings outside the public workspace.
         data = json_bytes(pkg)
