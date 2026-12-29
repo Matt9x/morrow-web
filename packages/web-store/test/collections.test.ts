@@ -78,3 +78,49 @@ describe('P2 web-store transactional commits and undo for pool, checklists and n
     store.close();
   });
 });
+
+describe('non-creator actorId in store.apply and store.undo (High 3)', () => {
+  it('editor member bob adds/edits/undoes only his own private notes and checklist items while creator items and attribution stay intact', async () => {
+    const store = await openTripStore();
+    const sample = structuredClone(createSampleTrip('杭州', 1));
+    const creator = sample.core.trip.creatorId;
+    sample.core.trip.members.push({ actorId: 'bob', role: 'editor', active: true });
+    const saved = await store.save(sample, { expectedRevision: null, opId: 'seed-member-bob' });
+
+    // Creator (default actorId) writes her own private note & checklist first.
+    const afterCreator = await store.apply(saved.id, [
+      { kind: 'upsertPrivateNote', noteId: 'creator-pn', visitId: null, body: 'Alice 的私人备忘' },
+      { kind: 'upsertChecklistItem', scope: 'private', itemId: 'creator-pc', category: '私', label: 'Alice 的物品' },
+    ], { expectedRevision: saved.revision, opId: 'alice-private-init' });
+    expect(afterCreator.core.privateNotes.find(n => n.id === 'creator-pn')?.creatorId).toBe(creator);
+
+    // Bob (editor, non-creator) writes his own private note & checklist via store.apply with actorId.
+    const afterBob = await store.apply(saved.id, [
+      { kind: 'upsertPrivateNote', noteId: 'bob-pn', visitId: afterCreator.core.visits[0]!.id, body: 'Bob 的私人备忘' },
+      { kind: 'upsertChecklistItem', scope: 'private', itemId: 'bob-pc', category: 'Bob', label: 'Bob 的雨伞' },
+    ], { expectedRevision: afterCreator.revision, opId: 'bob-private-init', actorId: 'bob' });
+    expect(afterBob.core.privateNotes.find(n => n.id === 'bob-pn')?.creatorId).toBe('bob');
+    expect(afterBob.core.privateChecklistItems.find(i => i.id === 'bob-pc')?.creatorId).toBe('bob');
+
+    // Bob edits his own item.
+    const bobEdited = await store.apply(saved.id, [
+      { kind: 'upsertPrivateNote', noteId: 'bob-pn', body: 'Bob 修改后的备忘' },
+      { kind: 'upsertChecklistItem', scope: 'private', itemId: 'bob-pc', category: 'Bob', label: 'Bob 的雨伞', checked: true },
+    ], { expectedRevision: afterBob.revision, opId: 'bob-private-edit', actorId: 'bob' });
+    expect(bobEdited.core.privateNotes.find(n => n.id === 'bob-pn')?.body).toBe('Bob 修改后的备忘');
+
+    // Undo most recent op (Bob's edit) with actorId=bob -> Bob's edit reverted; Alice's items untouched.
+    const undoneEdit = await store.undo(saved.id, 'undo-bob-edit', { actorId: 'bob' });
+    expect(undoneEdit.core.privateNotes.find(n => n.id === 'bob-pn')?.body).toBe('Bob 的私人备忘');
+    expect(undoneEdit.core.privateNotes.find(n => n.id === 'bob-pn')?.creatorId).toBe('bob');
+    expect(undoneEdit.core.privateChecklistItems.find(i => i.id === 'bob-pc')?.checked).toBe(false);
+    expect(undoneEdit.core.privateNotes.find(n => n.id === 'creator-pn')?.body).toBe('Alice 的私人备忘');
+
+    // Non-active member actorId in store.apply falls back to creatorId.
+    const fallback = await store.apply(saved.id, [
+      { kind: 'upsertPrivateNote', noteId: 'fallback-pn', visitId: null, body: '陌生人回退归属' },
+    ], { expectedRevision: undoneEdit.revision, opId: 'stranger-fallback', actorId: 'unknown-stranger' });
+    expect(fallback.core.privateNotes.find(n => n.id === 'fallback-pn')?.creatorId).toBe(creator);
+    store.close();
+  });
+});

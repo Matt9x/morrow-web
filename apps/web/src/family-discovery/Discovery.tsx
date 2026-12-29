@@ -94,7 +94,7 @@ function CandidateForm({ d, onSave, mapConfig }: { d: Draft; onSave: (c: Snapsho
         ? <div className="fd-wide">
             <div className="fd-row">
               <Button type="button" size="sm" variant="outline" disabled={measuring} onClick={() => void measureForm()}>用高德实测单程门到门</Button>
-              <span>仅填门到门耗时与来源，不编造费用、步行或到家时刻</span>
+              <span>仅填门到门耗时与来源（枢纽站间公共交通参考），不编造费用、步行或到家时刻</span>
             </div>
             {measureNote && <p className="fd-hint" role="status">{measureNote}</p>}
             {measureError && <p className="fd-warn" role="alert">{measureError}</p>}
@@ -145,7 +145,7 @@ export default function Discovery({ onCreate, onClose, mapConfig, modelAvailable
       if (controller.signal.aborted) return;
       const updated = snapshotWithMeasuredTravel(item.card, d, measured);
       setD(old => upsertCustomSnapshot(old, updated));
-      setCardNotice(`已将${item.card.city}门到门更新为高德实测 ${measured.minutes} 分钟（来源：${measured.source}）。全团费用、单日步行与到家时刻保持${item.card.kind === 'entered' ? '原录入值' : '待核实'}。`);
+      setCardNotice(`已将${item.card.city}门到门更新为高德实测 ${measured.minutes} 分钟（枢纽站间公共交通参考；来源：${measured.source}）。全团费用、单日步行与到家时刻保持${item.card.kind === 'entered' ? '原录入值' : '待核实'}。`);
     } catch (error) {
       if (controller.signal.aborted) return;
       setCardNotice('');
@@ -243,7 +243,7 @@ export default function Discovery({ onCreate, onClose, mapConfig, modelAvailable
         <label className="fd-block">比较范围<select value={d.scope} onChange={e => update({ scope: e.target.value as Draft['scope'] })}><option value="all">周边六城与我的候选</option><option value="three">仅苏州、嘉兴、无锡</option><option value="own">仅我录入的候选</option></select></label>
         <p className="fd-hint">内置资料为上海出发、2026 年 11 月 21 日起两天三人的教学快照，无实时查询。换出发地可自行录入候选。资料按本次人数和日期核对。</p>
         {d.scope === 'three' && <label className="fd-check"><input type="checkbox" checked={d.maskJiaxing} onChange={e => update({ maskJiaxing: e.target.checked })} />模拟嘉兴门到门时间缺失</label>}
-        <CandidateForm d={d} mapConfig={mapConfig} onSave={c => update({ custom: [...d.custom.filter(x => !(x.city === c.city && x.origin === c.origin && x.date === c.date && x.days === c.days && x.people === c.people)), c] })} />
+        <CandidateForm d={d} mapConfig={mapConfig} onSave={c => update(upsertCustomSnapshot(d, c))} />
       </> : <>
         {questions.length > 0 && <section className="fd-question"><h3>哪种体验最值得优先？</h3><p>不同回答会改变首选城市。可以一起商量，也可以直接选。</p><div className="fd-row">{[...questions,'都可以' as const].map(t => <Button key={t} size="sm" variant="outline" onClick={() => update({ focus: t, rejected: d.rejected })}>{t}</Button>)}</div></section>}
         {d.focus && <div className="fd-row"><span>共同偏好 · {d.focus}</span><Button size="sm" variant="link" onClick={() => update({ focus: '', rejected: d.rejected })}>重新选择偏好</Button></div>}
@@ -257,7 +257,11 @@ export default function Discovery({ onCreate, onClose, mapConfig, modelAvailable
           <Button variant="link" onClick={() => { setD(old => ({ ...old, rejected: [...new Set([...old.rejected, ...visible.map(r => r.card.id)])] })); setSelected(''); }}>这几个都不想去</Button></div></> :
           <p className="fd-warn">{items.length ? '按当前条件没有可以直接选择的方案。可回到条件页补资料，或由家人决定是否修改底线。' : '这个出发地还没有候选资料。请返回录入至少一座城市。'}</p>}
         {items.filter(i => i.status !== 'possible').map(i => <div className="fd-outcome" key={i.card.id}><strong>{i.card.city} · {{ unknown: '待核实', excluded: '不符合底线', rejected: '家人暂不考虑', possible: '' }[i.status]}</strong>
-          <p>{[...i.problems,...i.missing].join('；') || '本次未选择。'}</p>{i.status === 'unknown' && <SourceLinks city={i.card.city} />}{i.status === 'rejected' && <Button size="sm" variant="link" onClick={() => update({ rejected: d.rejected.filter(id => id !== i.card.id), focus: d.focus })}>重新考虑{i.card.city}</Button>}</div>)}
+          <p>{[...i.problems,...i.missing].join('；') || '本次未选择。'}</p>
+          {i.status === 'unknown' && <SourceLinks city={i.card.city} />}
+          {i.status === 'unknown' && mapConfig && <div className="fd-row"><Button type="button" size="sm" variant="outline" disabled={cardMeasureBusy || busy}
+            aria-label={`用高德实测${i.card.city}单程门到门`} onClick={() => void measureCard(i)}>用高德实测单程门到门</Button><small className="fd-hint">仅补门到门耗时（枢纽站间公共交通参考），其余资料保持待核实</small></div>}
+          {i.status === 'rejected' && <Button size="sm" variant="link" onClick={() => update({ rejected: d.rejected.filter(id => id !== i.card.id), focus: d.focus })}>重新考虑{i.card.city}</Button>}</div>)}
         <p className="fd-hint">{active ? '确认后将“' + active.card.activity + '”带入第一天，具体地点、时刻和费用待核。' : '选中方案后可预览将带入第一天的活动。'}共同约束会随行程保存。</p>
       </>}
       {error && <p role="alert" className="fd-warn">{error}</p>}

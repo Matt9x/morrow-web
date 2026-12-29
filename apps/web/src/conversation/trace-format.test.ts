@@ -153,3 +153,41 @@ describe('Agent Run Trace normalization and redaction', () => {
     expect(normalizeRunListItems('not array')).toEqual([]);
   });
 });
+
+describe('extraSecrets literal redaction (Medium 6)', () => {
+  const amapKey = '0123456789abcdef0123456789abcdef'; // 32-hex AMap key (no sk- prefix)
+  const modelKey = 'dashscope-plain-token-ABCDEF987654321'; // non-sk- model key
+
+  it('redactTraceText and redactTraceData replace non-empty extraSecrets literals first, ignoring blank entries', () => {
+    const text = `请求 https://restapi.amap.com/v3/place/text?key=${amapKey} 失败，上游返回 token ${modelKey}；key=${amapKey}`;
+    const clean = redactTraceText(text, 2000, [amapKey, modelKey, '', '   ', 'ab']);
+    expect(clean).not.toContain(amapKey);
+    expect(clean).not.toContain(modelKey);
+    expect(clean).toContain('[已脱敏]');
+    // Without extraSecrets, 32-hex and non-sk keys are not matched by sk- prefix rules -> proves extraSecrets is doing the work.
+    expect(redactTraceText(`plain ${amapKey}`)).toContain(amapKey);
+    expect(redactTraceText(`plain ${amapKey}`, 2000, ['', undefined as unknown as string])).toContain(amapKey);
+
+    const data = redactTraceData({ note: `my key is ${modelKey}`, nested: [`url=${amapKey}`] }, 0, new WeakSet<object>(), [amapKey, modelKey]);
+    expect(JSON.stringify(data)).not.toContain(amapKey);
+    expect(JSON.stringify(data)).not.toContain(modelKey);
+  });
+
+  it('normalizeBrowserRunTrace masks extraSecrets across prompt, model, tool args/results/errors and status messages', () => {
+    const normalized = normalizeBrowserRunTrace({
+      runId: 'r-secret', tripId: 't1', startedAt: '2026-12-29T00:00:00Z', durationMs: 120, model: `model-${modelKey}`,
+      prompt: `请用 ${modelKey} 查询，地图 key 是 ${amapKey}`,
+      toolCalls: [
+        { tool: 'search_places', args: { endpoint: `https://restapi.amap.com/v3/place/text?key=${amapKey}` }, result: { rawKey: amapKey }, durationMs: 10, error: `auth failed for ${modelKey}` },
+        { tool: 'submit_plan', args: { summary: amapKey }, result: { accepted: false, findings: [{ severity: 'FAIL', message: `key ${modelKey} rejected` }] } },
+      ],
+      usage: { inputTokens: 10, outputTokens: 5 },
+    }, [amapKey, modelKey]);
+    const serialized = JSON.stringify(normalized);
+    expect(serialized).not.toContain(amapKey);
+    expect(serialized).not.toContain(modelKey);
+    expect(serialized).toContain('[已脱敏]');
+    expect(normalized.tokenUsage).toMatchObject({ promptTokens: 10, completionTokens: 5 });
+    expect(normalized.estimatedCostText).toBeNull(); // never invents cost
+  });
+});

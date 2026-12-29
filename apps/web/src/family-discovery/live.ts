@@ -20,7 +20,7 @@ export function formatMeasuredSource(fromName: string, toName: string, retrieved
   const label = Number.isFinite(time)
     ? new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(time))
     : '时间未知';
-  return `高德实测（${fromName} → ${toName}）· 查询时间 ${label}`;
+  return `高德实测（${fromName} → ${toName}）· 查询时间 ${label} · 枢纽站间公共交通参考`;
 }
 
 /** Pick the first search result that has real coordinates. */
@@ -93,10 +93,18 @@ export function snapshotWithMeasuredTravel(
   };
 }
 
-/** Insert or replace a candidate override in Draft.custom using the same city/origin merge rule as `listed`. */
+/**
+ * Insert or replace a candidate in Draft.custom by the exact (city, origin, date, days, people) identity key.
+ * CandidateForm manual saves and AMap measurement overrides share this helper so same-city entries for other
+ * dates or party sizes are never accidentally deleted.
+ */
 export function upsertCustomSnapshot(draft: Draft, snapshot: Snapshot): Draft {
   const keyCity = snapshot.city.trim();
-  const custom = draft.custom.filter(item => !(item.city === keyCity && item.origin === snapshot.origin));
+  const keyOrigin = snapshot.origin.trim();
+  const custom = draft.custom.filter(item => !(
+    item.city.trim() === keyCity && item.origin.trim() === keyOrigin &&
+    item.date === snapshot.date && item.days === snapshot.days && item.people === snapshot.people
+  ));
   return { ...draft, custom: [...custom, snapshot] };
 }
 

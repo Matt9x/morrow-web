@@ -3,7 +3,7 @@ import { evaluateCommand, type ManualCommand } from '@morrow/domain';
 import {
   applyChanges, applyProposal, createId, createSampleTrip, createTripDocument, currencyDefinition,
   exportBackup, exportMarkdown, importBackup, isLocked, protectedAnchorFindings, publicTripDocument,
-  restoreDocument, TripDocumentSchema, type PlaceCandidate, type PlanChange, type PlanProposal, type TripDocument,
+  restoreDocument, cloneTripDocument, TripDocumentSchema, type PlaceCandidate, type PlanChange, type PlanProposal, type TripDocument,
 } from '../src/index.ts';
 import { plannerProjection } from '../../../services/planner-api/src/planner-engine.ts';
 
@@ -314,5 +314,131 @@ describe('P2 web-core PlanChange for pool, checklists and private notes', () => 
     expect(richMd).not.toContain('PRIVATE_MD_CHECK_CANARY');
     expect(richMd).not.toContain('PRIVATE_MD_NOTE_CANARY');
     expect(createId('x')).toContain('x_');
+  });
+});
+
+describe('non-creator actorId support and local clone (High 3, Low 3)', () => {
+  function tripWithEditorBob(): TripDocument {
+    const doc = createSampleTrip('杭州', 1);
+    const cloned = structuredClone(doc);
+    cloned.core.trip.members.push({ actorId: 'bob', role: 'editor', active: true });
+    cloned.core.trip.members.push({ actorId: 'inactive-bob', role: 'editor', active: false });
+    return TripDocumentSchema.parse(cloned) as TripDocument;
+  }
+
+  it('applyChanges with active editor actorId creates/edits/deletes private notes and checklists under that actor (not creatorId), with creator fallback for unknown actor', () => {
+    const base = tripWithEditorBob();
+    const creator = base.core.trip.creatorId;
+    const visitId = base.core.visits[0]!.id;
+
+    const beforeBob = applyChanges(base, [
+      { kind: 'upsertPrivateNote', noteId: 'alice-note', visitId: null, body: '创建者自己的笔记' },
+      { kind: 'upsertChecklistItem', scope: 'private', itemId: 'alice-item', category: '私', label: '创建者的药' },
+    ], now, base.revision);
+    expect(beforeBob.ok).toBe(true);
+    if (!beforeBob.ok) return;
+
+    const bobAdded = applyChanges(beforeBob.document, [
+      { kind: 'upsertPrivateNote', noteId: 'bob-note', visitId, body: 'Bob 的私密笔记' },
+      { kind: 'upsertChecklistItem', scope: 'private', itemId: 'bob-item', category: 'Bob私', label: 'Bob 的伞' },
+    ], now, beforeBob.document.revision, 'bob');
+    expect(bobAdded.ok, bobAdded.ok ? '' : JSON.stringify(bobAdded.findings)).toBe(true);
+    if (!bobAdded.ok) return;
+
+    const bobNote = bobAdded.document.core.privateNotes.find(n => n.id === 'bob-note')!;
+    const bobItem = bobAdded.document.core.privateChecklistItems.find(i => i.id === 'bob-item')!;
+    expect(bobNote.creatorId).toBe('bob');
+    expect(bobItem.creatorId).toBe('bob');
+    expect(bobNote.creatorId).not.toBe(creator);
+    expect(bobAdded.document.core.privateNotes.find(n => n.id === 'alice-note')?.creatorId).toBe(creator);
+
+    // Bob edits and deletes only his own items.
+    const bobEdited = applyChanges(bobAdded.document, [
+      { kind: 'upsertPrivateNote', noteId: 'bob-note', body: 'Bob 更新后的笔记' },
+      { kind: 'upsertChecklistItem', scope: 'private', itemId: 'bob-item', category: 'Bob私', label: 'Bob 的伞', checked: true },
+    ], now, bobAdded.document.revision, 'bob');
+    expect(bobEdited.ok).toBe(true);
+    if (!bobEdited.ok) return;
+    expect(bobEdited.document.core.privateNotes.find(n => n.id === 'bob-note')?.body).toBe('Bob 更新后的笔记');
+    expect(bobEdited.document.core.privateChecklistItems.find(i => i.id === 'bob-item')?.checked).toBe(true);
+
+    const bobDeleted = applyChanges(bobEdited.document, [
+      { kind: 'deletePrivateNote', noteId: 'bob-note' },
+      { kind: 'deleteChecklistItem', scope: 'private', itemId: 'bob-item' },
+    ], now, bobEdited.document.revision, 'bob');
+    expect(bobDeleted.ok).toBe(true);
+    if (!bobDeleted.ok) return;
+    expect(bobDeleted.document.core.privateNotes.some(n => n.id === 'bob-note')).toBe(false);
+    expect(bobDeleted.document.core.privateChecklistItems.some(i => i.id === 'bob-item')).toBe(false);
+    expect(bobDeleted.document.core.privateNotes.some(n => n.id === 'alice-note')).toBe(true);
+
+    // Non-active / non-member actorId falls back to creatorId (backward-compatible default).
+    const fallback = applyChanges(base, [
+      { kind: 'upsertPrivateNote', noteId: 'fb-note', visitId: null, body: '回退创建者归属' },
+    ], now, base.revision, 'not-a-member');
+    expect(fallback.ok).toBe(true);
+    if (fallback.ok) expect(fallback.document.core.privateNotes.find(n => n.id === 'fb-note')?.creatorId).toBe(creator);
+
+    const inactiveFallback = applyChanges(base, [
+      { kind: 'upsertPrivateNote', noteId: 'fb-note2', visitId: null, body: '非活跃成员回退' },
+    ], now, base.revision, 'inactive-bob');
+    expect(inactiveFallback.ok).toBe(true);
+    if (inactiveFallback.ok) expect(inactiveFallback.document.core.privateNotes.find(n => n.id === 'fb-note2')?.creatorId).toBe(creator);
+  });
+
+  it('restoreDocument with actorId=bob reverts only Bob\'s private items and never touches creator\'s private notes', () => {
+    const base = tripWithEditorBob();
+    const creator = base.core.trip.creatorId;
+    const before = ok(base, [
+      { kind: 'upsertPrivateNote', noteId: 'alice-keep', visitId: null, body: 'Alice 基线笔记' },
+      { kind: 'upsertChecklistItem', scope: 'private', itemId: 'alice-c-keep', category: 'A', label: 'Alice 基线物品' },
+    ]);
+    const withBob = ok(before, [
+      { kind: 'upsertPrivateNote', noteId: 'bob-new', visitId: null, body: 'Bob 新增笔记（应被撤销）' },
+      { kind: 'upsertChecklistItem', scope: 'private', itemId: 'bob-new-c', category: 'B', label: 'Bob 新增物品（应被撤销）' },
+    ]);
+    // Apply Bob's entries with actorId=bob so they belong to Bob.
+    const bobStateRes = applyChanges(before, [
+      { kind: 'upsertPrivateNote', noteId: 'bob-new', visitId: null, body: 'Bob 新增笔记（应被撤销）' },
+      { kind: 'upsertChecklistItem', scope: 'private', itemId: 'bob-new-c', category: 'B', label: 'Bob 新增物品（应被撤销）' },
+    ], now, before.revision, 'bob');
+    expect(bobStateRes.ok).toBe(true);
+    if (!bobStateRes.ok) return;
+    void withBob;
+
+    const restored = restoreDocument(bobStateRes.document, before, now, 'bob');
+    expect(restored.core.privateNotes.some(n => n.id === 'bob-new')).toBe(false);
+    expect(restored.core.privateChecklistItems.some(i => i.id === 'bob-new-c')).toBe(false);
+    const aliceNote = restored.core.privateNotes.find(n => n.id === 'alice-keep');
+    expect(aliceNote?.body).toBe('Alice 基线笔记');
+    expect(aliceNote?.creatorId).toBe(creator);
+    expect(restored.core.privateChecklistItems.find(i => i.id === 'alice-c-keep')?.label).toBe('Alice 基线物品');
+  });
+
+  it('schedulePlace marks mustVisit consistently with addVisit and cloneTripDocument regenerates IDs while preserving private fields', () => {
+    const base = createTripDocument({
+      city: '苏州', startDate: '2027-05-01', dayCount: 1, people: 2, hotel: null, hotelCostMinor: null,
+      totalBudgetMinor: null, dailyStart: '09:00', dailyEnd: '20:00', maxWalkMeters: 5000, maxTransfers: null,
+      mustVisit: ['苏州博物馆'], preferences: [], naturalLanguage: '',
+    }, now);
+    const pooled = ok(base, [{ kind: 'addUnscheduledPlace', place: candidate('must-pool-p', '苏州博物馆'), unscheduledId: 'must-u1' }]);
+    const scheduled = ok(pooled, [{ kind: 'schedulePlace', unscheduledId: 'must-u1', dayId: pooled.core.days[0]!.id }]);
+    const newVisitId = scheduled.core.visits.at(-1)!.id;
+    expect(scheduled.visitDetails[newVisitId]?.mustVisit).toBe(true);
+
+    const withPrivate = ok(scheduled, [
+      { kind: 'updateVisit', visitId: newVisitId, booking: { category: 'activity', confirmedAt: '2027-04-20T12:00', trainCode: null, remark: '预约码私密备注' } },
+      { kind: 'upsertPrivateNote', noteId: 'clone-pn', visitId: newVisitId, body: '克隆保留的笔记' },
+      { kind: 'upsertChecklistItem', scope: 'private', itemId: 'clone-pc', category: '私', label: '克隆保留物品' },
+    ]);
+    const copy = cloneTripDocument(withPrivate, now);
+    expect(copy.id).not.toBe(withPrivate.id);
+    expect(copy.core.trip.id).not.toBe(withPrivate.core.trip.id);
+    const copyVisit = copy.core.visits.find(v => v.title === withPrivate.core.visits.at(-1)!.title)!;
+    expect(copyVisit.id).not.toBe(newVisitId);
+    expect(copy.visitDetails[copyVisit.id]?.booking?.remark).toBe('预约码私密备注');
+    expect(copy.core.privateNotes.find(n => n.body === '克隆保留的笔记')?.visitId).toBe(copyVisit.id);
+    expect(copy.core.privateChecklistItems.map(i => i.label)).toContain('克隆保留物品');
+    expect(copy.core.unscheduledPlaces.map(u => u.placeId)).toHaveLength(0); // scheduled consumed pool entry; copy reflects that
   });
 });

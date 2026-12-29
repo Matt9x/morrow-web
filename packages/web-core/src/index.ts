@@ -6,4 +6,4 @@ export { canRepairConflict, canRepairRouteGap, canRepairSubmission } from './rep
 export { PROTECTION_REASONS, canonicalProtection, isLocked, readProtection, requiresDepartureSlot } from './protection.ts';
 export { TripRequestSchema, TripDocumentSchema, ProposalSchema, BackupSchema, ProtectionSchema, PlaceCandidateSchema, RouteFactSchema } from './schemas.ts';
 export { createTripDocument, validatePlan, applyChanges, applyProposal, reviewWithExceptions, protectedAnchorFindings, publicTripDocument, setStopProtection,
-  exportBackup, importBackup, exportMarkdown, createSampleTrip, restoreDocument, createId } from './web-core.ts';
+  exportBackup, importBackup, exportMarkdown, createSampleTrip, restoreDocument, cloneTripDocument, resolveActorId, createId } from './web-core.ts';

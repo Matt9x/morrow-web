@@ -149,15 +149,15 @@ function ChecklistList({ title, scope, items, busy, onToggle, onAdd, onDelete }:
   </section>;
 }
 
-export function ChecklistsPanel({ doc, busy, onToggle, onAdd, onDelete }: {
-  doc: TripDocument; busy: boolean;
+export function ChecklistsPanel({ doc, busy, actorId, onToggle, onAdd, onDelete }: {
+  doc: TripDocument; busy: boolean; actorId?: string;
   onToggle: (scope: ChecklistScope, item: ChecklistItem, checked: boolean) => Promise<boolean>;
   onAdd: (scope: ChecklistScope, category: string, label: string) => void;
   onDelete: (scope: ChecklistScope, itemId: string) => void;
 }) {
-  // `privateChecklistItems` on TripDocument holds only the current viewer's own private items (domain ownPrivateChecklistItems).
+  // `privateChecklistItems` holds private items; when actorId is given, strictly scope UI to that member's own items.
   const shared = doc.core.sharedChecklistItems;
-  const ownPrivate = doc.core.privateChecklistItems;
+  const ownPrivate = actorId ? doc.core.privateChecklistItems.filter(item => item.creatorId === actorId) : doc.core.privateChecklistItems;
   const sharedDone = shared.filter(i => i.checked).length;
   const privateDone = ownPrivate.filter(i => i.checked).length;
   return <details className="collection-fold" aria-label="出行清单">
@@ -207,13 +207,13 @@ function PrivateNoteForm({ doc, busy, initialBody = '', initialVisitId = '', sub
   </form>;
 }
 
-export function PrivateNotesSection({ doc, busy, onSave, onDelete }: {
-  doc: TripDocument; busy: boolean;
+export function PrivateNotesSection({ doc, busy, actorId, onSave, onDelete }: {
+  doc: TripDocument; busy: boolean; actorId?: string;
   onSave: (input: { noteId?: string; visitId: string | null; body: string }) => void;
   onDelete: (noteId: string) => void;
 }) {
   const [editingId, setEditingId] = useState<string | null>(null);
-  const ownNotes = doc.core.privateNotes; // current viewer's own notes only (never peer notes)
+  const ownNotes = actorId ? doc.core.privateNotes.filter(note => note.creatorId === actorId) : doc.core.privateNotes; // current viewer's own notes only
   const editing = editingId ? ownNotes.find(note => note.id === editingId) : undefined;
   return <details className="collection-fold" aria-label="私人笔记">
     <summary><span>私人笔记（<b className="num">{ownNotes.length}</b>）</span><small><Lock />仅本人可见</small></summary>

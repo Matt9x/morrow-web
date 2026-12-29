@@ -244,3 +244,68 @@ test('app.close() aborts active planning runs and closes promptly', async () => 
   await inflight;
   assert.ok(true);
 });
+
+test('GET /api/session reuses valid LAN cookies and never increments loginFailures or returns 401/429', async t => {
+  const app = await createApp({ logger: false, instanceCode: 'real-lan-code', allowLan: true, sessionAttemptLimit: 3, allowedHosts: ['192.168.1.5:4174'] });
+  t.after(() => app.close());
+  const lanHost = '192.168.1.5:4174';
+  const lanHeaders = { host: lanHost, origin: `http://${lanHost}` };
+  const lanIp = '192.168.1.77';
+
+  // 20 consecutive unauthenticated GET probes: all 200 authenticated:false requiresCode:true, never 401, never counted as login failures.
+  for (let i = 0; i < 20; i++) {
+    const probe = await app.inject({ method: 'GET', url: '/api/session', headers: lanHeaders, remoteAddress: lanIp });
+    assert.equal(probe.statusCode, 200);
+    assert.match(probe.headers['cache-control'] ?? '', /no-store/);
+    assert.deepEqual(probe.json(), { authenticated: false, requiresCode: true, localRequest: false });
+  }
+
+  // Prove loginFailures was never incremented by GET: with sessionAttemptLimit=3, a valid POST still succeeds immediately.
+  const login = await app.inject({ method: 'POST', url: '/api/session', headers: { ...lanHeaders, 'content-type': 'application/json' },
+    remoteAddress: lanIp, payload: { code: 'real-lan-code' } });
+  assert.equal(login.statusCode, 200, 'GET probes must not count toward loginFailures');
+  const cookie = login.headers['set-cookie'].split(';')[0];
+  const csrf = login.json().csrfToken;
+
+  // Subsequent page reloads with the cookie reuse the exact session without issuing a new session or touching failure counters.
+  for (let i = 0; i < 12; i++) {
+    const reloadProbe = await app.inject({ method: 'GET', url: '/api/session', headers: { ...lanHeaders, cookie }, remoteAddress: lanIp });
+    assert.equal(reloadProbe.statusCode, 200);
+    assert.match(reloadProbe.headers['cache-control'] ?? '', /no-store/);
+    assert.deepEqual(reloadProbe.json(), { authenticated: true, csrfToken: csrf, actorId: login.json().actorId, localRequest: false });
+    assert.equal(reloadProbe.headers['set-cookie'], undefined, 'GET session must not rotate cookies');
+  }
+
+  // Invalid/expired cookie probe also returns 200 unauthenticated without touching failure counters.
+  const badCookie = await app.inject({ method: 'GET', url: '/api/session', headers: { ...lanHeaders, cookie: 'morrow_session=expired-or-forged-token' }, remoteAddress: lanIp });
+  assert.equal(badCookie.statusCode, 200);
+  assert.deepEqual(badCookie.json(), { authenticated: false, requiresCode: true, localRequest: false });
+  const stillOk = await app.inject({ method: 'POST', url: '/api/session', headers: { ...lanHeaders, 'content-type': 'application/json' },
+    remoteAddress: lanIp, payload: { code: 'real-lan-code' } });
+  assert.equal(stillOk.statusCode, 200);
+});
+
+test('GET /api/session on loopback returns requiresCode:false and empty-code POST can switch actorId', async t => {
+  const app = await createApp({ logger: false, allowLan: false, sessionAttemptLimit: 2 });
+  t.after(() => app.close());
+  const headers = { host: 'localhost:4174', origin: 'http://localhost:4174' };
+
+  const initial = await app.inject({ method: 'GET', url: '/api/session', headers, remoteAddress: '127.0.0.1' });
+  assert.equal(initial.statusCode, 200);
+  assert.deepEqual(initial.json(), { authenticated: false, requiresCode: false, localRequest: true });
+  assert.match(initial.headers['cache-control'] ?? '', /no-store/);
+
+  // Switch actorId using empty password on loopback.
+  const bind = await app.inject({ method: 'POST', url: '/api/session', headers: { ...headers, 'content-type': 'application/json' },
+    remoteAddress: '127.0.0.1', payload: { code: '', actorId: 'bob-editor' } });
+  assert.equal(bind.statusCode, 200, bind.body);
+  assert.equal(bind.json().actorId, 'bob-editor');
+  const cookie = bind.headers['set-cookie'].split(';')[0];
+
+  const confirmed = await app.inject({ method: 'GET', url: '/api/session', headers: { ...headers, cookie }, remoteAddress: '127.0.0.1' });
+  assert.equal(confirmed.statusCode, 200);
+  assert.equal(confirmed.json().authenticated, true);
+  assert.equal(confirmed.json().actorId, 'bob-editor');
+  assert.equal(confirmed.json().localRequest, true);
+  assert.equal(confirmed.json().csrfToken, bind.json().csrfToken);
+});

@@ -59,6 +59,9 @@ export default function Repair({ document: doc, initialDayId, onApply, onEdit, o
   const suggestions = presets.length ? presets : suggestLocalAlternatives(doc, targetId, occasion);
   const protectedVisits = visits.filter(v => isLocked(doc.visitDetails[v.id]?.protection));
   useEffect(() => {
+    onlineAbort.current?.abort();
+    onlineAbort.current = null;
+    setOnlineBusy(null);
     setOptions([]); setCustom(fresh(occasion)); setReviews([]); setError('');
     setNearbyResults([]); setOnlineNote(''); setOnlineError('');
   }, [doc.id, doc.revision, targetId, occasion]);
@@ -111,9 +114,15 @@ export default function Repair({ document: doc, initialDayId, onApply, onEdit, o
 
   const chooseNearby = (item: Alternative) => {
     const action = occasion === 'add' ? 'insert' : custom.action === 'insert' ? 'insert' : 'replace';
-    update({ ...item, id: createId('candidate'), action, internalWalk: null, inbound: emptyJourney(), outbound: emptyJourney() });
+    // Insert happens after the target stop: never inherit target's arrival clock.
+    update({
+      ...item, id: createId('candidate'), action,
+      arrival: action === 'insert' ? '' : item.arrival,
+      depart: action === 'insert' ? '' : item.depart,
+      internalWalk: null, inbound: emptyJourney(), outbound: emptyJourney(),
+    });
     setOnlineError('');
-    setOnlineNote(`已选「${item.name}」（环境：${item.indoor === true ? '室内' : item.indoor === false ? '户外' : '待确认'}），可点击「用高德核算前后接驳」或补充时刻后加入备选。`);
+    setOnlineNote(`已选「${item.name}」（环境：${item.indoor === true ? '室内' : item.indoor === false ? '户外' : '待确认'}），${action === 'insert' ? '插在目标站之后：可填离开时刻并用高德核算前后接驳（抵达时刻由前段实测推算）。' : '可点击「用高德核算前后接驳」或补充时刻后加入备选。'}`);
   };
 
   const runMeasureLegs = async () => {
@@ -132,6 +141,7 @@ export default function Repair({ document: doc, initialDayId, onApply, onEdit, o
       setCustom(current => ({
         ...current,
         arrival: result.arrival || current.arrival,
+        // Keep user's depart input untouched (result.depart === built.depart); notes guide adjustments.
         inbound: result.inbound,
         outbound: result.outbound,
         // internalWalk intentionally untouched (never fabricated).

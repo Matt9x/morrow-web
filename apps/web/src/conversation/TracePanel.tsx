@@ -80,12 +80,31 @@ export type TraceSource = {
 
 type Selection = { kind: 'local' | 'gateway'; id: string } | null;
 
+export function filterGatewayRunsForTrip(runs: readonly AgentRunListItem[], currentTripId?: string): AgentRunListItem[] {
+  if (!currentTripId) return [...runs];
+  // Show current trip runs plus unattributed legacy runs (tripId: null); never surface another trip's runs.
+  return runs.filter(item => item.tripId === currentTripId || item.tripId === null);
+}
+
+/** Initial selection picks the first run visible under currentTripId, never an unhighlighted run from another trip. */
+export function initialTraceSelection(
+  gatewayRuns: readonly AgentRunListItem[],
+  localRuns: readonly NormalizedRunTrace[],
+  currentTripId?: string,
+): Selection {
+  const visible = filterGatewayRunsForTrip(gatewayRuns, currentTripId);
+  if (visible[0]) return { kind: 'gateway', id: visible[0].runId };
+  const latestLocal = localRuns.at(-1);
+  return latestLocal ? { kind: 'local', id: latestLocal.runId } : null;
+}
+
 export function AgentTraceDialog({ source, onClose }: { source: TraceSource; onClose: () => void }) {
   const localRuns = source.localRuns;
   const [gatewayRuns, setGatewayRuns] = useState<AgentRunListItem[]>([]);
   const [listBusy, setListBusy] = useState(false);
   const [listError, setListError] = useState('');
-  const [selected, setSelected] = useState<Selection>(null);
+  const [selected, setSelected] = useState<Selection>(() =>
+    !source.gatewayReady && localRuns.length ? { kind: 'local', id: localRuns.at(-1)!.runId } : null);
   const [gatewayTrace, setGatewayTrace] = useState<NormalizedRunTrace | null>(null);
   const [traceBusy, setTraceBusy] = useState(false);
   const [traceError, setTraceError] = useState('');
@@ -93,12 +112,15 @@ export function AgentTraceDialog({ source, onClose }: { source: TraceSource; onC
 
   useEffect(() => {
     let alive = true;
-    if (!source.gatewayReady) return () => { alive = false; };
+    if (!source.gatewayReady) {
+      setSelected(current => current ?? (localRuns.length ? { kind: 'local', id: localRuns.at(-1)!.runId } : null));
+      return () => { alive = false; };
+    }
     setListBusy(true); setListError('');
     source.loadGatewayRuns().then((items) => {
       if (!alive) return;
       setGatewayRuns(items);
-      setSelected(current => current ?? (items.length ? { kind: 'gateway', id: items[0]!.runId } : null));
+      setSelected(current => current ?? initialTraceSelection(items, localRuns, source.currentTripId));
     }).catch((error: unknown) => {
       if (alive) setListError(error instanceof Error ? error.message : '运行记录加载失败。');
     }).finally(() => { if (alive) setListBusy(false); });
@@ -128,11 +150,7 @@ export function AgentTraceDialog({ source, onClose }: { source: TraceSource; onC
 
   const displayedLocal = selected?.kind === 'local' ? localRuns.find(item => item.runId === selected.id) ?? null : null;
   const displayedTrace = selected?.kind === 'local' ? displayedLocal : selected?.kind === 'gateway' ? gatewayTrace : null;
-  const visibleGatewayRuns = useMemo(() => {
-    if (!source.currentTripId) return gatewayRuns;
-    const matching = gatewayRuns.filter(item => item.tripId === source.currentTripId);
-    return matching.length ? matching : gatewayRuns;
-  }, [gatewayRuns, source.currentTripId]);
+  const visibleGatewayRuns = useMemo(() => filterGatewayRunsForTrip(gatewayRuns, source.currentTripId), [gatewayRuns, source.currentTripId]);
 
   return <NativeDialog labelledBy="agent-trace-title" className="agent-trace-dialog" onClose={onClose}>
     <header className="trace-dialog-head">
@@ -166,7 +184,7 @@ export function AgentTraceDialog({ source, onClose }: { source: TraceSource; onC
       {source.gatewayReady && <section className="trace-run-group" aria-label="本机网关运行记录">
         <h3>本机网关 · 最近运行</h3>
         {listError && <p className="trace-error-text" role="status">{listError}</p>}
-        {!listBusy && !listError && visibleGatewayRuns.length === 0 && <p className="trace-empty">网关上还没有已保存的运行记录。</p>}
+        {!listBusy && !listError && visibleGatewayRuns.length === 0 && <p className="trace-empty">{source.currentTripId ? '当前行程在网关上还没有已保存的运行记录（可点「刷新运行记录」重新查询）。' : '网关上还没有已保存的运行记录。'}</p>}
         {visibleGatewayRuns.length > 0 && <ol className="trace-run-list">
           {visibleGatewayRuns.map(item => <li key={item.runId}>
             <button type="button" aria-pressed={selected?.kind === 'gateway' && selected.id === item.runId}

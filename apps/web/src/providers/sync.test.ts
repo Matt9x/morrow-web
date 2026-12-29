@@ -5,6 +5,7 @@ import {
   markTripSynced, pushConversationAfterTurn, pushSyncTrip, pushSyncTripAfterApply, readConversationSyncMeta, readSyncRevisions,
   readTripSyncMeta, restoreConversationFromSync, sameSharedPlan, saveLocalTripCopy, saveSyncRevision, sendSyncCommand,
   syncMessagesToTurns, turnsToSyncMessages, conversationMessagesHash, pullSyncConversation, writeTripSyncMeta,
+  tripSyncSignature, sameTripForActor,
 } from './sync.ts';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -360,5 +361,168 @@ describe('conversation sync restoration and CAS push', () => {
     vi.stubGlobal('fetch', divergedFetch);
     expect(await pushConversationAfterTurn('t1', extendedTurns, 'tok')).toBe(false);
     expect(divergedFetch).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('private-field sync baseline and lossless local copy (High 2)', () => {
+  function bookingOn(visitIdSuffix = 0) {
+    return { category: 'transit' as const, confirmedAt: '2026-11-14T10:30', trainCode: 'G123', remark: `私有票据备注-${visitIdSuffix}` };
+  }
+  function docWithPrivateSeed() {
+    const base = createSampleTrip('杭州', 1);
+    const owner = base.core.trip.creatorId;
+    const visitId = base.core.visits[0]!.id;
+    const withAll: TripDocument = {
+      ...structuredClone(base),
+      core: {
+        ...structuredClone(base.core),
+        privateNotes: [{ id: 'pn-base', tripId: base.core.trip.id, version: 1, creatorId: owner, visitId, body: '基线私人笔记' }],
+        privateChecklistItems: [{ id: 'pc-base', tripId: base.core.trip.id, version: 1, creatorId: owner, category: '私人物品', label: '常用药', checked: false }],
+        actorPreferences: [{ id: 'ap-base', tripId: base.core.trip.id, version: 1, creatorId: owner, dimension: 'pace', values: ['relaxed'] }],
+      },
+      visitDetails: {
+        ...structuredClone(base.visitDetails),
+        [visitId]: { ...base.visitDetails[visitId]!, booking: bookingOn(0) },
+      },
+    };
+    return { base: withAll, visitId, owner };
+  }
+
+  it('tripSyncSignature and sameTripForActor track booking, privateNotes, privateChecklistItems and actorPreferences while sameSharedPlan ignores them', () => {
+    const { base } = docWithPrivateSeed();
+    const variants: Array<(d: TripDocument) => void> = [
+      d => { d.visitDetails[d.core.visits[0]!.id]!.booking!.remark = '改过的车票备注'; },
+      d => { d.core.privateNotes[0]!.body = '改过的私人笔记'; },
+      d => { d.core.privateChecklistItems[0]!.checked = true; },
+      d => { d.core.actorPreferences[0]!.values = ['intensive']; },
+    ];
+    for (const mutate of variants) {
+      const next = structuredClone(base);
+      mutate(next);
+      expect(sameSharedPlan(base, next)).toBe(true); // old signature would have treated these as identical
+      expect(sameTripForActor(base, next)).toBe(false);
+      expect(tripSyncSignature(base)).not.toBe(tripSyncSignature(next));
+    }
+    // Deterministic regardless of private array order and object key insertion order.
+    const reordered = structuredClone(base);
+    reordered.core.privateNotes.push({ ...reordered.core.privateNotes[0]!, id: 'pn-base-2', body: '第二条' });
+    const reorderedCopy = structuredClone(reordered);
+    reorderedCopy.core.privateNotes.reverse();
+    expect(sameTripForActor(reordered, reorderedCopy)).toBe(true);
+    expect(tripSyncSignature(reordered)).toBe(tripSyncSignature(reorderedCopy));
+  });
+
+  it('decidePullMerge and pullAndMergeSyncTrips never silently overwrite unsynced local private-only edits', async () => {
+    stubStorage();
+    const { base } = docWithPrivateSeed();
+    markTripSynced(base.id, base, 3); // baseline recorded when clean
+    const dirtyLocal = structuredClone(base);
+    dirtyLocal.core.privateNotes.push({ id: 'pn-local', tripId: dirtyLocal.core.trip.id, version: 1, creatorId: dirtyLocal.core.trip.creatorId, visitId: null, body: '本地刚写的私密备注' });
+    dirtyLocal.visitDetails[dirtyLocal.core.visits[0]!.id]!.booking!.remark = '本地刚改的车票备注';
+
+    expect(sameSharedPlan(dirtyLocal, base)).toBe(true); // shared itinerary is unchanged!
+    expect(decidePullMerge(dirtyLocal, base, readTripSyncMeta(base.id)).action).toBe('conflict');
+
+    const { store, rows } = makeStore([dirtyLocal]);
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ trips: [base] }))
+      .mockResolvedValueOnce(Response.json({ document: base, revision: 3, planningVersion: base.core.trip.planningVersion }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const summary = await pullAndMergeSyncTrips(store, 'tok');
+    expect(summary.updated).toBe(0);
+    expect(summary.conflicts).toHaveLength(1);
+    expect(rows.get(dirtyLocal.id)!.core.privateNotes.some(n => n.body === '本地刚写的私密备注')).toBe(true);
+    expect(rows.get(dirtyLocal.id)!.visitDetails[dirtyLocal.core.visits[0]!.id]!.booking?.remark).toBe('本地刚改的车票备注');
+    expect(fetchMock.mock.calls.some(call => call[1]?.method === 'PUT')).toBe(false);
+  });
+
+  it('pushSyncTripAfterApply 409 never silently marks private-only divergence as synced', async () => {
+    stubStorage();
+    const { base } = docWithPrivateSeed();
+    saveSyncRevision(base.id, 5); // known server revision 5, another device advanced cloud to 6
+    const dirtyLocal = structuredClone(base);
+    dirtyLocal.core.privateNotes.push({ id: 'pn-push', tripId: dirtyLocal.core.trip.id, version: 1, creatorId: dirtyLocal.core.trip.creatorId, visitId: null, body: '本地私有修改绝不吞掉' });
+
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ error: { code: 'STALE_REVISION', message: 'stale' }, currentRevision: 6 }, { status: 409 }))
+      .mockResolvedValueOnce(Response.json({ document: base, revision: 6, planningVersion: base.core.trip.planningVersion }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const outcome = await pushSyncTripAfterApply(dirtyLocal, 'tok');
+    expect(sameSharedPlan(base, dirtyLocal)).toBe(true); // public-only comparison would have returned synced
+    expect(outcome.status).toBe('conflict');
+    expect(readSyncRevisions()[base.id]).toBe(5); // CAS baseline NOT overwritten to hide divergence
+    expect(tripSyncSignature(dirtyLocal)).not.toBe(readTripSyncMeta(base.id).lastSyncedHash);
+    expect(fetchMock).toHaveBeenCalledTimes(2); // PUT + GET, zero blind retry PUT
+
+    // Positive control: when remote genuinely has identical private state too, 409 converges cleanly to synced.
+    const convergedLocal = structuredClone(dirtyLocal);
+    saveSyncRevision(base.id, 5);
+    const convFetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ error: { code: 'STALE_REVISION', message: 'stale' }, currentRevision: 7 }, { status: 409 }))
+      .mockResolvedValueOnce(Response.json({ document: dirtyLocal, revision: 7, planningVersion: dirtyLocal.core.trip.planningVersion }));
+    vi.stubGlobal('fetch', convFetch);
+    expect(await pushSyncTripAfterApply(convergedLocal, 'tok')).toEqual({ status: 'synced', revision: 7 });
+    expect(readSyncRevisions()[base.id]).toBe(7);
+  });
+
+  it('saveLocalTripCopy uses cloneTripDocument to preserve booking, privateNotes (remapped visitId), privateChecklistItems, pool and shared checklist', async () => {
+    stubStorage();
+    const { base } = docWithPrivateSeed();
+    // Add pool and shared checklist via domain applyChanges so snapshot is fully consistent.
+    const poolPlace = { id: 'pool-p-1', name: '备用展馆', coordinate: null, address: null, adcode: null, provenance: 'USER' as const, retrievedAt: null, expiresAt: null, applicableDate: null, estimated: true };
+    const applied = (await import('@morrow/web-core')).applyChanges(base, [
+      { kind: 'addUnscheduledPlace', place: poolPlace, unscheduledId: 'pool-1' },
+      { kind: 'upsertChecklistItem', scope: 'shared', itemId: 'sc-1', category: '公共', label: '转换插头', checked: true },
+    ]);
+    expect(applied.ok).toBe(true);
+    if (!applied.ok) return;
+    const local = structuredClone(applied.document);
+    const linkedNoteId = local.core.privateNotes[0]!.id;
+    local.core.privateNotes.push({ id: 'pn-trip', tripId: local.core.trip.id, version: 1, creatorId: local.core.trip.creatorId, visitId: null, body: '整个行程的私人备忘' });
+
+    const { store, rows } = makeStore([local]);
+    const copy = await saveLocalTripCopy(store, local, 'op-copy-private-full');
+
+    // All core entity IDs regenerated; cross-references remapped.
+    expect(copy.id).not.toBe(local.id);
+    expect(copy.core.trip.id).not.toBe(local.core.trip.id);
+    const oldVisitIds = new Set(local.core.visits.map(v => v.id));
+    const newVisitIds = new Set(copy.core.visits.map(v => v.id));
+    for (const vid of newVisitIds) expect(oldVisitIds.has(vid)).toBe(false);
+    for (const oldDay of local.core.days) {
+      for (const oldVid of oldDay.visitIds) expect(newVisitIds.has(oldVid)).toBe(false);
+    }
+    const oldPlaceIds = new Set(local.core.places.map(p => p.id));
+    for (const newPlace of copy.core.places) expect(oldPlaceIds.has(newPlace.id)).toBe(false);
+
+    // Booking preserved and attached to the new visit ID.
+    const correspondingNewVisit = copy.core.visits.find(v => v.title === local.core.visits[0]!.title)!;
+    expect(copy.visitDetails[correspondingNewVisit.id]?.booking?.remark).toBe('私有票据备注-0');
+    // Private notes preserved with visitId remapped to new visit ID (and trip-level stays null).
+    const linkedNote = copy.core.privateNotes.find(n => n.id !== linkedNoteId && n.body === '基线私人笔记')!;
+    expect(linkedNote).toBeDefined();
+    expect(linkedNote.id).not.toBe(linkedNoteId);
+    expect(linkedNote.visitId).toBe(correspondingNewVisit.id);
+    expect(copy.core.privateNotes.some(n => n.body === '整个行程的私人备忘' && n.visitId === null)).toBe(true);
+    // Private checklist, pool and shared checklist preserved.
+    expect(copy.core.privateChecklistItems.map(i => i.label)).toEqual(['常用药']);
+    expect(copy.core.unscheduledPlaces.map(u => u.note)).toHaveLength(1);
+    const poolPlaceInCopy = copy.core.places.find(p => p.id === copy.core.unscheduledPlaces[0]!.placeId);
+    expect(poolPlaceInCopy?.name).toBe('备用展馆');
+    expect(copy.core.sharedChecklistItems.map(i => i.label)).toEqual(['转换插头']);
+    expect(copy.core.actorPreferences.map(p => p.values)).toEqual([['relaxed']]);
+    // Stored in IndexedDB under its own ID; original row intact.
+    expect(rows.size).toBe(2);
+    expect(rows.get(local.id)!.id).toBe(local.id);
+
+    // exportBackup invariant remains: never includes privateNotes or privateChecklistItems.
+    const exported = exportBackup(local);
+    expect(exported).not.toContain('基线私人笔记');
+    expect(exported).not.toContain('整个行程的私人备忘');
+    expect(exported).not.toContain('常用药');
+    expect(JSON.parse(exported).document.core.privateNotes).toBeUndefined();
+    expect(JSON.parse(exported).document.core.privateChecklistItems).toBeUndefined();
   });
 });

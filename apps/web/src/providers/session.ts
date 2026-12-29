@@ -1,5 +1,53 @@
 export type SessionInfo = { csrfToken: string; actorId: string };
 
+export type SessionCheckResult =
+  | { authenticated: true; csrfToken: string; actorId: string; localRequest: boolean }
+  | { authenticated: false; requiresCode: boolean; localRequest: boolean };
+
+/**
+ * Read-only probe of GET /api/session: never increments failed code counters and never returns 401 for a guest.
+ * Returns null when the gateway is unreachable or responds non-OK so callers can fall back gracefully offline.
+ * For backward compatibility with minimal/legacy session mocks that only return { csrfToken } (no `authenticated` flag),
+ * reports `{ authenticated: false, requiresCode: false }` so callers can fall back to a single POST /api/session.
+ */
+export async function checkSession(signal?: AbortSignal): Promise<SessionCheckResult | null> {
+  let response: Response;
+  try {
+    response = await fetch('/api/session', {
+      method: 'GET',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      redirect: 'error',
+      ...(signal ? { signal } : {}),
+    });
+  } catch {
+    if (signal?.aborted) throw signal.reason ?? new Error('ABORTED');
+    return null;
+  }
+  if (!response.ok) return null;
+  const data = await response.json().catch(() => null) as {
+    authenticated?: unknown; csrfToken?: unknown; actorId?: unknown; requiresCode?: unknown; localRequest?: unknown;
+  } | null;
+  if (!data || typeof data !== 'object') return null;
+  if (data.authenticated === true && typeof data.csrfToken === 'string' && data.csrfToken) {
+    return {
+      authenticated: true, csrfToken: data.csrfToken,
+      actorId: typeof data.actorId === 'string' ? data.actorId : '',
+      localRequest: data.localRequest === true,
+    };
+  }
+  if (data.authenticated === false) {
+    const localRequest = data.localRequest === true;
+    return {
+      authenticated: false,
+      requiresCode: typeof data.requiresCode === 'boolean' ? data.requiresCode : !localRequest,
+      localRequest,
+    };
+  }
+  // Legacy fallback shape (e.g. older proxy/mock returning { csrfToken }) -> let POST handle login.
+  return { authenticated: false, requiresCode: false, localRequest: data.localRequest === true };
+}
+
 export type SessionFailure = {
   status: number;
   code: string;

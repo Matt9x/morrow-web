@@ -68,13 +68,15 @@ export function nearbyKeywordFor(occasion: Occasion): string {
 /** Map real AMap nearby POI to an Alternative: honest indoor classification, real place/coordinates, internalWalk ALWAYS null. */
 export function nearbyPoiToAlternative(poi: PlaceCandidate, target: TripDocument['core']['visits'][number], doc: TripDocument, action: Alternative['action']): Alternative {
   const tz = doc.core.trip.timeZone;
+  const isInsert = action === 'insert';
   return {
     id: `nearby-${poi.id}`,
     name: poi.name,
     action: action === 'remove' ? 'replace' : action,
     place: poi, // preserves real AMap POI id, GCJ-02 coordinates, category and retrievedAt/expiry
-    arrival: tripClock(target.timing?.arrival, tz), // HH:MM local clock in trip timeZone
-    depart: tripClock(target.timing?.depart, tz),
+    // Insert goes AFTER target: never copy target's arrival; leave clock for measurement/user (target.depart is the leg origin clock).
+    arrival: isInsert ? '' : tripClock(target.timing?.arrival, tz), // HH:MM local clock in trip timeZone
+    depart: isInsert ? '' : tripClock(target.timing?.depart, tz),
     indoor: poi.indoorOutdoor === 'indoor' ? true : poi.indoorOutdoor === 'outdoor' ? false : null,
     internalWalk: null, // never fabricate or estimate venue-internal walk
     inbound: emptyJourney(),
@@ -153,27 +155,34 @@ export async function measureRepairLegs(
   const context = repairNeighborContext(doc, targetId, option.action);
   if (!context) throw new Error('原活动已变化，请重新选择。');
   const prev = context.prev;
+  const nextPoint = context.next;
   if (!prev || !hasUsableCoordinate(prev.place)) throw new Error('前一站缺少坐标，请设置出发位置或手动填写前段接驳。');
+  if (option.action === 'remove' && (!nextPoint || !hasUsableCoordinate(nextPoint.place))) {
+    throw new Error('「取消活动并直达下一站」需要下一站（或当日返回点）具有可用坐标；当前缺少下一站坐标，请手动填写直达接驳或先补充终点位置。');
+  }
   if (option.action !== 'remove' && (!option.place || !hasUsableCoordinate(option.place))) {
     throw new Error('备选地点缺少高德坐标。请使用「搜附近室内/低步行备选」选择真实地点，或手动填写接驳数值。');
   }
 
   const warnings: string[] = [];
   const inboundClock = prev.departClock || doc.request.dailyStart;
+  const hasClock = (value?: string): value is string => Boolean(value && /^([01]\d|2[0-3]):[0-5]\d$/.test(value));
+  const departClock = hasClock(option.depart) ? option.depart : '';
   let inbound: Journey = { ...option.inbound };
-  let departureForOutbound = option.depart && /^([01]\d|2[0-3]):[0-5]\d$/.test(option.depart) ? option.depart : inboundClock;
   let arrival = option.arrival;
+  let derivedArrival: string | null = null;
   let measuredInbound = false;
   let measuredOutbound = false;
 
   try {
-    const legIn = await adapter.estimateRoute(prev.place, option.action === 'remove' ? (context.next?.place ?? option.place!) : option.place!, 'transit', context.date, inboundClock, doc.request.city, signal);
+    const inboundTarget = option.action === 'remove' ? nextPoint!.place : option.place!;
+    const legIn = await adapter.estimateRoute(prev.place, inboundTarget, 'transit', context.date, inboundClock, doc.request.city, signal);
     const metrics = legMetrics(legIn, '前段接驳', warnings);
     if (metrics) {
       inbound = metrics;
       measuredInbound = true;
       if (metrics.minutes !== null) {
-        const derivedArrival = addMinutesToClock(inboundClock, metrics.minutes);
+        derivedArrival = addMinutesToClock(inboundClock, metrics.minutes);
         if (derivedArrival && option.action !== 'remove') arrival = derivedArrival;
       }
     }
@@ -186,13 +195,16 @@ export async function measureRepairLegs(
   signal.throwIfAborted();
   let outbound: Journey = { ...option.outbound };
   if (option.action !== 'remove') {
-    const next = context.next;
-    if (!next || !hasUsableCoordinate(next.place)) {
+    if (!departClock) {
+      warnings.push('请先填写该备选的离开时刻后再核算后段接驳（不会误用上一站离开时刻查询公交）。');
+    } else if (derivedArrival && derivedArrival >= departClock) {
+      outbound = { ...emptyJourney() };
+      warnings.push(`前段实测推算 ${derivedArrival} 才能抵达，不早于当前离开时刻 ${departClock}；已跳过后段公交查询，请调整离开时刻后再核算。`);
+    } else if (!nextPoint || !hasUsableCoordinate(nextPoint.place)) {
       warnings.push('下一站缺少坐标，后段接驳保持待核，请手动补充或核实终点位置。');
     } else {
       try {
-        const departClock = option.depart && /^([01]\d|2[0-3]):[0-5]\d$/.test(option.depart) ? option.depart : departureForOutbound;
-        const legOut = await adapter.estimateRoute(option.place!, next.place, 'transit' as RouteMode, context.date, departClock, doc.request.city, signal);
+        const legOut = await adapter.estimateRoute(option.place!, nextPoint.place, 'transit' as RouteMode, context.date, departClock, doc.request.city, signal);
         const metrics = legMetrics(legOut, '后段接驳', warnings);
         if (metrics) { outbound = metrics; measuredOutbound = true; }
       } catch (error) {

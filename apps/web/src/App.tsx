@@ -8,7 +8,7 @@ import {
 import {
   applyChanges, reviewWithExceptions, createId, createSampleTrip, createTripDocument, exportBackup, exportMarkdown,
   importBackup, isLocked, protectedAnchorFindings, publicTripDocument, readProtection, reusableTransit, routeLegAt, validatePlan,
-  amountText, currencyUnit, DEFAULT_CURRENCY, DEFAULT_TIME_ZONE, displayMoney, localInstant, parseAmount, tripClock,
+  amountText, currencyUnit, DEFAULT_CURRENCY, DEFAULT_TIME_ZONE, displayMoney, localInstant, parseAmount, tripClock, resolveActorId,
 } from '@morrow/web-core';
 import type { PlanChange, PlanProposal, PlaceCandidate, ProtectionReason, TripDocument, TripRequest, ValidationFinding, ValidationResult } from '@morrow/web-core';
 import { openTripStore } from '@morrow/web-store';
@@ -34,7 +34,7 @@ import {
   adoptRemoteTrip, overwriteCloudTrip, pullAndMergeSyncTrips, pullSyncTrip, pushConversationAfterTurn,
   pushSyncTripAfterApply, restoreConversationFromSync, saveLocalTripCopy, turnsToSyncMessages, type SyncConflictItem,
 } from './providers/sync';
-import { createSession, sessionFailureText, shouldPromptSessionForm, type SessionFailure } from './providers/session';
+import { checkSession, createSession, sessionFailureText, shouldPromptSessionForm, type SessionFailure } from './providers/session';
 import { SessionDialog } from './sync/SessionDialog';
 import { SyncConflictDialog } from './sync/SyncConflictDialog';
 import { ConnectionSessionPanel, TripMenuSyncGroup, type SyncStatusSummary } from './sync/SyncStatusControls';
@@ -120,6 +120,7 @@ export default function App() {
   const [csrfToken, setCsrfToken] = useState('');
   const [sessionReady, setSessionReady] = useState(false);
   const [sessionActorId, setSessionActorId] = useState('');
+  const [sessionRequiresCode, setSessionRequiresCode] = useState(true);
   const [sessionDialogOpen, setSessionDialogOpen] = useState(false);
   const [sessionBusy, setSessionBusy] = useState(false);
   const [sessionError, setSessionError] = useState('');
@@ -186,6 +187,7 @@ export default function App() {
   const visitListRef = useRef<HTMLOListElement>(null);
   const csrfTokenRef = useRef(csrfToken); csrfTokenRef.current = csrfToken;
   const sessionReadyRef = useRef(sessionReady); sessionReadyRef.current = sessionReady;
+  const sessionActorIdRef = useRef(sessionActorId); sessionActorIdRef.current = sessionActorId;
   const turnsRef = useRef(turns); turnsRef.current = turns;
   const syncPushQueues = useRef(new Map<string, Promise<void>>());
   const pendingSyncDocs = useRef(new Map<string, TripDocument>());
@@ -229,17 +231,42 @@ export default function App() {
         fetch('/api/health').then((r) => r.ok ? r.json() as Promise<Health> : null).catch(() => null),
         fetch('/api/client-config').then((r) => r.ok ? r.json() as Promise<ClientConfig> : null).catch(() => null),
       ]).then(([h, c]) => { if (active) { setHealth(h); setClientConfig(c); } });
-      void createSession('').then((result) => {
-        if (!active) return;
-        if (result.ok) {
-          setCsrfToken(result.session.csrfToken); setSessionActorId(result.session.actorId);
-          setSessionReady(true); setSessionError(''); setSessionFailureState(null);
-        } else {
-          setCsrfToken(''); setSessionActorId(''); setSessionReady(false);
-          setSessionFailureState(result.failure); setSessionError(sessionFailureText(result.failure));
-          if (shouldPromptSessionForm(result.failure)) setSessionDialogOpen(true);
-        }
-      }).catch(() => { if (active) setSessionReady(false); });
+      void (async () => {
+        try {
+          const probe = await checkSession();
+          if (!active) return;
+          if (probe?.authenticated) {
+            setCsrfToken(probe.csrfToken); setSessionActorId(probe.actorId);
+            setSessionReady(true); setSessionError(''); setSessionFailureState(null);
+            setSessionRequiresCode(!probe.localRequest);
+            return;
+          }
+          if (probe && probe.requiresCode) {
+            // LAN guest without cookie: show password prompt in guide mode (empty error), never POST an empty code.
+            setCsrfToken(''); setSessionActorId(''); setSessionReady(false);
+            setSessionRequiresCode(true); setSessionError(''); setSessionFailureState(null);
+            setSessionDialogOpen(true);
+            return;
+          }
+          if (probe && !probe.requiresCode) {
+            // Loopback local request: passwordless POST (never rate-limited by INSTANCE_CODE validation).
+            setSessionRequiresCode(false);
+            const result = await createSession('');
+            if (!active) return;
+            if (result.ok) {
+              setCsrfToken(result.session.csrfToken); setSessionActorId(result.session.actorId);
+              setSessionReady(true); setSessionError(''); setSessionFailureState(null);
+            } else {
+              setCsrfToken(''); setSessionActorId(''); setSessionReady(false);
+              setSessionFailureState(result.failure); setSessionError(sessionFailureText(result.failure));
+              if (shouldPromptSessionForm(result.failure)) setSessionDialogOpen(true);
+            }
+            return;
+          }
+          // Gateway unreachable: stay quietly offline, do not pop a misleading password error.
+          setSessionReady(false);
+        } catch { if (active) setSessionReady(false); }
+      })();
     }
     void openTripStore().then(async (opened) => {
       openedStore = opened;
@@ -311,15 +338,19 @@ export default function App() {
   const loadGatewayTraceStable = useCallback((runId: string) => pullGatewayRunTrace(runId), []);
   const normalizedLocalTraces = useMemo(() => {
     const forTrip = doc?.id ? localTraceRuns.filter(item => item.tripId === doc.id) : localTraceRuns;
-    return forTrip.map(normalizeBrowserRunTrace);
-  }, [localTraceRuns, doc?.id]);
-  const traceSource: TraceSource | undefined = staticDemo ? undefined : {
-    gatewayReady: Boolean(sessionReady && csrfToken),
+    const extraSecrets = [connections.apiKey, connections.amapKey];
+    return forTrip.map(record => normalizeBrowserRunTrace(record, extraSecrets));
+  }, [localTraceRuns, doc?.id, connections.apiKey, connections.amapKey]);
+  const traceSource: TraceSource = {
+    gatewayReady: !staticDemo && Boolean(sessionReady && csrfToken),
     currentTripId: doc?.id,
     localRuns: normalizedLocalTraces,
     loadGatewayRuns: loadGatewayRunsStable,
     loadGatewayTrace: loadGatewayTraceStable,
   };
+  const viewerActorId = doc ? resolveActorId(doc.core, sessionReady ? sessionActorId : undefined) : undefined;
+  const effectiveActorForDoc = (target: TripDocument | null | undefined): string | undefined =>
+    target ? resolveActorId(target.core, sessionReadyRef.current ? sessionActorIdRef.current : undefined) : undefined;
 
   useEffect(() => {
     if (!proposal) setTempUnlocks([]);
@@ -330,7 +361,7 @@ export default function App() {
   useEffect(() => {
     turnsDocId.current = doc?.id;
     setTurns(doc ? loadSavedTurns(doc.id) : []); setPrompt(''); setTrace([]); setProposal(null); setAlternatives([]);
-    setRightView(null); setMobilePane('itinerary');
+    setRightView(null); if (!pendingAgentPrompt.current) setMobilePane('itinerary');
     setBookingId(null); setPlaces([]); setSearchText(''); setManualPlace('');
     return () => { abortRef.current?.abort(); searchController.current?.abort(); routeController.current?.abort(); };
   }, [doc?.id]);
@@ -442,7 +473,7 @@ export default function App() {
       if (current) {
         const fresh = all.find(item => item.id === current.id);
         if (fresh && fresh.revision !== current.revision && !summary.conflicts.some(item => item.tripId === current.id)) {
-          setDoc(fresh); setLastOp(null);
+          currentTrip.current = fresh; setDoc(fresh); setLastOp(null);
         }
       }
       if (summary.conflicts.length) {
@@ -513,8 +544,11 @@ export default function App() {
       const copy = await saveLocalTripCopy(store, local, opId());
       setTrips(await store.list());
       removeConflict(item.tripId);
-      setFeedback(`已另存本地副本（${copy.request.city || '行程'}）`);
-      setSyncStatus('本地版本已另存为独立副本，云端与当前行程均未改动');
+      currentTrip.current = copy;
+      setDoc(copy); setLastOp(null); setProposal(null);
+      setDayId(copy.core.days[0]?.id ?? '');
+      setFeedback(`已另存并切换到独立副本（${copy.request.city || '行程'}）`);
+      setSyncStatus('已切到新副本；原行程仍与云端分歧（原行程与云端均未被覆盖，可在「我的行程」切回处理）');
     } catch (e) {
       setConflictNotice(`另存副本未完成：${errText(e)}`);
     } finally { setConflictBusy(false); }
@@ -580,7 +614,7 @@ export default function App() {
       if (busy) throw new Error('行程正在更新，请稍后重试。');
       if (!store) throw new Error('本地行程存储尚未就绪。');
       const operationId = opId();
-      const saved = await store.apply(baseDoc.id, changes, { expectedRevision: baseDoc.revision, opId: operationId });
+      const saved = await store.apply(baseDoc.id, changes, { expectedRevision: baseDoc.revision, opId: operationId, actorId: effectiveActorForDoc(baseDoc) });
       currentTrip.current = saved;
       if (liveIsland && changes.some(change=>change.kind==='addVisit')) {
         const created=saved.core.visits.find(v=>!baseDoc.visitDetails[v.id] && v.dayId===currentDay?.id);
@@ -701,7 +735,7 @@ export default function App() {
     if (!store || !doc || busy) throw new Error('请先打开行程，等待当前请求完成。');
     const operationId = opId();
     const saved = await store.applyProposal(doc.id, preview, { opId: operationId });
-    setDoc(saved); setTrips(await store.list()); setLastOp(operationId); setProposal(null); setFamilyPane(null);
+    currentTrip.current = saved; setDoc(saved); setTrips(await store.list()); setLastOp(operationId); setProposal(null); setFamilyPane(null);
     scheduleSyncPush(saved);
     setFeedback('已创建行程');
     tactileSound.play('paper'); startEntrance();
@@ -724,7 +758,7 @@ export default function App() {
     if (!doc || !lastOp || !store) return;
     tactileSound.play('tap'); flashShift();
     try {
-      const restored = await store.undo(doc.id, opId());
+      const restored = await store.undo(doc.id, opId(), { actorId: effectiveActorForDoc(doc) });
       currentTrip.current = restored;
       setDoc(restored); setTrips(await store.list()); setLastOp(null); setFeedback('已撤销'); setProposal(null);
       scheduleSyncPush(restored);
@@ -775,7 +809,7 @@ export default function App() {
         : turn.reply },
     ]).filter(item => item.content.trim());
     setTurns(items => [...items.slice(-15), { question, reply: '', detail: '' }]);
-    setRightView('assistant'); setBusy(true); setTrace([]); setError(''); setOfferGateway(false); setFeedback(''); setProposal(null); setAlternatives([]);
+    setRightView('assistant'); if (matchMedia('(max-width: 760px)').matches) setMobilePane('assistant'); setBusy(true); setTrace([]); setError(''); setOfferGateway(false); setFeedback(''); setProposal(null); setAlternatives([]);
     setRunStatus('正在核对第 ' + (dayIndex + 1) + ' 天的安排…');
     const request = '当前查看第 ' + (dayIndex + 1) + ' 天（' + currentDay.date + '）。' + question;
     let streamed = '';
@@ -897,8 +931,8 @@ export default function App() {
     if (!seed || !text.trim() || busy) return;
     try {
       const created = createTripDocument(seed);
-      const saved = await persist(created, null);
       pendingAgentPrompt.current = text.trim();
+      const saved = await persist(created, null);
       setTempUnlocks([]); setFamilyPane(null); setProposal(null); setLastOp(null);
       setDayId(saved.core.days[0]?.id ?? ''); setRightView('assistant');
       if (matchMedia('(max-width: 760px)').matches) setMobilePane('assistant');
@@ -928,7 +962,7 @@ export default function App() {
     try {
       const operationId = opId();
       const saved = await store.applyProposal(doc.id, proposal, { opId: operationId, unlockOnce: tempUnlocks });
-      setDoc(saved); setTrips(items => items.map(item => item.id === saved.id ? saved : item)); setLastOp(operationId);
+      currentTrip.current = saved; setDoc(saved); setTrips(items => items.map(item => item.id === saved.id ? saved : item)); setLastOp(operationId);
       setProposal(null); setAlternatives([]); setTempUnlocks([]);
       scheduleSyncPush(saved);
       if (view !== 'classic') tactileSound.perform(view, 'confirm', dayIndex);
@@ -1014,8 +1048,8 @@ export default function App() {
       }));
       signal.throwIfAborted();
       const operationId = opId();
-      const saved = await store!.apply(doc.id, [{ kind: 'replaceDayRoutes', dayId: currentDay.id, legs }], { expectedRevision: doc.revision, opId: operationId });
-      setDoc(saved); setTrips(await store!.list()); setLastOp(operationId); setProposal(null); setFeedback('路线已更新');
+      const saved = await store!.apply(doc.id, [{ kind: 'replaceDayRoutes', dayId: currentDay.id, legs }], { expectedRevision: doc.revision, opId: operationId, actorId: effectiveActorForDoc(doc) });
+      currentTrip.current = saved; setDoc(saved); setTrips(await store!.list()); setLastOp(operationId); setProposal(null); setFeedback('路线已更新');
       scheduleSyncPush(saved);
     } catch (e) {
       if (controller.signal.aborted) return;
@@ -1430,11 +1464,11 @@ export default function App() {
               <UnscheduledPoolSection doc={doc} currentDayId={currentDay?.id} busy={busy || routeBusy}
                 onSchedule={(unscheduledId, targetDayId) => void edit([{ kind: 'schedulePlace', unscheduledId, dayId: targetDayId }])}
                 onRemove={unscheduledId => void edit([{ kind: 'removeUnscheduledPlace', unscheduledId }])} />
-              <ChecklistsPanel doc={doc} busy={busy || routeBusy}
+              <ChecklistsPanel doc={doc} busy={busy || routeBusy} actorId={viewerActorId}
                 onToggle={(scope, item, checked) => edit([{ kind: 'upsertChecklistItem', scope, itemId: item.id, category: item.category, label: item.label, checked }])}
                 onAdd={(scope, category, label) => void edit([{ kind: 'upsertChecklistItem', scope, category, label, checked: false }])}
                 onDelete={(scope, itemId) => void edit([{ kind: 'deleteChecklistItem', scope, itemId }])} />
-              <PrivateNotesSection doc={doc} busy={busy || routeBusy}
+              <PrivateNotesSection doc={doc} busy={busy || routeBusy} actorId={viewerActorId}
                 onSave={input => void edit([{ kind: 'upsertPrivateNote', ...(input.noteId ? { noteId: input.noteId } : {}), visitId: input.visitId, body: input.body }])}
                 onDelete={noteId => void edit([{ kind: 'deletePrivateNote', noteId }])} />
             </div>
@@ -1518,7 +1552,7 @@ export default function App() {
       }} />}
       {showEdit && <EditDialog doc={doc} target={showEdit} title={editTitle} setTitle={setEditTitle} onClose={() => setShowEdit(null)} onSave={(changes) => { if (showEdit !== 'constraints') setFocusedStop(showEdit); void edit(changes); setShowEdit(null); }} />}
     </>}
-    {sessionDialogOpen && <SessionDialog initialActorId={sessionActorId}
+    {sessionDialogOpen && <SessionDialog initialActorId={sessionActorId} requiresCode={sessionRequiresCode}
       busy={sessionBusy} error={sessionError} onClose={() => { if (!sessionBusy) setSessionDialogOpen(false); }}
       onSubmit={(code, actorId) => void submitSessionLogin(code, actorId)} />}
     {activeConflict && <SyncConflictDialog key={`${activeConflict.tripId}:${activeConflict.remoteRevision ?? 'none'}`}

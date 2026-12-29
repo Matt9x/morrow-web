@@ -4,7 +4,7 @@ import { createOnlineMapAdapter } from '../providers/online-map';
 import {
   buildDiscoveryAgentPrompt, discoveryDraftRequest, measureDoorToDoor, snapshotWithMeasuredTravel, upsertCustomSnapshot,
 } from './live';
-import { assess, newDraft, samples, type Draft } from './decisions';
+import { assess, listed, newDraft, samples, type Draft, type Snapshot } from './decisions';
 
 const poi = (id: string, name: string, hasCoord = true): PlaceCandidate => ({
   id, name, coordinate: hasCoord ? { longitude: 120.6, latitude: 31.3, crs: 'GCJ-02' } : null, address: null, adcode: null,
@@ -113,5 +113,73 @@ describe('Discovery live AMap door-to-door progressive enhancement (anti-halluci
     const measured = await measureDoorToDoor({ originCity: '上海', targetCity: '苏州', date: '2026-11-21' }, adapter, new AbortController().signal);
     expect(measured.minutes).toBe(92);
     expect(measured.source).toContain('高德实测');
+  });
+});
+
+describe('Discovery unknown city measurement and unified dedupe (Medium 5)', () => {
+  it('unknown 常州 / masked 嘉兴 can measure door-to-door, recompute status honestly and stamp hub-to-hub public transit source', async () => {
+    const adapter = {
+      searchPlaces: vi.fn(async (city: string, query: string) => city === '上海' ? [poi('sh-hub', '上海站')] : [poi(`hub-${city}-${query}`, `${city}站`)]),
+      searchNearby: vi.fn(async () => []),
+      estimateRoute: vi.fn(async (_from: PlaceCandidate, to: PlaceCandidate) => routeFact(to.name === '常州站' ? 72 : 48)),
+    };
+    const signal = new AbortController().signal;
+
+    // 1) User-entered 常州 snapshot with cost/walk already entered but travel null -> initially unknown, becomes possible after measured travel.
+    const baseDraft = newDraft();
+    const changzhouEntered: Snapshot = {
+      kind: 'entered', id: 'user-cz', city: '常州', origin: '上海', date: baseDraft.date, days: baseDraft.days, people: baseDraft.people,
+      activity: '室内展馆半日', source: '手工核对票价与班次', capturedAt: '2026-12-29T09:00:00.000Z', tags: ['室内'],
+      travel: null, cost: 1800, walk: 2600, returnAt: null,
+    };
+    const draftWithCz: Draft = { ...baseDraft, custom: [changzhouEntered] };
+    const beforeCz = listed(draftWithCz).find(c => c.city === '常州')!;
+    expect(assess(draftWithCz, beforeCz).status).toBe('unknown');
+    expect(assess(draftWithCz, beforeCz).missing).toContain('门到门待核实');
+
+    const czMeasured = await measureDoorToDoor({ originCity: baseDraft.origin, targetCity: '常州', date: baseDraft.date }, adapter, signal);
+    expect(czMeasured.source).toContain('高德实测');
+    expect(czMeasured.source).toContain('查询时间');
+    expect(czMeasured.source).toContain('枢纽站间公共交通参考');
+    const czUpdated = snapshotWithMeasuredTravel(beforeCz, draftWithCz, czMeasured);
+    const nextDraftCz = upsertCustomSnapshot(draftWithCz, czUpdated);
+    const afterCz = listed(nextDraftCz).find(c => c.city === '常州')!;
+    expect(afterCz.travel).toBe(72);
+    expect(afterCz.cost).toBe(1800); // user-entered cost/walk preserved
+    expect(afterCz.walk).toBe(2600);
+    expect(assess(nextDraftCz, afterCz).status).toBe('possible'); // status recomputed after measurement
+    expect(assess(nextDraftCz, afterCz).missing).not.toContain('门到门待核实');
+
+    // 2) Masked Jiaxing (travel === null teaching snapshot) and built-in unknown 常州 (travel === null) -> travel filled from AMap while cost/walk become null (never fabricated from simulated sample).
+    const maskedJx: Draft = { ...baseDraft, scope: 'three', maskJiaxing: true };
+    const jxBefore = listed(maskedJx).find(c => c.city === '嘉兴')!;
+    expect(jxBefore.travel).toBeNull();
+    expect(assess(maskedJx, jxBefore).status).toBe('unknown');
+
+    const jxMeasured = await measureDoorToDoor({ originCity: maskedJx.origin, targetCity: '嘉兴', date: maskedJx.date }, adapter, signal);
+    const jxDraftAfter = upsertCustomSnapshot(maskedJx, snapshotWithMeasuredTravel(jxBefore, maskedJx, jxMeasured));
+    const jxAfter = listed(jxDraftAfter).find(c => c.city === '嘉兴')!;
+    expect(jxAfter.travel).toBe(48);
+    expect(jxAfter.kind).toBe('entered');
+    expect(jxAfter.cost).toBeNull(); // simulated sample cost/walk never promoted to verified facts
+    expect(jxAfter.walk).toBeNull();
+    expect(assess(jxDraftAfter, jxAfter).missing).not.toContain('门到门待核实'); // travel unknown resolved, cost/walk remain honestly unknown
+  });
+
+  it('upsertCustomSnapshot dedupes only by (city, origin, date, days, people) so same-city other-date/party records survive', () => {
+    const d = newDraft();
+    const mk = (id: string, date: string, days: number, people: number, travel: number): Snapshot => ({
+      kind: 'entered', id, city: '苏州', origin: '上海', date, days, people, activity: '园林', source: '手工',
+      capturedAt: '2026-12-29T10:00:00.000Z', tags: [], travel, cost: 1000, walk: 2000, returnAt: null,
+    });
+    const first = mk('s1', '2026-11-21', 2, 3, 90);
+    const otherDate = mk('s2', '2026-12-01', 3, 4, 120);
+    const initial: Draft = { ...d, custom: [first, otherDate] };
+
+    const next = upsertCustomSnapshot(initial, { ...first, id: 's1-replaced', travel: 75 });
+    expect(next.custom).toHaveLength(2);
+    expect(next.custom.find(c => c.id === 's1-replaced')?.travel).toBe(75);
+    expect(next.custom.find(c => c.id === 's1')).toBeUndefined();
+    expect(next.custom.find(c => c.id === 's2')).toEqual(otherDate); // other date/days/people record untouched
   });
 });

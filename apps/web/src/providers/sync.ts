@@ -1,4 +1,4 @@
-import { createId, exportBackup, importBackup, publicTripDocument, type TripDocument } from '@morrow/web-core';
+import { cloneTripDocument, createId, publicTripDocument, type TripDocument } from '@morrow/web-core';
 
 async function syncFetch(path: string, token: string, method: 'GET' | 'PUT' | 'POST', body?: unknown, signal?: AbortSignal): Promise<any> {
   const response = await fetch('/api/sync/' + path, {
@@ -102,6 +102,52 @@ export function sameSharedPlan(a: TripDocument, b: TripDocument): boolean {
     JSON.stringify(pa.visitDetails) === JSON.stringify(pb.visitDetails);
 }
 
+// ---------------------------------------------------------------------------
+// Operator-complete sync signature (includes the current operator's private fields)
+// ---------------------------------------------------------------------------
+
+const compareOwnerId = (a: { creatorId?: string; id: string }, b: { creatorId?: string; id: string }) =>
+  `${a.creatorId ?? ''}\u0000${a.id}`.localeCompare(`${b.creatorId ?? ''}\u0000${b.id}`);
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).filter(key => record[key] !== undefined).sort()
+      .map(key => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+/**
+ * Full local state for the current operator: shared plan PLUS visitDetails[*].booking, core.privateNotes,
+ * core.privateChecklistItems and core.actorPreferences. Never sent to a server or model — only hashed/compared locally.
+ */
+function tripSyncPayload(doc: TripDocument) {
+  const pa = publicTripDocument(doc);
+  const bookingsByVisit: Record<string, unknown> = {};
+  for (const visitId of Object.keys(doc.visitDetails).sort()) {
+    bookingsByVisit[visitId] = doc.visitDetails[visitId]?.booking ?? null;
+  }
+  return {
+    shared: sharedPlanPayload(doc),
+    ownPrivate: {
+      bookingsByVisit,
+      privateNotes: [...doc.core.privateNotes].sort(compareOwnerId),
+      privateChecklistItems: [...doc.core.privateChecklistItems].sort(compareOwnerId),
+      actorPreferences: [...doc.core.actorPreferences].sort(compareOwnerId),
+    },
+  };
+}
+
+export function tripSyncSignature(doc: TripDocument): string {
+  return fnv1a(canonicalJson(tripSyncPayload(doc)));
+}
+
+export function sameTripForActor(a: TripDocument, b: TripDocument): boolean {
+  return canonicalJson(tripSyncPayload(a)) === canonicalJson(tripSyncPayload(b));
+}
+
 export type TripSyncMeta = { lastSyncedHash?: string; lastSyncedAt?: string };
 
 function readAllTripSyncMeta(): Record<string, TripSyncMeta> {
@@ -135,7 +181,7 @@ export function writeTripSyncMeta(tripId: string, patch: Partial<TripSyncMeta>):
 
 export function markTripSynced(tripId: string, document: TripDocument, revision: number): void {
   saveSyncRevision(tripId, revision);
-  writeTripSyncMeta(tripId, { lastSyncedHash: sharedPlanSignature(document), lastSyncedAt: new Date().toISOString() });
+  writeTripSyncMeta(tripId, { lastSyncedHash: tripSyncSignature(document), lastSyncedAt: new Date().toISOString() });
 }
 
 export type SyncPushOutcome = { status: 'synced'; revision: number } | { status: 'conflict'; currentRevision: number | null };
@@ -151,12 +197,12 @@ export async function pushSyncTripAfterApply(document: TripDocument, token: stri
   try {
     const result = await pushSyncTrip(document, token, known ?? null, undefined, signal);
     saveSyncRevision(document.id, result.revision);
-    writeTripSyncMeta(document.id, { lastSyncedHash: sharedPlanSignature(document), lastSyncedAt: new Date().toISOString() });
+    writeTripSyncMeta(document.id, { lastSyncedHash: tripSyncSignature(document), lastSyncedAt: new Date().toISOString() });
     return { status: 'synced', revision: result.revision };
   } catch (error) {
     if ((error as { code?: string } | null)?.code !== 'STALE_REVISION') throw error;
     const remote = await pullSyncTrip(document.id, token, signal);
-    if (sameSharedPlan(remote.document, document)) {
+    if (sameTripForActor(remote.document, document)) {
       markTripSynced(document.id, remote.document, remote.revision);
       return { status: 'synced', revision: remote.revision };
     }
@@ -200,8 +246,8 @@ export function decidePullMerge(
   meta: TripSyncMeta,
 ): { action: PullMergeDecision; reason: string } {
   if (!local) return { action: 'add', reason: '本地尚无此行程，直接拉取保存。' };
-  if (sameSharedPlan(local, remote)) return { action: 'unchanged', reason: '本地与云端内容一致。' };
-  const localSignature = sharedPlanSignature(local);
+  if (sameTripForActor(local, remote)) return { action: 'unchanged', reason: '本地与云端内容一致。' };
+  const localSignature = tripSyncSignature(local);
   if (meta.lastSyncedHash && meta.lastSyncedHash === localSignature) {
     return { action: 'update', reason: '本地自上次同步后未改动，安全更新为云端版本。' };
   }
@@ -286,7 +332,7 @@ export async function overwriteCloudTrip(local: TripDocument, token: string, sig
 
 /** Explicit user choice: keep the local version as an independent local copy (fresh IDs) without touching cloud or original. */
 export async function saveLocalTripCopy(store: StoreLike, local: TripDocument, opId: string): Promise<TripDocument> {
-  const copy = importBackup(exportBackup(local));
+  const copy = cloneTripDocument(local);
   return store.save(copy, { expectedRevision: null, opId });
 }
 

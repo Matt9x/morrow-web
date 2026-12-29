@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createSession, needsInstanceCode, sessionFailureText, shouldPromptSessionForm } from './session.ts';
+import { checkSession, createSession, needsInstanceCode, sessionFailureText, shouldPromptSessionForm } from './session.ts';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -123,5 +123,51 @@ describe('LAN session provider', () => {
       { code: '' }, { code: 'wrong-one', actorId: 'bob' }, { code: 'wrong-two', actorId: 'bob' }, { code: 'correct-lan-code', actorId: 'bob' },
     ]);
     expect([...storage.values()].join('')).not.toContain('correct-lan-code');
+  });
+});
+
+describe('checkSession (GET /api/session read-only probe)', () => {
+  it('parses authenticated cookie session via GET without body or CSRF and without incrementing errors', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({ authenticated: true, csrfToken: 'csrf-cookie', actorId: 'alice', localRequest: false }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await checkSession();
+    expect(result).toEqual({ authenticated: true, csrfToken: 'csrf-cookie', actorId: 'alice', localRequest: false });
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/session');
+    expect(init.method).toBe('GET');
+    expect(init.credentials).toBe('same-origin');
+    expect(init.body).toBeUndefined();
+    expect((init.headers as Record<string, string> | undefined)?.['X-CSRF-Token']).toBeUndefined();
+  });
+
+  it('parses unauthenticated LAN (requiresCode:true) vs loopback (requiresCode:false) probes', async () => {
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(Response.json({ authenticated: false, requiresCode: true, localRequest: false }))
+      .mockResolvedValueOnce(Response.json({ authenticated: false, requiresCode: false, localRequest: true })));
+
+    expect(await checkSession()).toEqual({ authenticated: false, requiresCode: true, localRequest: false });
+    expect(await checkSession()).toEqual({ authenticated: false, requiresCode: false, localRequest: true });
+  });
+
+  it('allows empty-code createSession to switch actorId on loopback and returns null on network/non-OK failure', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ csrfToken: 'csrf-local-switch', actorId: 'editor-chen' }))
+      .mockRejectedValueOnce(new TypeError('connection refused'))
+      .mockResolvedValueOnce(Response.json({ error: { code: 'HOST_NOT_ALLOWED' } }, { status: 403 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const switched = await createSession('', 'editor-chen');
+    expect(switched.ok && switched.session.actorId === 'editor-chen').toBe(true);
+    expect(JSON.parse(String(fetchMock.mock.calls[0]![1].body))).toEqual({ code: '', actorId: 'editor-chen' });
+
+    expect(await checkSession()).toBeNull(); // network failure -> graceful null, never throws
+    expect(await checkSession()).toBeNull(); // non-OK response -> null
+  });
+
+  it('handles legacy POST-shaped session mocks (missing authenticated field) via requiresCode:false fallback', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ csrfToken: 'legacy-mock-token' })));
+    const result = await checkSession();
+    expect(result).toEqual({ authenticated: false, requiresCode: false, localRequest: false });
   });
 });

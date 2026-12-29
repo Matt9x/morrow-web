@@ -1,7 +1,7 @@
 import { TripDocumentSchema, applyChanges, reviewWithExceptions, restoreDocument, setStopProtection } from '@morrow/web-core';
 import type { TripDocument, PlanChange, PlanProposal, SetStopProtectionCommand } from '@morrow/web-core';
 
-export type SaveOptions = { expectedRevision: number | null; opId: string };
+export type SaveOptions = { expectedRevision: number | null; opId: string; actorId?: string };
 export type Receipt = { tripId: string; opId: string; revision: number; committedAt: string };
 type Operation = Receipt & { fingerprint: string; before: TripDocument | null; after: TripDocument; kind: string; undone: boolean };
 export interface TripStore {
@@ -12,7 +12,7 @@ export interface TripStore {
   applyProposal(id: string, proposal: PlanProposal, options: { opId: string; unlockOnce?: string[] }): Promise<TripDocument>;
   /** Commits one SET_STOP_PROTECTION decision; the advanced revision retires every older preview. */
   setProtection(id: string, command: SetStopProtectionCommand, options: { opId: string; expectedRevision?: number }): Promise<TripDocument>;
-  undo(id: string, opId: string): Promise<TripDocument>;
+  undo(id: string, opId: string, options?: { actorId?: string }): Promise<TripDocument>;
   queryReceipt(id: string, opId: string): Promise<Receipt | undefined>;
   close(): void;
 }
@@ -100,9 +100,9 @@ export async function openTripStore(options: { databaseName?: string; timeoutMs?
       if(current?current.revision!==opts.expectedRevision:opts.expectedRevision!==null)throw error('CONFLICT');
       return parsed(structuredClone(document));
     }),
-    apply:(id,changes,opts)=>mutate(id,opts.opId,'apply',{changes,expectedRevision:opts.expectedRevision},current=>{
+    apply:(id,changes,opts)=>mutate(id,opts.opId,'apply',opts.actorId?{changes,expectedRevision:opts.expectedRevision,actorId:opts.actorId}:{changes,expectedRevision:opts.expectedRevision},current=>{
       if(!current)throw error('NOT_FOUND');if(current.revision!==opts.expectedRevision)throw error('CONFLICT');
-      const evaluated=applyChanges(current,changes);if(!evaluated.ok)throw error(evaluated.code);return evaluated.document;
+      const evaluated=applyChanges(current,changes,undefined,undefined,opts.actorId);if(!evaluated.ok)throw error(evaluated.code);return evaluated.document;
     }),
     applyProposal:(id,proposal,opts)=>mutate(id,opts.opId,'proposal',opts.unlockOnce?.length ? { proposal, unlockOnce: opts.unlockOnce } : proposal,current=>{
       if(!current)throw error('NOT_FOUND');const evaluated=reviewWithExceptions(current,proposal,opts.unlockOnce ?? []);
@@ -113,12 +113,12 @@ export async function openTripStore(options: { databaseName?: string; timeoutMs?
       const evaluated=setStopProtection(current,command,new Date().toISOString(),opts.expectedRevision);
       if(!evaluated.ok)throw error(evaluated.code);return evaluated.document;
     }),
-    undo:(id,opId)=>mutate(id,opId,'undo',null,(current,operations,mark)=>{
+    undo:(id,opId,options)=>mutate(id,opId,'undo',options?.actorId?{actorId:options.actorId}:null,(current,operations,mark)=>{
       if(!current)throw error('NOT_FOUND');
       const target=operations.filter(op=>op.kind!=='undo'&&!op.undone&&op.before!==null).sort((a,b)=>b.revision-a.revision)[0];
       if(!target?.before)throw error('UNDO_NOT_AVAILABLE');
       // Updated together with the undo document; no partial stack changes escape an abort.
-      const restored=restoreDocument(current,target.before);
+      const restored=restoreDocument(current,target.before,undefined,options?.actorId);
       mark({...target,undone:true});
       return restored;
     }),

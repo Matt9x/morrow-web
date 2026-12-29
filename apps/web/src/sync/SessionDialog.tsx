@@ -9,6 +9,8 @@ export type SessionDialogProps = {
   initialActorId?: string;
   busy: boolean;
   error: string;
+  /** false on loopback access where INSTANCE_CODE is optional (e.g. switching actorId with empty code). */
+  requiresCode?: boolean;
   onClose: () => void;
   onSubmit: (code: string, actorId: string) => void;
 };
@@ -18,14 +20,15 @@ export function isValidActorIdInput(actorId: string): boolean {
   return value === '' || /^[A-Za-z0-9_-]{1,80}$/.test(value);
 }
 
-export function SessionDialog({ initialActorId = '', busy, error, onClose, onSubmit }: SessionDialogProps) {
+export function SessionDialog({ initialActorId = '', busy, error, requiresCode = true, onClose, onSubmit }: SessionDialogProps) {
   const [code, setCode] = useState('');
   const [actorId, setActorId] = useState(initialActorId);
   const actorValid = isValidActorIdInput(actorId);
+  const canSubmit = (requiresCode === false || code.trim().length > 0) && actorValid && !busy;
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (busy || !code.trim() || !actorValid) return;
+    if (!canSubmit) return;
     onSubmit(code, actorId.trim());
   };
 
@@ -44,7 +47,9 @@ export function SessionDialog({ initialActorId = '', busy, error, onClose, onSub
         autoComplete="off" spellCheck={false} placeholder="输入服务端配置的 INSTANCE_CODE"
         aria-label="实例口令（INSTANCE_CODE）" aria-describedby="instance-code-help" data-initial-focus disabled={busy} />
       <p id="instance-code-help" className="session-help">
-        口令仅发送给当前同源网关换取 HttpOnly 会话 Cookie，不写入浏览器存储。本机回环访问会自动免口令登录；未登录也可继续使用本机离线行程。
+        {requiresCode === false
+          ? '当前为本机回环访问，免口令登录：口令可留空，直接填写成员标识即可切换或绑定成员身份；口令不会写入浏览器存储。'
+          : '口令仅发送给当前同源网关换取 HttpOnly 会话 Cookie，不写入浏览器存储。本机回环访问会自动免口令登录；未登录也可继续使用本机离线行程。'}
       </p>
       <label htmlFor="session-actor-id">成员标识（actorId，可选）</label>
       <Input id="session-actor-id" type="text" value={actorId} onChange={event => setActorId(event.target.value)}
@@ -56,7 +61,7 @@ export function SessionDialog({ initialActorId = '', busy, error, onClose, onSub
       {error && <p role="alert" className="form-error">{error}</p>}
       <footer className="session-footer">
         <Button type="button" variant="outline" onClick={onClose} disabled={busy}>暂不登录</Button>
-        <Button type="submit" disabled={busy || !code.trim() || !actorValid}><KeyRound data-icon="inline-start" />{busy ? '正在登录…' : '登录会话'}</Button>
+        <Button type="submit" disabled={!canSubmit}><KeyRound data-icon="inline-start" />{busy ? '正在登录…' : requiresCode === false ? '进入或切换身份' : '登录会话'}</Button>
       </footer>
     </form>
   </NativeDialog>;

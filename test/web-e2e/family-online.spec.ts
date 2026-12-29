@@ -181,3 +181,74 @@ test('BYOK AMap powers Discovery door-to-door and Repair nearby/legs without fab
   expect(planBodies[0]).toContain('东园公园');
   await expect(page.getByRole('heading', { name: '向野助手' })).toBeAttached();
 });
+
+test('Discovery unknown city measure fills only door-to-door and mobile Agent handoff keeps assistant pane (Medium 5)', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const planBodies: string[] = [];
+  await page.route('**/*', route => {
+    const host = new URL(route.request().url()).hostname;
+    return host === '127.0.0.1' || host === 'localhost' ? route.continue() : route.abort();
+  });
+  await page.route('https://restapi.amap.com/**', async route => {
+    const url = new URL(route.request().url());
+    const path = url.pathname;
+    if (path === '/v3/place/text') {
+      const city = url.searchParams.get('city') ?? '常州';
+      const name = city === '上海' ? '上海站' : `${city}站`;
+      return route.fulfill({ json: { status: '1', info: 'OK', infocode: '10000', pois: [
+        { id: 'hub-' + city, name, location: city === '上海' ? '121.455,31.249' : '119.95,31.81', citycode: city === '上海' ? '021' : '0519', adcode: '320400', type: '交通设施服务;火车站' },
+      ] } });
+    }
+    if (path === '/v5/direction/transit/integrated') {
+      const isChangzhou = (url.searchParams.get('destination') ?? '').startsWith('119.95');
+      return route.fulfill({ json: { status: '1', info: 'OK', infocode: '10000', route: {
+        origin: url.searchParams.get('origin'), destination: url.searchParams.get('destination'),
+        transits: [{ cost: { duration: isChangzhou ? '4500' : '5400', transit_fee: '50' }, distance: '180000', walking_distance: '400',
+          segments: [{ walking: { distance: '400', duration: '500' } }] }],
+      } } });
+    }
+    return route.fulfill({ json: { status: '1', regeocode: { addressComponent: { citycode: '0519' } } } });
+  });
+  await page.route('**/api/health', route => route.fulfill({ json: {
+    ready: true, serverAvailable: true, modelConfigured: true, mapConfigured: true, liveEnabled: true, quotaConfirmed: true, model: 'fixture-model', reasons: [],
+  } }));
+  await page.route('**/api/client-config', route => route.fulfill({ json: { amapJsKey: null, amapServiceHost: '/_AMapService' } }));
+  await page.route('**/api/session', route => route.fulfill({ json: { csrfToken: 'mob-csrf', actorId: 'actor_mob' } }));
+  await page.route('**/api/plan-runs', route => {
+    planBodies.push(route.request().postData() ?? '');
+    return route.fulfill({ contentType: 'text/event-stream', body: 'data: ' + JSON.stringify({ type: 'done', status: 'incomplete', message: '已收到全家对比请求，正在整理。' }) + '\n\n' });
+  });
+
+  await page.goto('/');
+  await page.getByRole('button', { name: '连接设置' }).click();
+  const settings = page.getByRole('dialog');
+  await settings.getByLabel('高德 Web 服务 Key').fill('e2e-amap-fixture-key');
+  await settings.getByRole('button', { name: '保存配置' }).click();
+  await page.keyboard.press('Escape');
+  await expect(settings).toBeHidden();
+
+  await page.getByRole('button', { name: '还没想好去哪' }).first().click();
+  const discovery = page.locator('dialog.fd-dialog');
+  await discovery.getByRole('button', { name: /比较目的地/ }).click();
+
+  // 常州 has travel:null in the teaching snapshot -> status 'unknown' -> shows its own 用高德实测 entry.
+  const czRow = discovery.locator('.fd-outcome').filter({ hasText: '常州 · 待核实' });
+  await expect(czRow).toBeVisible();
+  await expect(czRow).toContainText('门到门待核实');
+  await czRow.getByRole('button', { name: '用高德实测常州单程门到门' }).click();
+
+  // Door-to-door becomes measured 75 min; simulated sample cost/walk stay unverified (never promoted).
+  await expect(discovery.getByRole('status').filter({ hasText: '已将常州门到门更新为高德实测 75 分钟' })).toBeVisible();
+  const czRowAfter = discovery.locator('.fd-outcome').filter({ hasText: '常州 · 待核实' });
+  await expect(czRowAfter).toBeVisible(); // still 待核实 because cost/walk unknown
+  await expect(czRowAfter).not.toContainText('门到门待核实');
+  await expect(czRowAfter).toContainText('全团费用待核实');
+
+  // Mobile handoff to online Agent: mobilePane must stay 'assistant' (not reset to 'itinerary' by doc.id effect).
+  await discovery.getByRole('button', { name: '让向野 Agent 进一步对比并排行程' }).click();
+  await expect(discovery).toBeHidden();
+  await expect.poll(() => planBodies.length).toBe(1);
+  expect(planBodies[0]).toContain('全家约束');
+  await expect(page.locator('.mobile-nav').getByRole('button', { name: '对话' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('.mobile-nav').getByRole('button', { name: '行程' })).toHaveAttribute('aria-pressed', 'false');
+});

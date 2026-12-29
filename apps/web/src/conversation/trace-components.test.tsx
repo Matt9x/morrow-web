@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createSampleTrip } from '@morrow/web-core';
-import { AgentTraceDialog, TraceTimeline, type TraceSource } from './TracePanel';
+import { AgentTraceDialog, TraceTimeline, filterGatewayRunsForTrip, initialTraceSelection, type TraceSource } from './TracePanel';
 import { normalizeAgentRunTrace } from './trace-format';
 import { Conversation } from './Conversation';
 import ConnectionDrawer from '../connections/ConnectionDrawer';
@@ -93,5 +93,56 @@ describe('Trace panel and ConnectionDrawer rendering (SSR markup)', () => {
     expect(demoHtml).not.toContain('本机网关状态');
     expect(demoHtml).toContain('默认保存到当前浏览器的 localStorage。');
     expect(emptyConnections().apiKey).toBe('');
+  });
+});
+
+describe('TracePanel currentTripId initial selection & non-gateway local runs (Medium 6)', () => {
+  const runA = { runId: 'run-A', tripId: 'trip-A', startedAt: '2026-12-29T09:00:00Z', durationMs: 100, outcome: 'proposal_ready' };
+  const runB1 = { runId: 'run-B1', tripId: 'trip-B', startedAt: '2026-12-29T09:01:00Z', durationMs: 200, outcome: 'proposal_ready' };
+  const runB2 = { runId: 'run-B2', tripId: 'trip-B', startedAt: '2026-12-29T09:02:00Z', durationMs: 300, outcome: 'proposal_ready' };
+
+  it('initialTraceSelection selects visibleGatewayRuns[0] under currentTripId and never an unhighlighted other-trip run', () => {
+    const gateway = [runA, runB1, runB2];
+    const local = [normalizeAgentRunTrace({ runId: 'local-1', prompt: '本地直连', toolCalls: [] })];
+    const visibleB = filterGatewayRunsForTrip(gateway, 'trip-B');
+    expect(visibleB.map(i => i.runId)).toEqual(['run-B1', 'run-B2']);
+
+    const sel = initialTraceSelection(gateway, local, 'trip-B');
+    expect(sel).toEqual({ kind: 'gateway', id: 'run-B1' });
+    expect(visibleB.some(i => sel?.kind === 'gateway' && i.runId === sel.id)).toBe(true); // present & highlightable in left list
+
+    // Without currentTripId -> first overall.
+    expect(initialTraceSelection(gateway, local, undefined)).toEqual({ kind: 'gateway', id: 'run-A' });
+    // No gateway match for currentTripId -> falls back to highlighted local run (never run-A on another trip).
+    expect(initialTraceSelection(gateway, local, 'trip-C')).toEqual({ kind: 'local', id: 'local-1' });
+    expect(initialTraceSelection(gateway, [], 'trip-C')).toBeNull();
+
+    // Unattributed gateway run (tripId: null) stays visible and selectable (backward compatible with legacy runs).
+    const untagged = { runId: 'run-null', tripId: null, startedAt: '2026-12-29T09:03:00Z', durationMs: 400, outcome: 'proposal_ready' };
+    const visibleWithUntagged = filterGatewayRunsForTrip([runA, untagged], 'trip-B');
+    expect(visibleWithUntagged.map(i => i.runId)).toEqual(['run-null']);
+    expect(initialTraceSelection([runA, untagged], local, 'trip-B')).toEqual({ kind: 'gateway', id: 'run-null' });
+  });
+
+  it('AgentTraceDialog with gatewayReady:false (static demo / offline BYOK) renders latest local run immediately with accessible labels', () => {
+    const localTrace = normalizeAgentRunTrace({
+      runId: 'demo-local-trace', durationMs: 456, outcome: 'proposal_ready',
+      model: 'byok-model', prompt: '静态演示直连',
+      toolCalls: [{ step: 1, tool: 'search_places', args: { city: '杭州' }, result: { count: 2 }, durationMs: 45 }],
+      usage: { inputTokens: 30, outputTokens: 10 },
+    });
+    const source: TraceSource = {
+      gatewayReady: false, currentTripId: 'trip-static', localRuns: [localTrace],
+      loadGatewayRuns: async () => [], loadGatewayTrace: async () => localTrace,
+    };
+    const html = renderToStaticMarkup(<AgentTraceDialog source={source} onClose={noop} />);
+    expect(html).toContain('aria-label="关闭运行追踪"');
+    expect(html).toContain('本次会话 · 浏览器直连（内存）');
+    expect(html).toContain('aria-label="运行汇总指标"');
+    expect(html).toContain('456 ms');
+    expect(html).toContain('byok-model');
+    expect(html).toContain('search_places');
+    // Gateway section & refresh button disabled/hidden when gateway is not ready.
+    expect(html).not.toContain('本机网关 · 最近运行');
   });
 });

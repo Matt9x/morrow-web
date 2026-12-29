@@ -7,6 +7,8 @@ type SyncMockState = {
   successfulPuts: number;
   conflictArmed: boolean;
   instanceCodesSeen: string[];
+  sessionGets?: number;
+  sessionPosts?: number;
 };
 
 async function installLanMocks(page: Page, state: SyncMockState) {
@@ -17,6 +19,15 @@ async function installLanMocks(page: Page, state: SyncMockState) {
   } }));
   await page.route('**/api/client-config', route => route.fulfill({ json: { amapJsKey: null, amapServiceHost: '/_AMapService' } }));
   await page.route('**/api/session', async route => {
+    const method = route.request().method();
+    if (method === 'GET') {
+      state.sessionGets = (state.sessionGets ?? 0) + 1;
+      if (state.loggedIn) {
+        return route.fulfill({ headers: { 'cache-control': 'no-store' }, json: { authenticated: true, csrfToken: 'lan-csrf-after-login', actorId: 'alice', localRequest: false } });
+      }
+      return route.fulfill({ headers: { 'cache-control': 'no-store' }, json: { authenticated: false, requiresCode: true, localRequest: false } });
+    }
+    state.sessionPosts = (state.sessionPosts ?? 0) + 1;
     const body = route.request().postDataJSON() as { code?: string; actorId?: string };
     state.instanceCodesSeen.push(body.code ?? '');
     if (body.code === 'fixture-lan-pass' && body.actorId === 'alice') {
@@ -28,26 +39,43 @@ async function installLanMocks(page: Page, state: SyncMockState) {
     }
     return route.fulfill({ status: 401, json: { error: { code: 'SESSION_CODE_INVALID', message: 'The session code is invalid.' } } });
   });
+  const cloudRows = new Map<string, { doc: Record<string, any>; revision: number }>();
+  let mainTripId: string | null = null;
+  const tripIdFromUrl = (url: string) => decodeURIComponent(new URL(url).pathname.split('/').pop()!);
   await page.route('**/api/sync/trips', async route => {
-    return route.fulfill({ json: { trips: state.cloudDoc ? [state.cloudDoc] : [] } });
+    return route.fulfill({ json: { trips: [...cloudRows.values()].map(row => row.doc) } });
   });
   await page.route('**/api/sync/trips/*', async route => {
+    const id = tripIdFromUrl(route.request().url());
     const method = route.request().method();
+    if (mainTripId && id === mainTripId && state.cloudDoc) {
+      cloudRows.set(mainTripId, { doc: state.cloudDoc, revision: state.cloudRevision });
+    }
     if (method === 'GET') {
-      if (!state.cloudDoc) return route.fulfill({ status: 404, json: { error: { code: 'TRIP_NOT_FOUND' } } });
-      return route.fulfill({ json: { document: state.cloudDoc, revision: state.cloudRevision, planningVersion: (state.cloudDoc as any).core.trip.planningVersion } });
+      const row = cloudRows.get(id);
+      if (!row) return route.fulfill({ status: 404, json: { error: { code: 'TRIP_NOT_FOUND' } } });
+      return route.fulfill({ json: { document: row.doc, revision: row.revision, planningVersion: row.doc.core.trip.planningVersion } });
     }
     if (method === 'PUT') {
       expect(route.request().headers()['x-csrf-token']).toBe('lan-csrf-after-login');
       if (!state.loggedIn) return route.fulfill({ status: 401, json: { error: { code: 'SESSION_REQUIRED' } } });
       const body = route.request().postDataJSON() as { document: Record<string, any>; expectedRevision: number | null };
-      if (state.conflictArmed || (state.cloudDoc && body.expectedRevision !== state.cloudRevision)) {
-        return route.fulfill({ status: 409, json: { error: { code: 'STALE_REVISION', message: 'stale' }, currentRevision: state.cloudRevision } });
+      const existing = cloudRows.get(id);
+      // Per-trip CAS on the server: conflictArmed only targets the original main trip, never a newly saved independent copy.
+      const forceStale = state.conflictArmed && mainTripId !== null && id === mainTripId;
+      const expectedServerRev = existing ? existing.revision : null;
+      if (forceStale || body.expectedRevision !== expectedServerRev) {
+        return route.fulfill({ status: 409, json: { error: { code: 'STALE_REVISION', message: 'stale' }, currentRevision: expectedServerRev ?? 0 } });
       }
-      state.cloudDoc = body.document;
-      state.cloudRevision = state.cloudDoc ? state.cloudRevision + 1 : 1;
+      const nextRevision = existing ? existing.revision + 1 : 1;
+      cloudRows.set(id, { doc: body.document, revision: nextRevision });
+      if (!mainTripId) mainTripId = id;
+      if (id === mainTripId) {
+        state.cloudDoc = body.document;
+        state.cloudRevision = nextRevision;
+      }
       state.successfulPuts++;
-      return route.fulfill({ json: { document: state.cloudDoc, revision: state.cloudRevision, planningVersion: body.document.core.trip.planningVersion } });
+      return route.fulfill({ json: { document: body.document, revision: nextRevision, planningVersion: body.document.core.trip.planningVersion } });
     }
     return route.fallback();
   });
@@ -66,9 +94,12 @@ test('LAN session prompt handles invalid code and 429, logs in, syncs and resolv
   await installLanMocks(page, state);
 
   await page.goto('/');
-  // Non-loopback gateway returns 401 SESSION_CODE_INVALID on initial session bootstrap -> lightweight prompt appears.
+  // Non-loopback LAN guest: GET /api/session returns requiresCode:true -> guide-mode prompt appears WITHOUT a red error and WITHOUT any empty-code POST.
   const loginDialog = page.getByRole('dialog').filter({ hasText: '连接局域网会话' });
   await expect(loginDialog).toBeVisible();
+  await expect(loginDialog.getByRole('alert')).toHaveCount(0);
+  expect(state.sessionGets ?? 0).toBeGreaterThanOrEqual(1);
+  expect(state.sessionPosts ?? 0).toBe(0);
   await expect(loginDialog.getByLabel('实例口令（INSTANCE_CODE）')).toBeVisible();
   await expect(loginDialog.getByLabel('成员标识（actorId，可选）')).toBeVisible();
 
@@ -112,14 +143,37 @@ test('LAN session prompt handles invalid code and 429, logs in, syncs and resolv
     await expect(conflictDialog.getByRole('button', { name: label, exact: true })).toBeVisible();
   }
 
-  // Keep local as an independent copy -> local original untouched, cloud untouched, no blind overwrite PUT.
+  // 1) Keep local as an independent copy -> copy saved locally, app switches to new copy, original & cloud untouched, zero blind PUT.
+  const originalOpenTripId = await page.evaluate(() => localStorage.getItem('morrow.last-open-trip'));
   await conflictDialog.getByRole('button', { name: '保留本地版本（另存副本）', exact: true }).click();
   await expect(conflictDialog).toBeHidden();
   await expect(page.getByRole('list', { name: '行程地点' })).toContainText('本地冲突修改点');
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('morrow.last-open-trip'))).not.toBe(originalOpenTripId);
+  const setMenu = async (open: boolean) => {
+    const btn = page.locator('.trip-switch-button');
+    const expanded = (await btn.getAttribute('aria-expanded')) === 'true';
+    if (expanded !== open) await btn.click();
+    await expect(btn).toHaveAttribute('aria-expanded', String(open));
+  };
+  await setMenu(true);
+  await expect(page.locator('.sync-menu-detail').first()).toContainText('已切到新副本；原行程仍与云端分歧');
+  await setMenu(false);
   expect(state.cloudDoc!.core.visits.some((v: { title: string }) => v.title === '本地冲突修改点')).toBe(false);
   expect(state.successfulPuts).toBe(1);
 
-  // Second conflict -> explicitly choose adopt cloud -> local updates to cloud version.
+  // Editing the NEW copy syncs it independently as its own trip (no false 409 from original's divergence).
+  await page.getByRole('textbox', { name: '手动填写地点名称' }).fill('副本独立同步点');
+  await page.getByRole('button', { name: '加入', exact: true }).click();
+  await expect(page.getByRole('list', { name: '行程地点' })).toContainText('副本独立同步点');
+  await expect.poll(() => state.successfulPuts).toBe(2);
+  expect(state.cloudDoc!.core.visits.some((v: { title: string }) => v.title === '副本独立同步点')).toBe(false);
+
+  // 2) Switch back to original diverged trip -> push hits 409 -> explicitly choose 「采用云端版本」 resolves cleanly.
+  await setMenu(true);
+  await page.locator('.trip-menu button:has(time):not([aria-current="page"])').first().click();
+  await expect(page.locator('.trip-menu')).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('morrow.last-open-trip'))).toBe(originalOpenTripId);
+  await expect(page.getByRole('list', { name: '行程地点' })).toContainText('本地冲突修改点');
   await page.getByRole('textbox', { name: '手动填写地点名称' }).fill('再次触发分歧');
   await page.getByRole('button', { name: '加入', exact: true }).click();
   await expect(conflictDialog).toBeVisible();
@@ -152,4 +206,31 @@ test('LAN session and conflict dialogs fit mobile 390px and dismiss without bloc
   await page.getByRole('button', { name: '查看合成示例' }).click();
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('杭州行程');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});
+
+test('LAN returning browser reuses session cookie via GET /api/session across reloads with zero POST /api/session', async ({ page }) => {
+  const state: SyncMockState = {
+    loggedIn: true, // already holds a valid morrow_session cookie on the gateway
+    cloudDoc: null, cloudRevision: 1, successfulPuts: 0, conflictArmed: false, instanceCodesSeen: [],
+    sessionGets: 0, sessionPosts: 0,
+  };
+  await installLanMocks(page, state);
+
+  await page.goto('/');
+  await expect.poll(() => state.sessionGets ?? 0).toBeGreaterThanOrEqual(1);
+  expect(state.sessionPosts ?? 0).toBe(0);
+  await expect(page.getByRole('dialog').filter({ hasText: '连接局域网会话' })).toHaveCount(0);
+
+  // Open sample trip and verify session shows ready from restored cookie + csrfToken.
+  await page.getByRole('button', { name: '查看合成示例' }).click();
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('杭州行程');
+  await page.locator('.trip-switch-button').click();
+  await expect(page.locator('.sync-menu-status')).toContainText('云端会话已就绪');
+
+  // Reload the page: checkSession restores session silently, never POSTs an empty code (so 8 reloads can never self-lock 429).
+  await page.reload();
+  await expect.poll(() => (state.sessionGets ?? 0) >= 2).toBe(true);
+  expect(state.sessionPosts ?? 0).toBe(0);
+  await expect(page.getByRole('dialog').filter({ hasText: '连接局域网会话' })).toHaveCount(0);
+  expect(state.instanceCodesSeen).toEqual([]);
 });
