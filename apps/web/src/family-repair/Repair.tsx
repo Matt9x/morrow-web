@@ -1,13 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { createId, isLocked, readProtection, type PlanChange, type PlanProposal, type TripDocument } from '@morrow/web-core';
+import { createOnlineMapAdapter, type OnlineMapConfig } from '../providers/online-map';
 import { assessRepair, at, emptyJourney, localClock as clock, place, rankReviews, suggestLocalAlternatives, type Alternative, type Occasion, type Review } from './assess';
+import { buildRepairAgentPrompt, candidateFromCore, hasUsableCoordinate, measureRepairLegs, repairNeighborContext, searchNearbyRepairCandidates } from './online';
 import { sampleOptions } from './sample';
 import './repair.css';
 export { createFamilySample } from './sample';
 export { assessRepair, rankReviews } from './assess';
 
-type Props = { document: TripDocument; initialDayId?: string; onApply: (p: PlanProposal) => Promise<void>; onEdit: (changes: PlanChange[]) => Promise<void>; onClose: () => void };
+type Props = {
+  document: TripDocument; initialDayId?: string; onApply: (p: PlanProposal) => Promise<void>; onEdit: (changes: PlanChange[]) => Promise<void>; onClose: () => void;
+  mapConfig?: OnlineMapConfig | null; modelAvailable?: boolean; onAskAgent?: (prompt: string) => void;
+};
 const occasions: Record<Occasion, string> = { rain: '下雨换室内', fatigue: '减少剩余步行', add: '想加一个地点' };
 const n = (v: string) => v === '' ? null : Number(v);
 function fresh(occasion: Occasion): Alternative {
@@ -17,7 +22,7 @@ function fresh(occasion: Occasion): Alternative {
 function Measure({ label, value, onChange }: { label: string; value: number | null; onChange: (v: number | null) => void }) {
   return <label>{label}<input type="number" min="0" step="1" placeholder="未知" value={value ?? ''} onChange={e => onChange(n(e.target.value))} /></label>;
 }
-export default function Repair({ document: doc, initialDayId, onApply, onEdit, onClose }: Props) {
+export default function Repair({ document: doc, initialDayId, onApply, onEdit, onClose, mapConfig, modelAvailable = false, onAskAgent }: Props) {
   const localClock = (value?: string) => clock(value, doc.core.trip.timeZone);
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -42,6 +47,12 @@ export default function Repair({ document: doc, initialDayId, onApply, onEdit, o
   const [buffer, setBuffer] = useState<number | null>(0);
   const [lockArrival, setLockArrival] = useState('');
   const [lockDepart, setLockDepart] = useState('');
+  const [nearbyResults, setNearbyResults] = useState<Alternative[]>([]);
+  const [onlineBusy, setOnlineBusy] = useState<'search' | 'legs' | null>(null);
+  const [onlineNote, setOnlineNote] = useState('');
+  const [onlineError, setOnlineError] = useState('');
+  const onlineAbort = useRef<AbortController | null>(null);
+  useEffect(() => () => onlineAbort.current?.abort(), []);
   const target = visits.find(v => v.id === targetId);
   const lock = visits.find(v => v.id === lockId);
   const presets = sampleOptions(doc, targetId, occasion);
@@ -49,6 +60,7 @@ export default function Repair({ document: doc, initialDayId, onApply, onEdit, o
   const protectedVisits = visits.filter(v => isLocked(doc.visitDetails[v.id]?.protection));
   useEffect(() => {
     setOptions([]); setCustom(fresh(occasion)); setReviews([]); setError('');
+    setNearbyResults([]); setOnlineNote(''); setOnlineError('');
   }, [doc.id, doc.revision, targetId, occasion]);
   useEffect(() => {
     const protection = readProtection(doc.visitDetails[lockId]?.protection);
@@ -66,7 +78,76 @@ export default function Repair({ document: doc, initialDayId, onApply, onEdit, o
   const buildCustom = (): Alternative | null => {
     if (!custom.name.trim()) return null;
     const match = doc.core.places.find(p => p.name === custom.name.trim());
-    return { ...custom, name: custom.name.trim(), place: custom.action === 'remove' ? null : match && doc.placeDetails[match.id] ? doc.placeDetails[match.id] : place(custom.name.trim(), match?.id) };
+    const pickedPlace = custom.place && custom.place.name === custom.name.trim() ? custom.place : null;
+    return { ...custom, name: custom.name.trim(),
+      place: custom.action === 'remove' ? null : pickedPlace ?? (match && doc.placeDetails[match.id] ? doc.placeDetails[match.id] : place(custom.name.trim(), match?.id)) };
+  };
+
+  const neighborCtx = target ? repairNeighborContext(doc, targetId, custom.action) : null;
+  const canNearby = Boolean(mapConfig && neighborCtx && (
+    (neighborCtx.prev && hasUsableCoordinate(neighborCtx.prev.place)) ||
+    hasUsableCoordinate(candidateFromCore(doc, neighborCtx.target.placeId))
+  ));
+
+  const runNearbySearch = async () => {
+    if (!mapConfig || onlineBusy || !target) return;
+    onlineAbort.current?.abort();
+    const controller = new AbortController(); onlineAbort.current = controller;
+    setOnlineBusy('search'); setOnlineError(''); setOnlineNote('正在按目标站/前一站坐标搜索高德周边候选…');
+    try {
+      const adapter = createOnlineMapAdapter(mapConfig);
+      const result = await searchNearbyRepairCandidates(doc, targetId, occasion, custom.action, adapter, controller.signal);
+      if (controller.signal.aborted) return;
+      setNearbyResults(result.alternatives);
+      setOnlineNote(result.alternatives.length
+        ? `以「${result.centerName}」为中心找到 ${result.alternatives.length} 个候选，点「选为备选」后可用高德核算前后接驳。活动内步行仍留待核。`
+        : `以「${result.centerName}」为中心暂未找到合适候选，可扩大范围或手动填写。`);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      setOnlineNote('');
+      setOnlineError(error instanceof Error ? error.message : '周边检索未完成。');
+    } finally { if (onlineAbort.current === controller) setOnlineBusy(null); }
+  };
+
+  const chooseNearby = (item: Alternative) => {
+    const action = occasion === 'add' ? 'insert' : custom.action === 'insert' ? 'insert' : 'replace';
+    update({ ...item, id: createId('candidate'), action, internalWalk: null, inbound: emptyJourney(), outbound: emptyJourney() });
+    setOnlineError('');
+    setOnlineNote(`已选「${item.name}」（环境：${item.indoor === true ? '室内' : item.indoor === false ? '户外' : '待确认'}），可点击「用高德核算前后接驳」或补充时刻后加入备选。`);
+  };
+
+  const runMeasureLegs = async () => {
+    if (!mapConfig || onlineBusy) return;
+    const built = buildCustom();
+    if (!built || built.action !== 'remove' && !built.name) { setOnlineError('先填写或选择一个备选地点，再核算前后接驳。'); return; }
+    onlineAbort.current?.abort();
+    const controller = new AbortController(); onlineAbort.current = controller;
+    setOnlineBusy('legs'); setOnlineError(''); setOnlineNote('正在按实际离开时刻用高德核算前后接驳…');
+    try {
+      const adapter = createOnlineMapAdapter(mapConfig);
+      const result = await measureRepairLegs(doc, targetId, built, adapter, controller.signal);
+      if (controller.signal.aborted) return;
+      // Do not clear `reviews` automatically via doc change; invalidate stale reviews for edited custom only.
+      setReviews([]);
+      setCustom(current => ({
+        ...current,
+        arrival: result.arrival || current.arrival,
+        inbound: result.inbound,
+        outbound: result.outbound,
+        // internalWalk intentionally untouched (never fabricated).
+      }));
+      const warnText = result.notes.length ? ' ' + result.notes.join(' ') : '';
+      setOnlineNote(`已按离开时刻填入前后接驳耗时与步行（场馆内步行仍保持原值或待核，由「比较改法」统一核算）。${warnText}`);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      setOnlineNote('');
+      setOnlineError(error instanceof Error ? error.message : '接驳核算未完成。');
+    } finally { if (onlineAbort.current === controller) setOnlineBusy(null); }
+  };
+
+  const handoffAgent = () => {
+    if (!onAskAgent) return;
+    onAskAgent(buildRepairAgentPrompt(doc, targetId, occasion, limit, custom.name.trim() || undefined));
   };
   const addCustom = () => {
     const next = buildCustom();
@@ -126,6 +207,22 @@ export default function Repair({ document: doc, initialDayId, onApply, onEdit, o
       {!presets.length && suggestions.length > 0 && <p>按现有行程提出：{suggestions.map(o => o.name).join('、')}。可先比较，再补充待核的事实。</p>}
       <details ref={editor} className="repair-fold" key={targetId + occasion} open={presets.length === 0 || undefined}>
         <summary>填写自己的备选活动{options.length ? `（已加入 ${options.length} 个）` : ''}</summary>
+        {mapConfig && canNearby && <div className="repair-online-box" role="group" aria-label="高德在线改程工具">
+          <div className="repair-online-actions">
+            <Button type="button" size="sm" variant="outline" disabled={onlineBusy !== null} onClick={() => void runNearbySearch()}>搜附近室内/低步行备选</Button>
+            <Button type="button" size="sm" variant="outline" disabled={onlineBusy !== null || !custom.name.trim()} onClick={() => void runMeasureLegs()}>用高德核算前后接驳</Button>
+          </div>
+          {onlineNote && <p role="status" className="repair-online-note">{onlineNote}</p>}
+          {onlineError && <p role="alert" className="form-error">{onlineError}</p>}
+          {nearbyResults.length > 0 && <ul className="repair-nearby-list" aria-label="高德周边检索候选">
+            {nearbyResults.map(item => <li key={item.id} className="repair-nearby-item">
+              <span className="repair-nearby-name">{item.name}</span>
+              <span className="repair-nearby-tag">{item.indoor === true ? '室内' : item.indoor === false ? '户外' : '环境待确认'}{item.place?.distanceMeters != null ? ` · 约 ${item.place.distanceMeters} 米` : ''}</span>
+              <Button type="button" size="sm" variant="ghost" disabled={onlineBusy !== null} aria-label={`选为备选 ${item.name}`} onClick={() => chooseNearby(item)}>选为备选</Button>
+            </li>)}
+          </ul>}
+        </div>}
+        {!mapConfig && <p className="repair-online-offline">配置高德/模型后可实测周边与接驳（当前离线，可继续手工填写）。</p>}
         <div className="repair-row"><label>调整方式<select value={custom.action} onChange={e => update({ action: e.target.value as Alternative['action'] })}>
           <option value="replace">替换选中活动</option><option value="insert">在选中活动之后插入</option><option value="remove">取消活动并直达下一站</option></select></label>
           <label>{custom.action === 'remove' ? '备选名称' : '备选地点名称'}<input value={custom.name} list="repair-places" placeholder={custom.action === 'remove' ? '例如：直接返站' : '输入或选择已保存地点'} onChange={e => update({ name: e.target.value })} /></label>
@@ -143,7 +240,10 @@ export default function Repair({ document: doc, initialDayId, onApply, onEdit, o
         {options.map(o => <button key={o.id} type="button" className="repair-chip" aria-label={`移除备选 ${o.name}`} onClick={() => { setOptions(options.filter(v => v.id !== o.id)); invalidate(); }}>{o.name} ×</button>)}
         <Button variant="outline" size="sm" disabled={!custom.name.trim()} onClick={addCustom}>加入备选，再填一个</Button>
       </details>
-      <Button onClick={preview} disabled={busy}>比较改法</Button>
+      <div className="repair-bottom-actions">
+        <Button onClick={preview} disabled={busy}>比较改法</Button>
+        {modelAvailable && onAskAgent && target && <Button type="button" variant="outline" disabled={busy || onlineBusy !== null} onClick={handoffAgent}>交给在线 Agent 综合重排</Button>}
+      </div>
       {reviews.length > 0 && <section aria-label="改程方案" aria-live="polite" className="repair-reviews">
         <h3>查看改动</h3>
         {protectedVisits.length > 0 && <p>保留已保护的 {protectedVisits.length} 项安排：{protectedVisits.map(v => v.title).join('、')}。</p>}

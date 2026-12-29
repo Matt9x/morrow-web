@@ -78,10 +78,14 @@ apps/web/src/family-discovery/Discovery.tsx
 apps/web/src/family-discovery/decisions.ts
 apps/web/src/family-discovery/discovery.css
 apps/web/src/family-discovery/discovery.test.ts
+apps/web/src/family-discovery/live.test.ts
+apps/web/src/family-discovery/live.ts
 apps/web/src/family-discovery/storage.ts
 apps/web/src/family-repair/ConflictReplay.tsx
 apps/web/src/family-repair/Repair.tsx
 apps/web/src/family-repair/assess.ts
+apps/web/src/family-repair/online.test.ts
+apps/web/src/family-repair/online.ts
 apps/web/src/family-repair/repair.css
 apps/web/src/family-repair/repair.test.ts
 apps/web/src/family-repair/sample.ts
@@ -145,6 +149,8 @@ apps/web/src/providers/browser.test.ts
 apps/web/src/providers/browser.ts
 apps/web/src/providers/gateway.test.ts
 apps/web/src/providers/gateway.ts
+apps/web/src/providers/online-map.test.ts
+apps/web/src/providers/online-map.ts
 apps/web/src/providers/session.test.ts
 apps/web/src/providers/session.ts
 apps/web/src/providers/sync.test.ts
@@ -320,6 +326,7 @@ test/web-e2e/alpha-static.spec.ts
 test/web-e2e/collections.spec.ts
 test/web-e2e/connections-trace.spec.ts
 test/web-e2e/editions/editions.spec.ts
+test/web-e2e/family-online.spec.ts
 test/web-e2e/family-pilot.spec.ts
 test/web-e2e/protection.spec.ts
 test/web-e2e/restart.spec.ts

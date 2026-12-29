@@ -42,6 +42,7 @@ import { listGatewayAgentRuns, pullGatewayRunTrace } from './providers/trace';
 import { normalizeBrowserRunTrace, type BrowserTraceRecord } from './conversation/trace-format';
 import type { TraceSource } from './conversation/TracePanel';
 import { ChecklistsPanel, PrivateNotesSection, UnscheduledPoolSection } from './planning/WorkbenchCollections';
+import type { OnlineMapConfig } from './providers/online-map';
 import { searchPlaces as searchAmap, estimateRoute, NetworkError } from './providers/amap';
 import BookingDialog, { BookingLinks } from './booking/BookingDialog';
 import { Count, EditionCover, EditionPicker, EditionStage, RailPrint, useEdition, useReadingProgress, type Edition } from './editions/Edition';
@@ -168,6 +169,8 @@ export default function App() {
   const [tempUnlocks, setTempUnlocks] = useState<string[]>([]);
   const pendingFocus = useRef<FocusTarget | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const pendingAgentPrompt = useRef<string | null>(null);
+  const [handoffTick, setHandoffTick] = useState(0);
   const mapHost = useRef<HTMLDivElement>(null);
   const mapRef = useRef<InstanceType<MapSdk['Map']> | null>(null);
   const activeRunId = useRef('');
@@ -877,6 +880,41 @@ export default function App() {
     setBusy(false); setProposal(null); updateTurn({ reply: '已停止本次规划', detail: '未改动行程' });
   };
 
+  // Hand Discovery / Repair online handoff to main workbench assistant after state & render have settled.
+  useEffect(() => {
+    const pending = pendingAgentPrompt.current;
+    if (!pending || !doc || busy || routeBusy || loadState !== 'ready') return;
+    pendingAgentPrompt.current = null;
+    void runPlan(pending);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [handoffTick, doc?.id, doc?.revision, busy, routeBusy, loadState]);
+
+  const onlineMapConfig: OnlineMapConfig | null = directMap
+    ? { mode: 'direct', directKey: connections.amapKey }
+    : gatewayMap ? { mode: 'gateway' } : null;
+
+  const askAgentFromDiscovery = async (text: string, seed?: TripRequest) => {
+    if (!seed || !text.trim() || busy) return;
+    try {
+      const created = createTripDocument(seed);
+      const saved = await persist(created, null);
+      pendingAgentPrompt.current = text.trim();
+      setTempUnlocks([]); setFamilyPane(null); setProposal(null); setLastOp(null);
+      setDayId(saved.core.days[0]?.id ?? ''); setRightView('assistant');
+      if (matchMedia('(max-width: 760px)').matches) setMobilePane('assistant');
+      setHandoffTick(t => t + 1);
+    } catch (e) { setError(errText(e)); }
+  };
+
+  const askAgentFromRepair = (text: string) => {
+    if (!doc || !text.trim() || busy || routeBusy) return;
+    pendingAgentPrompt.current = text.trim();
+    setTempUnlocks([]); setFamilyPane(null); setProposal(null);
+    setRightView('assistant');
+    if (matchMedia('(max-width: 760px)').matches) setMobilePane('assistant');
+    setHandoffTick(t => t + 1);
+  };
+
   const applyPlanProposal = async () => {
     if (!doc || !proposal || !store || busy) return;
     if (requiresUserInput(proposal)) { setProposal(null); setRunStatus('需要补充信息后才能生成可应用的建议。'); return; }
@@ -1212,8 +1250,10 @@ export default function App() {
         onOpenSession={() => openSessionDialog(sessionFailureState && !sessionReady ? sessionFailureText(sessionFailureState) : '')}
         onPull={sessionReady ? () => { void pullCloudTrips(); } : undefined} /> : undefined} />}
     <Suspense fallback={<p role="status" className="page-width">正在打开家庭出游工具…</p>}>
-      {familyPane === 'discovery' && <Discovery onCreate={createFromDiscovery} onClose={() => setFamilyPane(null)} />}
-      {familyPane === 'repair' && doc && <Repair key={doc.id} initialDayId={dayId} document={doc} onApply={confirmRepair} onEdit={saveEdits} onClose={() => setFamilyPane(null)} />}
+      {familyPane === 'discovery' && <Discovery onCreate={createFromDiscovery} onClose={() => setFamilyPane(null)}
+        mapConfig={onlineMapConfig} modelAvailable={directModel || gatewayModel} onAskAgent={(text, seed) => void askAgentFromDiscovery(text, seed)} />}
+      {familyPane === 'repair' && doc && <Repair key={doc.id} initialDayId={dayId} document={doc} onApply={confirmRepair} onEdit={saveEdits} onClose={() => setFamilyPane(null)}
+        mapConfig={onlineMapConfig} modelAvailable={directModel || gatewayModel} onAskAgent={askAgentFromRepair} />}
       {familyPane === 'replay' && doc && <ConflictReplay key={doc.id} document={doc} onConfirm={confirmRepair} onClose={() => setFamilyPane(null)} />}
     </Suspense>
     {createTab && <TripSetup initialTab={createTab} onClose={() => setCreateTab(null)} onCreate={createTrip} onImport={importTrip} />}
