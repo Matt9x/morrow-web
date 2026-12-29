@@ -30,7 +30,14 @@ import ConnectionDrawer from './connections/ConnectionDrawer';
 import { CONNECTIONS_KEY, hasMap, hasModel, readConnections, readSavedConnections, type Connections } from './connections/config';
 import { testConnections, planInBrowser } from './providers/browser';
 import { gatewayRequest, planViaGateway } from './providers/gateway';
-import { pushSyncTripAfterApply } from './providers/sync';
+import {
+  adoptRemoteTrip, overwriteCloudTrip, pullAndMergeSyncTrips, pullSyncTrip, pushConversationAfterTurn,
+  pushSyncTripAfterApply, restoreConversationFromSync, saveLocalTripCopy, turnsToSyncMessages, type SyncConflictItem,
+} from './providers/sync';
+import { createSession, sessionFailureText, shouldPromptSessionForm, type SessionFailure } from './providers/session';
+import { SessionDialog } from './sync/SessionDialog';
+import { SyncConflictDialog } from './sync/SyncConflictDialog';
+import { ConnectionSessionPanel, TripMenuSyncGroup, type SyncStatusSummary } from './sync/SyncStatusControls';
 import { searchPlaces as searchAmap, estimateRoute, NetworkError } from './providers/amap';
 import BookingDialog, { BookingLinks } from './booking/BookingDialog';
 import { Count, EditionCover, EditionPicker, EditionStage, RailPrint, useEdition, useReadingProgress, type Edition } from './editions/Edition';
@@ -45,9 +52,8 @@ const ConflictReplay = lazy(() => import('./family-repair/ConflictReplay.tsx'));
 const staticDemo = import.meta.env.MODE === 'demo';
 
 type Pane = 'itinerary' | 'map' | 'assistant';
-type Health = { ready: boolean; modelConfigured: boolean; mapConfigured: boolean; liveEnabled: boolean; quotaConfirmed: boolean; model: string; reasons: string[] };
+type Health = { ready: boolean; serverAvailable?: boolean; modelConfigured: boolean; mapConfigured: boolean; liveEnabled: boolean; quotaConfirmed: boolean; model: string; reasons: string[] };
 type ClientConfig = { amapJsKey: string | null; amapServiceHost: string };
-type ApiError = { error?: { code?: string; message?: string } };
 type TripStore = Awaited<ReturnType<typeof openTripStore>>;
 type StoreOp = { expectedRevision: number | null; opId: string };
 type MapSdk = { Map: new (el: HTMLElement, options: Record<string, unknown>) => { destroy(): void; setFitView?(overlays?: unknown[]): void; add?(overlays: unknown[]): void; remove?(overlays: unknown[]): void }; Marker: new (options: Record<string, unknown>) => unknown; Polyline: new (options: Record<string, unknown>) => unknown; Pixel: new (x: number, y: number) => unknown };
@@ -108,6 +114,17 @@ export default function App() {
   const [clientConfig, setClientConfig] = useState<ClientConfig | null>(null);
   const [csrfToken, setCsrfToken] = useState('');
   const [sessionReady, setSessionReady] = useState(false);
+  const [sessionActorId, setSessionActorId] = useState('');
+  const [sessionDialogOpen, setSessionDialogOpen] = useState(false);
+  const [sessionBusy, setSessionBusy] = useState(false);
+  const [sessionError, setSessionError] = useState('');
+  const [sessionFailureState, setSessionFailureState] = useState<SessionFailure | null>(null);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncStatus, setSyncStatus] = useState('');
+  const [syncConflicts, setSyncConflicts] = useState<SyncConflictItem[]>([]);
+  const [dismissedConflictIds, setDismissedConflictIds] = useState<string[]>([]);
+  const [conflictBusy, setConflictBusy] = useState(false);
+  const [conflictNotice, setConflictNotice] = useState('');
   const [dayId, setDayId] = useState('');
   const [rightView, setRightView] = useState<'map' | 'assistant' | null>(null);
   const [connections, setConnections] = useState(readConnections);
@@ -159,6 +176,13 @@ export default function App() {
   const enterTimer = useRef<number | null>(null);
   const shiftTimer = useRef<number | null>(null);
   const visitListRef = useRef<HTMLOListElement>(null);
+  const csrfTokenRef = useRef(csrfToken); csrfTokenRef.current = csrfToken;
+  const sessionReadyRef = useRef(sessionReady); sessionReadyRef.current = sessionReady;
+  const turnsRef = useRef(turns); turnsRef.current = turns;
+  const syncPushQueues = useRef(new Map<string, Promise<void>>());
+  const pendingSyncDocs = useRef(new Map<string, TripDocument>());
+  const syncEpochs = useRef(new Map<string, number>());
+  const lastPushedTurnsKey = useRef('');
 
   useEffect(() => tactileSound.arm(), []);
   useEffect(() => () => {
@@ -197,10 +221,17 @@ export default function App() {
         fetch('/api/health').then((r) => r.ok ? r.json() as Promise<Health> : null).catch(() => null),
         fetch('/api/client-config').then((r) => r.ok ? r.json() as Promise<ClientConfig> : null).catch(() => null),
       ]).then(([h, c]) => { if (active) { setHealth(h); setClientConfig(c); } });
-      void fetch('/api/session', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: '' }) })
-        .then(async (r) => { if (!r.ok) throw new Error(await apiMessage(r)); return r.json() as Promise<{ csrfToken: string }>; })
-        .then((result) => { if (active && typeof result.csrfToken === 'string') { setCsrfToken(result.csrfToken); setSessionReady(true); } })
-        .catch(() => { if (active) setSessionReady(false); });
+      void createSession('').then((result) => {
+        if (!active) return;
+        if (result.ok) {
+          setCsrfToken(result.session.csrfToken); setSessionActorId(result.session.actorId);
+          setSessionReady(true); setSessionError(''); setSessionFailureState(null);
+        } else {
+          setCsrfToken(''); setSessionActorId(''); setSessionReady(false);
+          setSessionFailureState(result.failure); setSessionError(sessionFailureText(result.failure));
+          if (shouldPromptSessionForm(result.failure)) setSessionDialogOpen(true);
+        }
+      }).catch(() => { if (active) setSessionReady(false); });
     }
     void openTripStore().then(async (opened) => {
       openedStore = opened;
@@ -264,6 +295,10 @@ export default function App() {
   const previewing = Boolean(proposal && review?.source === 'proposal' && !busy && proposal.baseRevision === doc?.revision);
   const clearReview = () => { setPinned(null); setHovered(null); };
   const previewChanges = previewing ? changes.filter(change => !change.dayId || change.dayId === currentDay?.id) : [];
+  const serverAvailable = !staticDemo && health !== null && health.serverAvailable !== false;
+  const syncStatusSummary: SyncStatusSummary = {
+    serverAvailable, sessionReady, sessionActorId, syncBusy, statusText: syncStatus, pendingConflicts: syncConflicts.length,
+  };
 
   useEffect(() => {
     if (!proposal) setTempUnlocks([]);
@@ -281,6 +316,215 @@ export default function App() {
   useEffect(() => {
     if (doc && turnsDocId.current === doc.id) saveLocalTurns(doc.id, turns);
   }, [doc, turns]);
+
+  const bumpSyncEpoch = (tripId: string) => syncEpochs.current.set(tripId, (syncEpochs.current.get(tripId) ?? 0) + 1);
+
+  const scheduleSyncPush = useCallback((document: TripDocument) => {
+    if (staticDemo || !sessionReadyRef.current || !csrfTokenRef.current) return;
+    pendingSyncDocs.current.set(document.id, document);
+    const tripId = document.id;
+    const token = csrfTokenRef.current;
+    const epoch = syncEpochs.current.get(tripId) ?? 0;
+    const previous = syncPushQueues.current.get(tripId) ?? Promise.resolve();
+    const next = previous.then(async () => {
+      if (!sessionReadyRef.current || (syncEpochs.current.get(tripId) ?? 0) !== epoch) return;
+      const target = pendingSyncDocs.current.get(tripId) ?? document;
+      try {
+        const outcome = await pushSyncTripAfterApply(target, token);
+        if (outcome.status === 'synced') {
+          if (pendingSyncDocs.current.get(tripId) === target) pendingSyncDocs.current.delete(tripId);
+          setSyncStatus(`已同步到云端（版本 r${outcome.revision}）`);
+        } else {
+          const remote = await pullSyncTrip(tripId, token).then(result => result.document).catch(() => null);
+          setSyncConflicts(items => {
+            const entry: SyncConflictItem = {
+              tripId, kind: 'push', local: target, remote, remoteRevision: outcome.currentRevision,
+              message: '云端行程已被其他设备更新，与你的本地修改存在分歧。本地修改已保留，未被覆盖。',
+            };
+            return items.some(item => item.tripId === tripId) ? items.map(item => item.tripId === tripId ? entry : item) : [...items, entry];
+          });
+          setSyncStatus('云端行程有其他设备更新，存在分歧待处理');
+        }
+      } catch {
+        setSyncStatus('本地更改已保存；云端同步暂未成功');
+      }
+    }).catch(() => undefined);
+    syncPushQueues.current.set(tripId, next);
+  }, []);
+
+  // Restore conversation from gateway when opening a trip and local has no newer unsynced turns.
+  useEffect(() => {
+    if (staticDemo || !doc?.id || !sessionReady || !csrfToken) return;
+    const tripId = doc.id;
+    const baseline = turnsDocId.current === tripId ? turnsRef.current : loadSavedTurns(tripId);
+    let cancelled = false;
+    void restoreConversationFromSync(tripId, csrfToken, baseline).then((result) => {
+      if (cancelled || !result.turns || turnsDocId.current !== tripId) return;
+      const nowTurns = turnsRef.current;
+      if (JSON.stringify(turnsToSyncMessages(nowTurns)) !== JSON.stringify(turnsToSyncMessages(baseline))) return;
+      const next = result.turns.map(turn => ({ question: turn.question, reply: turn.reply, detail: turn.detail ?? '' }));
+      setTurns(next);
+      saveLocalTurns(tripId, next);
+      if (next.length) setSyncStatus('已从云端会话恢复历史对话');
+    });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [doc?.id, sessionReady, csrfToken]);
+
+  // Debounced conversation sync after a completed turn (no-op when already synced via gateway run).
+  useEffect(() => {
+    if (staticDemo || !doc?.id || !sessionReady || !csrfToken || busy || !turns.length) return;
+    const last = turns.at(-1)!;
+    if (!last.reply.trim()) return;
+    const key = `${doc.id}:${turns.length}:${last.reply.length}:${last.reply.slice(-32)}`;
+    if (lastPushedTurnsKey.current === key) return;
+    const tripId = doc.id;
+    const snapshot = turns;
+    const timer = window.setTimeout(() => {
+      lastPushedTurnsKey.current = key;
+      void pushConversationAfterTurn(tripId, snapshot, csrfToken);
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [turns, busy, doc?.id, sessionReady, csrfToken]);
+
+  const openSessionDialog = (presetError?: string) => {
+    setSettingsOpen(false); setMenuOpen(false);
+    setSessionError(presetError ?? '');
+    setSessionDialogOpen(true);
+  };
+
+  const submitSessionLogin = async (code: string, actorId: string) => {
+    if (sessionBusy) return;
+    setSessionBusy(true); setSessionError('');
+    const result = await createSession(code, actorId);
+    setSessionBusy(false);
+    if (result.ok) {
+      setCsrfToken(result.session.csrfToken); setSessionActorId(result.session.actorId);
+      setSessionReady(true); setSessionFailureState(null); setSessionDialogOpen(false);
+      setSyncStatus('局域网会话已连接');
+      setFeedback('已连接局域网会话');
+      return;
+    }
+    setSessionFailureState(result.failure);
+    setSessionReady(false); setCsrfToken('');
+    setSessionError(sessionFailureText(result.failure));
+  };
+
+  const pullCloudTrips = async () => {
+    if (staticDemo || !store || !sessionReady || !csrfToken || syncBusy) return;
+    setMenuOpen(false); setSyncBusy(true); setSyncStatus('正在从云端拉取并合并行程…');
+    try {
+      const summary = await pullAndMergeSyncTrips(store, csrfToken);
+      const all = await store.list();
+      setTrips(all);
+      const current = currentTrip.current;
+      if (current) {
+        const fresh = all.find(item => item.id === current.id);
+        if (fresh && fresh.revision !== current.revision && !summary.conflicts.some(item => item.tripId === current.id)) {
+          setDoc(fresh); setLastOp(null);
+        }
+      }
+      if (summary.conflicts.length) {
+        setSyncConflicts(items => [...items.filter(i => !summary.conflicts.some(n => n.tripId === i.tripId)), ...summary.conflicts]);
+        setDismissedConflictIds([]);
+      }
+      setSyncStatus(`云端拉取完成：新增 ${summary.added} 项、更新 ${summary.updated} 项、一致 ${summary.unchanged} 项` +
+        (summary.conflicts.length ? `；${summary.conflicts.length} 项因本地未同步修改未覆盖` : ''));
+    } catch {
+      setSyncStatus('拉取云端行程未完成，本地数据未改动');
+    } finally { setSyncBusy(false); }
+  };
+
+  const pushCurrentToCloud = async () => {
+    if (staticDemo || !doc || !sessionReady || !csrfToken || syncBusy) return;
+    setMenuOpen(false); setSyncBusy(true); setSyncStatus('正在推送当前行程…');
+    try {
+      const outcome = await pushSyncTripAfterApply(currentTrip.current?.id === doc.id ? currentTrip.current : doc, csrfToken);
+      if (outcome.status === 'synced') {
+        pendingSyncDocs.current.delete(doc.id);
+        setSyncStatus(`已推送当前行程到云端（版本 r${outcome.revision}）`);
+      } else {
+        const remote = await pullSyncTrip(doc.id, csrfToken).then(result => result.document).catch(() => null);
+        const entry: SyncConflictItem = {
+          tripId: doc.id, kind: 'push', local: doc, remote, remoteRevision: outcome.currentRevision,
+          message: '云端行程与本地版本存在分歧，未覆盖远端或本地。请选择处理方式。',
+        };
+        setSyncConflicts(items => items.some(item => item.tripId === doc.id) ? items.map(item => item.tripId === doc.id ? entry : item) : [...items, entry]);
+        setDismissedConflictIds(items => items.filter(id => id !== doc.id));
+        setSyncStatus('存在行程分歧，请选择非破坏性处理方式');
+      }
+    } catch {
+      setSyncStatus('推送未完成（本地行程未受影响）');
+    } finally { setSyncBusy(false); }
+  };
+
+  const activeConflict = syncConflicts.find(item => !dismissedConflictIds.includes(item.tripId));
+  const removeConflict = (tripId: string) => {
+    setSyncConflicts(items => items.filter(item => item.tripId !== tripId));
+    setConflictNotice('');
+  };
+  const latestLocalForConflict = async (item: SyncConflictItem): Promise<TripDocument | null> => {
+    const fromStore = store ? await store.get(item.tripId) : undefined;
+    return fromStore ?? item.local ?? null;
+  };
+  const handleConflictAdoptRemote = async () => {
+    if (!activeConflict || !store || !csrfToken || conflictBusy) return;
+    const item = activeConflict;
+    setConflictBusy(true); setConflictNotice('');
+    try {
+      bumpSyncEpoch(item.tripId); pendingSyncDocs.current.delete(item.tripId);
+      const saved = await adoptRemoteTrip(store, item.tripId, csrfToken);
+      setTrips(await store.list());
+      if (currentTrip.current?.id === item.tripId) { setDoc(saved); setLastOp(null); setProposal(null); }
+      removeConflict(item.tripId);
+      setFeedback('已采用云端版本更新本地行程'); setSyncStatus('已采用云端版本');
+    } catch (e) {
+      setConflictNotice(`采用云端版本未完成：${errText(e)}`);
+    } finally { setConflictBusy(false); }
+  };
+  const handleConflictSaveCopy = async () => {
+    if (!activeConflict || !store || conflictBusy) return;
+    const item = activeConflict;
+    setConflictBusy(true); setConflictNotice('');
+    try {
+      const local = await latestLocalForConflict(item);
+      if (!local) throw new Error('本地找不到该行程数据，请改用「采用云端版本」。');
+      const copy = await saveLocalTripCopy(store, local, opId());
+      setTrips(await store.list());
+      removeConflict(item.tripId);
+      setFeedback(`已另存本地副本（${copy.request.city || '行程'}）`);
+      setSyncStatus('本地版本已另存为独立副本，云端与当前行程均未改动');
+    } catch (e) {
+      setConflictNotice(`另存副本未完成：${errText(e)}`);
+    } finally { setConflictBusy(false); }
+  };
+  const handleConflictOverwriteCloud = async () => {
+    if (!activeConflict || !csrfToken || conflictBusy) return;
+    const item = activeConflict;
+    setConflictBusy(true); setConflictNotice('');
+    try {
+      const local = await latestLocalForConflict(item);
+      if (!local) throw new Error('本地找不到该行程数据。');
+      const outcome = await overwriteCloudTrip(local, csrfToken);
+      if (outcome.status === 'synced') {
+        bumpSyncEpoch(item.tripId); pendingSyncDocs.current.delete(item.tripId);
+        removeConflict(item.tripId);
+        setFeedback('已用本地版本覆盖云端行程'); setSyncStatus(`已覆盖云端（版本 r${outcome.revision}）`);
+      } else {
+        setSyncConflicts(items => items.map(entry => entry.tripId === item.tripId ? { ...entry, remoteRevision: outcome.currentRevision } : entry));
+        setConflictNotice('确认覆盖期间云端再次发生变化，已停止覆盖以保护双方数据，请重新确认或另存副本。');
+      }
+    } catch (e) {
+      setConflictNotice(`覆盖云端未完成：${errText(e)}`);
+    } finally { setConflictBusy(false); }
+  };
+  const handleConflictExportLocal = async () => {
+    if (!activeConflict) return;
+    const local = await latestLocalForConflict(activeConflict);
+    if (!local) { setConflictNotice('本地找不到可导出的行程数据。'); return; }
+    download(`${local.request.city || 'morrow'}-本地备份.json`, exportBackup(local), 'application/json');
+    setConflictNotice('本地 JSON 备份已导出。请继续选择后续处理方式。');
+  };
 
   const switchConnections = (config: Connections, gateway = false) => {
     if (abortRef.current) cancelPlan();
@@ -320,7 +564,8 @@ export default function App() {
         if (created) setFocusedStop(created.id);
       }
       setDoc(saved); setTrips(items => items.map(item => item.id === saved.id ? saved : item)); setProposal(null); setLastOp(operationId); setFeedback('已保存在此设备'); setError('');
-  }, [doc, busy, store, liveIsland, currentDay?.id]);
+      scheduleSyncPush(saved);
+  }, [doc, busy, store, liveIsland, currentDay?.id, scheduleSyncPush]);
   const edit = async (changes: PlanChange[]) => {
     try { await saveEdits(changes); } catch (e) { setError(errText(e)); }
   };
@@ -334,6 +579,7 @@ export default function App() {
       setDoc(saved); setTrips(await store.list()); setLastOp(operationId);
       setProposal(null); setTempUnlocks([]);
       setFeedback(locked ? '已保护' : '已解除'); setError('');
+      scheduleSyncPush(saved);
       if (wasLocked !== locked) {
         if (view === 'classic') tactileSound.play(locked ? 'lock' : 'unlock');
         else tactileSound.perform(view, locked ? 'lock' : 'unlock');
@@ -414,6 +660,7 @@ export default function App() {
     const operationId = opId();
     const saved = await store.applyProposal(doc.id, preview, { opId: operationId });
     setDoc(saved); setTrips(await store.list()); setLastOp(operationId); setProposal(null); setFamilyPane(null);
+    scheduleSyncPush(saved);
     setFeedback('已创建行程');
     tactileSound.play('paper'); startEntrance();
   };
@@ -437,6 +684,7 @@ export default function App() {
     try {
       const restored = await store.undo(doc.id, opId());
       setDoc(restored); setTrips(await store.list()); setLastOp(null); setFeedback('已撤销'); setProposal(null);
+      scheduleSyncPush(restored);
     } catch (e) { setError(errText(e)); }
   };
 
@@ -595,11 +843,7 @@ export default function App() {
       const saved = await store.applyProposal(doc.id, proposal, { opId: operationId, unlockOnce: tempUnlocks });
       setDoc(saved); setTrips(items => items.map(item => item.id === saved.id ? saved : item)); setLastOp(operationId);
       setProposal(null); setAlternatives([]); setTempUnlocks([]);
-      if (gatewayModel && csrfToken) {
-        void pushSyncTripAfterApply(saved, csrfToken).then(outcome => {
-          if (outcome.status === 'conflict') setFeedback('本地已保存；云端有其他设备更新，未覆盖远端');
-        }).catch(() => { setFeedback('本地已保存；云端同步暂未成功'); });
-      }
+      scheduleSyncPush(saved);
       if (view !== 'classic') tactileSound.perform(view, 'confirm', dayIndex);
       updateTurn({ status: '已应用' });
       const checked = validatePlan(saved); setFeedback(checked.status === 'FEASIBLE' ? '建议已应用' : '已应用，留有待核');
@@ -685,6 +929,7 @@ export default function App() {
       const operationId = opId();
       const saved = await store!.apply(doc.id, [{ kind: 'replaceDayRoutes', dayId: currentDay.id, legs }], { expectedRevision: doc.revision, opId: operationId });
       setDoc(saved); setTrips(await store!.list()); setLastOp(operationId); setProposal(null); setFeedback('路线已更新');
+      scheduleSyncPush(saved);
     } catch (e) {
       if (controller.signal.aborted) return;
       setOfferGateway(e instanceof NetworkError && gatewayMap);
@@ -871,6 +1116,13 @@ export default function App() {
             <Button variant="ghost" role="menuitem" onClick={() => { setFamilyPane('discovery'); setMenuOpen(false); }}>还没想好去哪</Button>
             <Button variant="ghost" role="menuitem" disabled={busy} onClick={() => void openRepairExample('replay')}>回放一次冲突修正</Button>
             <Button variant="ghost" role="menuitem" disabled={busy} onClick={() => void openRepairExample()}>试试雨天改程示例</Button>
+            <TripMenuSyncGroup
+              status={syncStatusSummary}
+              onPull={() => void pullCloudTrips()}
+              onPushCurrent={() => void pushCurrentToCloud()}
+              onOpenSession={() => openSessionDialog()}
+              onReviewConflicts={() => { setDismissedConflictIds([]); setMenuOpen(false); setConflictNotice(''); }}
+            />
           </div>}
         </div>}
         <EditionPicker {...edition} />
@@ -893,7 +1145,10 @@ export default function App() {
     </header>
 
     {settingsOpen && <ConnectionDrawer onClose={() => setSettingsOpen(false)} onChange={config => switchConnections(config)} onTest={testConnections}
-      onGateway={gatewayModel && !useGateway ? () => { switchConnections(connections, true); setSettingsOpen(false); } : undefined} />}
+      onGateway={gatewayModel && !useGateway ? () => { switchConnections(connections, true); setSettingsOpen(false); } : undefined}
+      sessionSection={!staticDemo && serverAvailable ? <ConnectionSessionPanel status={syncStatusSummary}
+        onOpenSession={() => openSessionDialog(sessionFailureState && !sessionReady ? sessionFailureText(sessionFailureState) : '')}
+        onPull={sessionReady ? () => { void pullCloudTrips(); } : undefined} /> : undefined} />}
     <Suspense fallback={<p role="status" className="page-width">正在打开家庭出游工具…</p>}>
       {familyPane === 'discovery' && <Discovery onCreate={createFromDiscovery} onClose={() => setFamilyPane(null)} />}
       {familyPane === 'repair' && doc && <Repair key={doc.id} initialDayId={dayId} document={doc} onApply={confirmRepair} onEdit={saveEdits} onClose={() => setFamilyPane(null)} />}
@@ -1135,15 +1390,25 @@ export default function App() {
       }} />}
       {showEdit && <EditDialog doc={doc} target={showEdit} title={editTitle} setTitle={setEditTitle} onClose={() => setShowEdit(null)} onSave={(changes) => { if (showEdit !== 'constraints') setFocusedStop(showEdit); void edit(changes); setShowEdit(null); }} />}
     </>}
+    {sessionDialogOpen && <SessionDialog initialActorId={sessionActorId}
+      busy={sessionBusy} error={sessionError} onClose={() => { if (!sessionBusy) setSessionDialogOpen(false); }}
+      onSubmit={(code, actorId) => void submitSessionLogin(code, actorId)} />}
+    {activeConflict && <SyncConflictDialog key={`${activeConflict.tripId}:${activeConflict.remoteRevision ?? 'none'}`}
+      item={activeConflict} index={syncConflicts.indexOf(activeConflict)} total={syncConflicts.length}
+      busy={conflictBusy} notice={conflictNotice}
+      onAdoptRemote={() => void handleConflictAdoptRemote()}
+      onSaveCopy={() => void handleConflictSaveCopy()}
+      onOverwriteCloud={() => void handleConflictOverwriteCloud()}
+      onExportLocal={() => void handleConflictExportLocal()}
+      onClose={() => {
+        if (conflictBusy) return;
+        setDismissedConflictIds(items => items.includes(activeConflict.tripId) ? items : [...items, activeConflict.tripId]);
+        setConflictNotice('');
+      }} />}
     {error && <Alert variant="destructive" className="toast-message"><span>{error}
       {offerGateway && <Button size="sm" variant="outline" onClick={() => switchConnections(connections, true)}>改用本机网关</Button>}</span><Button variant="ghost" size="icon-sm" aria-label="关闭错误提示" onClick={() => { setError(''); setOfferGateway(false); }}><X /></Button></Alert>}
     {importError && <Alert variant="destructive" className="toast-message"><span>{importError}</span><Button variant="ghost" size="icon-sm" aria-label="关闭导入错误" onClick={() => setImportError('')}><X /></Button></Alert>}
   </div>;
-}
-
-async function apiMessage(response: Response): Promise<string> {
-  try { const payload = await response.json() as ApiError; return payload.error?.message ?? `请求未完成（${response.status}）。`; }
-  catch { return `请求未完成（${response.status}）。`; }
 }
 
 function FirstRun({ view, onCreate, onPasteTrip, onSample, onImport, onDiscover, onRepairSample, onReplay }: {

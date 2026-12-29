@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { AlertCircle, Check, CheckCircle2, KeyRound, LoaderCircle, MapPin, RotateCcw, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -14,6 +14,7 @@ type Props = {
   onChange: (config: Connections) => void;
   onGateway?: () => void;
   onTest: (config: Connections, signal: AbortSignal) => Promise<string>;
+  sessionSection?: ReactNode;
 };
 
 function sanitizeStatus(message: string, config: Connections): string {
@@ -37,7 +38,7 @@ function sanitizeStatus(message: string, config: Connections): string {
   return safe.slice(0, 180) || '连接测试已完成。';
 }
 
-export default function ConnectionDrawer({ onClose, onChange, onTest, onGateway }: Props) {
+export default function ConnectionDrawer({ onClose, onChange, onTest, onGateway, sessionSection }: Props) {
   const [{config: draft, scope}, setEntry] = useState(readSavedConnections);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
@@ -179,6 +180,7 @@ export default function ConnectionDrawer({ onClose, onChange, onTest, onGateway 
           <span>密钥以明文保存在本机，不写入行程备份。实际调用会向相应服务商发送密钥，可能产生费用。</span>
           <span>自检不发送行程。规划时，模型会收到对话和行程信息，高德会收到地点和路线查询。</span>
         </p></aside>
+        {sessionSection}
         {onGateway && <Button type="button" variant="outline" onClick={onGateway}>本次改用本机网关的配置</Button>}
       </div>
       {(error || notice) && <div className="connection-feedback" role={error ? 'alert' : 'status'} aria-live="polite">
