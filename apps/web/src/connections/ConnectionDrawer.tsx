@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { AlertCircle, Check, CheckCircle2, KeyRound, LoaderCircle, MapPin, RotateCcw, X } from 'lucide-react';
+import { AlertCircle, Check, CheckCircle2, KeyRound, LoaderCircle, MapPin, RotateCcw, Server, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { NativeDialog } from '@/components/native-dialog';
@@ -7,7 +7,13 @@ import {
   clearConnections, emptyConnections, hasMap, hasModel, normalizeConnections, readSavedConnections, validateBaseURL, writeConnections,
   type Connections,
 } from './config';
+import { MODEL_PRESETS, applyModelPreset, gatewayReadyForModel, gatewayReasonGuides, gatewaySummaryText } from './presets';
 import './connection-drawer.css';
+
+export type GatewayHealthSnapshot = {
+  ready: boolean; modelConfigured: boolean; mapConfigured: boolean; liveEnabled: boolean;
+  quotaConfirmed: boolean; model: string; reasons: string[]; serverAvailable?: boolean;
+};
 
 type Props = {
   onClose: () => void;
@@ -15,6 +21,8 @@ type Props = {
   onGateway?: () => void;
   onTest: (config: Connections, signal: AbortSignal) => Promise<string>;
   sessionSection?: ReactNode;
+  gatewayHealth?: GatewayHealthSnapshot | null;
+  useGateway?: boolean;
 };
 
 function sanitizeStatus(message: string, config: Connections): string {
@@ -38,7 +46,7 @@ function sanitizeStatus(message: string, config: Connections): string {
   return safe.slice(0, 180) || '连接测试已完成。';
 }
 
-export default function ConnectionDrawer({ onClose, onChange, onTest, onGateway, sessionSection }: Props) {
+export default function ConnectionDrawer({ onClose, onChange, onTest, onGateway, sessionSection, gatewayHealth, useGateway = false }: Props) {
   const [{config: draft, scope}, setEntry] = useState(readSavedConnections);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
@@ -62,6 +70,21 @@ export default function ConnectionDrawer({ onClose, onChange, onTest, onGateway,
       ...config, [field]: value, ...(field === 'baseURL' && value.trim() !== config.baseURL.trim() ? { apiKey: '' } : {}),
     } }));
   };
+
+  const applyPreset = (presetId: string) => {
+    cancelTest();
+    const preset = MODEL_PRESETS.find(item => item.id === presetId);
+    const next = applyModelPreset(draft, presetId);
+    setEntry(({ scope: currentScope }) => ({ scope: currentScope, config: next }));
+    setError('');
+    setNotice(preset
+      ? `已填入${preset.label}的标准 Base URL 与模型占位值（未填入 API Key，不会自动发起网络请求）。保存后仍需自行填写密钥。`
+      : '已填入预设（未填入 API Key）。');
+  };
+
+  const showGatewayHealth = Boolean(gatewayHealth && gatewayHealth.serverAvailable !== false);
+  const gwReady = gatewayHealth ? gatewayReadyForModel(gatewayHealth) : false;
+  const gwGuides = gatewayHealth ? gatewayReasonGuides(gatewayHealth.reasons) : [];
 
   const validate = (): string | null => {
     const config = normalizeConnections(draft);
@@ -161,6 +184,13 @@ export default function ConnectionDrawer({ onClose, onChange, onTest, onGateway,
 
         <section className="connection-card" aria-labelledby="model-heading">
           <div className="connection-card-title"><span className="connection-icon"><KeyRound /></span><div><h3 id="model-heading">OpenAI 兼容服务</h3><p>需支持流式输出与工具调用</p></div><span className={`connection-state ${hasModel(draft) ? 'is-ready' : ''}`}>{hasModel(draft) ? '已配置' : '未配置'}</span></div>
+          <div className="model-presets">
+            <span className="model-presets-label" id="model-presets-label">快捷预设（仅填 Base URL 与推荐模型占位，不填 Key、不联网）</span>
+            <div className="model-preset-buttons" role="group" aria-labelledby="model-presets-label">
+              {MODEL_PRESETS.map(preset => <Button key={preset.id} type="button" size="sm" variant="outline"
+                title={preset.hint} onClick={() => applyPreset(preset.id)}>{preset.label}</Button>)}
+            </div>
+          </div>
           <div className="connection-fields">
             <label className="connection-field"><span>Base URL</span><Input type="url" value={draft.baseURL} onChange={(event) => update('baseURL', event.target.value)} autoComplete="url" placeholder="https://api.example.com/v1" aria-label="OpenAI 兼容 Base URL" /></label>
             <label className="connection-field"><span>Model</span><Input value={draft.model} onChange={(event) => update('model', event.target.value)} autoComplete="off" placeholder="模型名称" aria-label="OpenAI 兼容 Model" /></label>
@@ -180,8 +210,27 @@ export default function ConnectionDrawer({ onClose, onChange, onTest, onGateway,
           <span>密钥以明文保存在本机，不写入行程备份。实际调用会向相应服务商发送密钥，可能产生费用。</span>
           <span>自检不发送行程。规划时，模型会收到对话和行程信息，高德会收到地点和路线查询。</span>
         </p></aside>
+        {showGatewayHealth && gatewayHealth && <section className="connection-card gateway-status-card" aria-labelledby="gateway-status-heading">
+          <div className="connection-card-title">
+            <span className="connection-icon"><Server /></span>
+            <div><h3 id="gateway-status-heading">本机网关状态</h3><p>服务端 .env 配置诊断</p></div>
+            <span className={`connection-state ${gwReady ? 'is-ready' : ''}`}>{gwReady ? '已就绪' : '待配置'}</span>
+          </div>
+          <p className="gateway-summary" role="status">{gatewaySummaryText(gatewayHealth)}</p>
+          {gwGuides.length > 0 && <ul className="gateway-reason-list" aria-label="网关待配置原因">
+            {gwGuides.map(guide => <li key={guide.code}><code>{guide.code}</code><p>{guide.message}</p></li>)}
+          </ul>}
+          <p className="gateway-env-hint">
+            配置方法：在网关所在机器的仓库根目录创建或编辑 <code>.env</code>（参照 <code>.env.example</code>），修改后重启 <code>pnpm web:start</code>。模型 Key 只保存在服务端，不会下发到浏览器；局域网模式另需 <code>ALLOW_LAN=true</code> 与 <code>INSTANCE_CODE</code>。
+          </p>
+          <div className="gateway-actions">
+            {useGateway && <span className="gateway-current-badge" role="status">当前正在使用本机网关</span>}
+            {!useGateway && gwReady && onGateway && <Button type="button" variant="outline" size="sm" onClick={onGateway}>一键切换到本机网关</Button>}
+            {!useGateway && !gwReady && <span className="gateway-switch-hint">完成上述 .env 配置并重启网关后，可在此一键切换使用本机网关。</span>}
+          </div>
+        </section>}
         {sessionSection}
-        {onGateway && <Button type="button" variant="outline" onClick={onGateway}>本次改用本机网关的配置</Button>}
+        {!showGatewayHealth && onGateway && <Button type="button" variant="outline" onClick={onGateway}>本次改用本机网关的配置</Button>}
       </div>
       {(error || notice) && <div className="connection-feedback" role={error ? 'alert' : 'status'} aria-live="polite">
         {error ? <AlertCircle aria-hidden="true" /> : <Check aria-hidden="true" />}<span>{error || notice}</span>

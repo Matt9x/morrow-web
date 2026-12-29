@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, Check, ChevronDown, Eye, Lock, Send, Square, X } from 'lucide-react';
+import { Activity, ArrowRight, Check, ChevronDown, Eye, Lock, Send, Square, X } from 'lucide-react';
 import type { PlanProposal, TripDocument, ValidationFinding } from '@morrow/web-core';
 import { BrandMark } from '../components/brand-mark';
 import { Button } from '../components/ui/button';
 import { Textarea } from '../components/ui/textarea';
 import { shortcuts } from './suggestions';
 import type { DiffLine, ReviewTarget } from './diff';
+import { AgentTraceDialog, type TraceSource } from './TracePanel';
 
 export type Turn = {
   question: string; reply: string; detail: string; status?: string;
@@ -20,11 +21,14 @@ type Props = {
   onSelectAlternative?: (proposal: PlanProposal) => void;
   onPreview: (mode: 'hover' | 'pin' | 'leave', dayId?: string, item?: ReviewTarget) => void; onUnlock: (id: string) => void;
   onApply: () => void; onDiscard: () => void;
+  traceSource?: TraceSource;
 };
 
 export function Conversation({ doc, day, turns, busy, routeBusy, prompt, setPrompt, onSend, onStop, proposal, changes, previewing,
-  protectedNames, conflicts, temporary, onPreview, onUnlock, onApply, onDiscard, trace, status, alternatives = [], onSelectAlternative }: Props) {
+  protectedNames, conflicts, temporary, onPreview, onUnlock, onApply, onDiscard, trace, status, alternatives = [], onSelectAlternative, traceSource }: Props) {
   const [multiSelections, setMultiSelections] = useState<Record<string, string[]>>({});
+  const [tracePanelOpen, setTracePanelOpen] = useState(false);
+  const showTraceEntry = Boolean(traceSource && (traceSource.gatewayReady || traceSource.localRuns.length > 0));
   const toggleMulti = (promptText: string, option: string) => setMultiSelections(current => {
     const selected = current[promptText] ?? [];
     return { ...current, [promptText]: selected.includes(option) ? selected.filter(item => item !== option) : [...selected, option] };
@@ -142,6 +146,12 @@ export function Conversation({ doc, day, turns, busy, routeBusy, prompt, setProm
       </article>}
     </div>
     <div className="assistant-composer">
+      {showTraceEntry && <div className="trace-entry-row">
+        <Button type="button" size="sm" variant="ghost" className="trace-entry-button" aria-label="查看运行追踪"
+          title="查看工具调用、耗时、首案拒因与 Token 用量（已脱敏）" onClick={() => setTracePanelOpen(true)}>
+          <Activity data-icon="inline-start" />查看运行追踪
+        </Button>
+      </div>}
       <div className="quick-prompts">{shortcuts(doc, day).map(item =>
         <button type="button" disabled={busy || routeBusy || temporary > 0} key={item} onClick={() => onSend(item)}>{item}</button>)}</div>
       <div className="compose-field">
@@ -152,5 +162,6 @@ export function Conversation({ doc, day, turns, busy, routeBusy, prompt, setProm
           <Button disabled={routeBusy || !prompt.trim() || temporary > 0} size="icon" aria-label="生成调整建议" title="发送" onClick={() => onSend(prompt)}><Send /></Button>}
       </div>
     </div>
+    {tracePanelOpen && traceSource && <AgentTraceDialog source={traceSource} onClose={() => setTracePanelOpen(false)} />}
   </section>;
 }

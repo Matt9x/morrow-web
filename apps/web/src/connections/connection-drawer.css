@@ -26,6 +26,21 @@
 .connection-state { margin-inline-start: auto; padding: 3px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted-ink); font-size: 11px; white-space: nowrap; }
 .connection-state.is-ready { border-color: #b7cab9; background: #edf3eb; color: var(--forest); }
 .connection-fields { display: grid; gap: 12px; }
+.model-presets { display: grid; min-width: 0; gap: 8px; padding: 10px; border: 1px dashed var(--line); border-radius: 10px; background: var(--paper-warm); }
+.model-presets-label { color: var(--muted-ink); font-size: 11.5px; line-height: 1.5; }
+.model-preset-buttons { display: flex; min-width: 0; flex-wrap: wrap; gap: 6px; }
+.model-preset-buttons [data-slot="button"] { max-width: 100%; white-space: normal; height: auto; min-height: 32px; }
+.gateway-status-card { min-width: 0; }
+.gateway-summary { margin: 0; color: var(--secondary-ink); font-size: 12.5px; line-height: 1.6; }
+.gateway-reason-list { display: grid; min-width: 0; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.gateway-reason-list li { display: grid; min-width: 0; gap: 3px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper-warm); }
+.gateway-reason-list code { color: var(--forest); font-size: 11px; overflow-wrap: anywhere; }
+.gateway-reason-list p { margin: 0; color: var(--secondary-ink); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.gateway-env-hint { margin: 0; color: var(--muted-ink); font-size: 11.5px; line-height: 1.65; overflow-wrap: anywhere; }
+.gateway-env-hint code { font-size: 11px; }
+.gateway-actions { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: 8px; }
+.gateway-current-badge { display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 999px; background: var(--forest-soft); color: var(--forest); font-size: 12px; font-weight: 600; }
+.gateway-switch-hint { color: var(--muted-ink); font-size: 11.5px; line-height: 1.5; }
 .connection-field { display: grid; min-width: 0; gap: 5px; color: var(--secondary-ink); font-size: 12px; font-weight: 600; }
 .connection-field input { width: 100%; min-width: 0; font-weight: 400; }
 .connection-scope { display:flex; gap:10px; align-items:center; min-height:44px; padding-inline:4px; color:var(--ink); font-size:14px; font-weight:600; cursor:pointer; }

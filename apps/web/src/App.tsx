@@ -38,6 +38,9 @@ import { createSession, sessionFailureText, shouldPromptSessionForm, type Sessio
 import { SessionDialog } from './sync/SessionDialog';
 import { SyncConflictDialog } from './sync/SyncConflictDialog';
 import { ConnectionSessionPanel, TripMenuSyncGroup, type SyncStatusSummary } from './sync/SyncStatusControls';
+import { listGatewayAgentRuns, pullGatewayRunTrace } from './providers/trace';
+import { normalizeBrowserRunTrace, type BrowserTraceRecord } from './conversation/trace-format';
+import type { TraceSource } from './conversation/TracePanel';
 import { searchPlaces as searchAmap, estimateRoute, NetworkError } from './providers/amap';
 import BookingDialog, { BookingLinks } from './booking/BookingDialog';
 import { Count, EditionCover, EditionPicker, EditionStage, RailPrint, useEdition, useReadingProgress, type Edition } from './editions/Edition';
@@ -151,6 +154,7 @@ export default function App() {
   const [createTab, setCreateTab] = useState<SetupTab | null>(null);
   const [familyPane, setFamilyPane] = useState<'discovery' | 'repair' | 'replay' | null>(null);
   const [trace, setTrace] = useState<string[]>([]);
+  const [localTraceRuns, setLocalTraceRuns] = useState<BrowserTraceRecord[]>([]);
   const [showEdit, setShowEdit] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState('');
   const [searchText, setSearchText] = useState('');
@@ -298,6 +302,19 @@ export default function App() {
   const serverAvailable = !staticDemo && health !== null && health.serverAvailable !== false;
   const syncStatusSummary: SyncStatusSummary = {
     serverAvailable, sessionReady, sessionActorId, syncBusy, statusText: syncStatus, pendingConflicts: syncConflicts.length,
+  };
+  const loadGatewayRunsStable = useCallback(() => listGatewayAgentRuns(), []);
+  const loadGatewayTraceStable = useCallback((runId: string) => pullGatewayRunTrace(runId), []);
+  const normalizedLocalTraces = useMemo(() => {
+    const forTrip = doc?.id ? localTraceRuns.filter(item => item.tripId === doc.id) : localTraceRuns;
+    return forTrip.map(normalizeBrowserRunTrace);
+  }, [localTraceRuns, doc?.id]);
+  const traceSource: TraceSource | undefined = staticDemo ? undefined : {
+    gatewayReady: Boolean(sessionReady && csrfToken),
+    currentTripId: doc?.id,
+    localRuns: normalizedLocalTraces,
+    loadGatewayRuns: loadGatewayRunsStable,
+    loadGatewayTrace: loadGatewayTraceStable,
   };
 
   useEffect(() => {
@@ -753,6 +770,15 @@ export default function App() {
             if (running()) updateTurn({ clarification });
           },
         });
+        // Keep browser-direct run trace & usage in memory only (never persisted to localStorage, never includes API keys).
+        const localRecord: BrowserTraceRecord = {
+          runId: createId('local-run'), tripId: doc.id,
+          startedAt: new Date(Date.now() - Math.round(performance.now() - started)).toISOString(),
+          durationMs: Math.max(0, Math.round(performance.now() - started)), model: connections.model, prompt: question,
+          toolCalls: direct.trace ?? [], usage: direct.usage,
+          outcome: direct.proposal.changes.length ? 'proposal_ready' : direct.clarifications.length ? 'needs_input' : 'incomplete',
+        };
+        if (running()) setLocalTraceRuns(items => [...items.slice(-9), localRecord]);
         const rawUsage = direct.usage as { inputTokens?: number; outputTokens?: number } | undefined;
         if (rawUsage?.inputTokens !== undefined) usageLabel = `${(rawUsage.inputTokens ?? 0) + (rawUsage.outputTokens ?? 0)} tokens`;
         const firstChoice = direct.clarifications[0];
@@ -1146,6 +1172,8 @@ export default function App() {
 
     {settingsOpen && <ConnectionDrawer onClose={() => setSettingsOpen(false)} onChange={config => switchConnections(config)} onTest={testConnections}
       onGateway={gatewayModel && !useGateway ? () => { switchConnections(connections, true); setSettingsOpen(false); } : undefined}
+      useGateway={useGateway}
+      gatewayHealth={!staticDemo && health ? health : null}
       sessionSection={!staticDemo && serverAvailable ? <ConnectionSessionPanel status={syncStatusSummary}
         onOpenSession={() => openSessionDialog(sessionFailureState && !sessionReady ? sessionFailureText(sessionFailureState) : '')}
         onPull={sessionReady ? () => { void pullCloudTrips(); } : undefined} /> : undefined} />}
@@ -1370,7 +1398,7 @@ export default function App() {
               setProposal(next.proposal);
             }}
             conflicts={anchorConflicts} temporary={tempUnlocks.length} onPreview={selectPreview} onUnlock={id => void unlockOnceAndRecompute(id)}
-            onApply={() => void applyPlanProposal()} onDiscard={discardKeepingProtection} />}
+            onApply={() => void applyPlanProposal()} onDiscard={discardKeepingProtection} traceSource={traceSource} />}
           </aside>
         </main>
 

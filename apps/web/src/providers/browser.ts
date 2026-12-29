@@ -64,7 +64,7 @@ export async function testConnections(config: Connections, cancel: AbortSignal) 
 
 export type BrowserPlanResult = {
   proposal: PlanProposal; validation: ValidationResult; alternatives: Array<{ proposal: PlanProposal; validation: ValidationResult }>;
-  reply: string; clarifications: Clarification[]; usage?: unknown;
+  reply: string; clarifications: Clarification[]; usage?: unknown; trace?: unknown[];
 };
 
 export type BrowserPlanOptions = {
@@ -138,7 +138,8 @@ export async function planInBrowser(config: Connections, doc: TripDocument, prom
     });
     if (failure && !result.proposal.changes.length && !result.clarifications.length) throw failure;
     return { proposal: result.proposal, validation: result.validation, alternatives: result.alternatives,
-      reply: result.reply, clarifications: result.clarifications, usage: result.usage };
+      reply: result.reply, clarifications: result.clarifications, usage: result.usage,
+      trace: Array.isArray(result.trace) ? result.trace : [] };
   } catch (error) {
     if (signal.aborted) throw new Error('模型请求超时或已取消。');
     // `failure` is cleared on every successful model/map call, so it is only the latest unresolved failure

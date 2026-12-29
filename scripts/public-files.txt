@@ -44,10 +44,17 @@ apps/web/src/connections/config.ts
 apps/web/src/connections/connection-drawer.css
 apps/web/src/connections/diagnostics.test.ts
 apps/web/src/connections/diagnostics.ts
+apps/web/src/connections/presets.test.ts
+apps/web/src/connections/presets.ts
 apps/web/src/conversation/Conversation.tsx
+apps/web/src/conversation/TracePanel.tsx
 apps/web/src/conversation/diff.ts
 apps/web/src/conversation/suggestions.test.ts
 apps/web/src/conversation/suggestions.ts
+apps/web/src/conversation/trace-components.test.tsx
+apps/web/src/conversation/trace-format.test.ts
+apps/web/src/conversation/trace-format.ts
+apps/web/src/conversation/trace.css
 apps/web/src/conversation/workbench.css
 apps/web/src/editions/Edition.tsx
 apps/web/src/editions/art/film.webp
@@ -139,6 +146,8 @@ apps/web/src/providers/session.test.ts
 apps/web/src/providers/session.ts
 apps/web/src/providers/sync.test.ts
 apps/web/src/providers/sync.ts
+apps/web/src/providers/trace.test.ts
+apps/web/src/providers/trace.ts
 apps/web/src/styles.css
 apps/web/src/sync/SessionDialog.tsx
 apps/web/src/sync/SyncConflictDialog.tsx
@@ -303,6 +312,7 @@ services/planner-api/test/review-regressions.test.mjs
 services/planner-api/test/sync-and-security.test.mjs
 services/planner-api/tsconfig.json
 test/web-e2e/alpha-static.spec.ts
+test/web-e2e/connections-trace.spec.ts
 test/web-e2e/editions/editions.spec.ts
 test/web-e2e/family-pilot.spec.ts
 test/web-e2e/protection.spec.ts
