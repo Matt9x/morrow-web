@@ -5,7 +5,7 @@ import { ConnectionIssue, diagnoseNetwork, modelFailure } from '../connections/d
 import {
   amapOrigin, estimateRoutesAmap, fetchWeather, getPlaceDetails, NetworkError, searchNearbyPlaces, searchPlaces,
 } from './amap';
-import type { Clarification, ConversationMessage } from '../../../../services/planner-api/src/planner-engine.ts';
+import type { Clarification, ConversationMessage } from '@morrow/planner-engine';
 
 const completionURL = (config: Connections) => config.baseURL.replace(/\/+$/, '') + '/chat/completions';
 
@@ -74,7 +74,7 @@ export type BrowserPlanOptions = {
 
 export async function planInBrowser(config: Connections, doc: TripDocument, prompt: string, cancel: AbortSignal,
   onText: (text: string) => void, onStatus: (message: string) => void, options: BrowserPlanOptions = {}): Promise<BrowserPlanResult> {
-  const { runPlanner, prewarmDocumentFacts } = await import('../../../../services/planner-api/src/planner-engine.ts');
+  const { runPlanner, prewarmDocumentFacts } = await import('@morrow/planner-engine');
   const signal = AbortSignal.any([cancel, AbortSignal.timeout(90000)]);
   signal.throwIfAborted();
   const places = new Map<string, PlaceCandidate>();

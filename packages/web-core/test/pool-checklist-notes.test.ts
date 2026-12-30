@@ -5,7 +5,7 @@ import {
   exportBackup, exportMarkdown, importBackup, isLocked, protectedAnchorFindings, publicTripDocument,
   restoreDocument, cloneTripDocument, TripDocumentSchema, type PlaceCandidate, type PlanChange, type PlanProposal, type TripDocument,
 } from '../src/index.ts';
-import { plannerProjection } from '../../../services/planner-api/src/planner-engine.ts';
+import { plannerProjection } from '@morrow/planner-engine';
 
 const now = '2026-12-20T08:00:00.000Z';
 const candidate = (id: string, name: string, extra: Partial<PlaceCandidate> = {}): PlaceCandidate => ({
