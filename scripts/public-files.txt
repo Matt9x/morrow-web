@@ -221,7 +221,11 @@ packages/web-core/src/sample-places.ts
 packages/web-core/src/schemas.ts
 packages/web-core/src/trip-locale.ts
 packages/web-core/src/types.ts
-packages/web-core/src/web-core.ts
+packages/web-core/src/backup.ts
+packages/web-core/src/document.ts
+packages/web-core/src/mutations.ts
+packages/web-core/src/samples.ts
+packages/web-core/src/validation.ts
 packages/web-core/test/alpha-cases.test.ts
 packages/web-core/test/alpha-guards.test.ts
 packages/web-core/test/core.test.ts
