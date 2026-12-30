@@ -152,6 +152,7 @@ export function registerMapProxyRoutes(app: ReturnType<typeof Fastify>, opts: Ma
 
   // Read-only GET weather lookup: session cookie auth, shared QPS pacing + withMapSlot cap, 30-minute session cache.
   app.get('/api/weather', async (req: any, reply: any) => {
+    reply.header('cache-control', 'no-store');
     const auth = authorize(req, reply, false); if (!auth) return;
     const rawCity = (req.query as { city?: unknown } | undefined)?.city;
     const city = typeof rawCity === 'string' ? rawCity.trim() : '';

@@ -1,51 +1,60 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { CloudOff, CloudRain, CloudSun } from 'lucide-react';
 import { classifyIndoorOutdoor } from '@morrow/amap';
-import { isLocked, readProtection, tripClock } from '@morrow/web-core';
+import { tripClock } from '@morrow/web-core';
 import type { TripDocument } from '@morrow/web-core';
 import { Button } from '@/components/ui/button';
+import { canRepairTargetForOccasion } from '../family-repair/assess';
 import { alignForecastToDate, fetchCityWeather, type WeatherDayView, type WeatherFetchOptions } from '../providers/weather';
 import './weather-banner.css';
 
 export type WeatherRepairRequest = { visitId?: string; occasion: 'rain' | 'fatigue' | 'add'; dayId?: string };
 
 export type DayRainTarget = {
-  /** Unlocked, non-completed, confirmed-outdoor stop count on this day. */
+  /** Count of unlocked, non-completed, non-mustVisit (Repair-eligible) outdoor stops on this day. */
   outdoorCount: number;
   outdoorNames: string[];
-  /** First unlocked outdoor visit id (used by 一键室内改程). */
+  /** First eligible outdoor visit id (used by 一键室内改程). */
   firstOutdoorVisitId?: string;
-  /** Preferred manual rain target: first unlocked outdoor, else first unlocked non-mustVisit stop on the day. */
+  /** Fallback manual target: first eligible outdoor, else first Repair-eligible stop on the day. */
   fallbackVisitId?: string;
   dayId?: string;
 };
 
 /**
- * Computes unlocked outdoor stops for a specific day using AMap's classifyIndoorOutdoor classifier.
- * Locked (incl. completed) visits are never counted or preselected; unlabeled environment stops are not fabricated as outdoor.
+ * Computes Repair-eligible outdoor stops for a day. Reuses canRepairTargetForOccasion(doc, id, 'rain')
+ * so locked/completed, mustVisit flag and request.mustVisit names are never preselected, matching Repair's own rules.
+ * When preferredVisitIds is given (e.g. TodayView current/next non-past order), matching stops are ranked first.
  */
-export function selectRainTargetForDay(doc: TripDocument, date: string): DayRainTarget {
+export function selectRainTargetForDay(doc: TripDocument, date: string, preferredVisitIds?: readonly string[]): DayRainTarget {
   const day = doc.core.days.find(d => d.date === date);
   if (!day) return { outdoorCount: 0, outdoorNames: [] };
-  const outdoorVisits: Array<{ id: string; name: string }> = [];
-  const unlockedFallback: string[] = [];
-  for (const visitId of day.visitIds) {
+  const preferredRank = new Map<string, number>();
+  preferredVisitIds?.forEach((id, idx) => { if (!preferredRank.has(id)) preferredRank.set(id, idx); });
+
+  const outdoorCandidates: Array<{ id: string; name: string; pref: number; dayIndex: number }> = [];
+  const otherCandidates: Array<{ id: string; pref: number; dayIndex: number }> = [];
+  day.visitIds.forEach((visitId, dayIndex) => {
     const visit = doc.core.visits.find(v => v.id === visitId);
-    if (!visit) continue;
-    const meta = doc.visitDetails[visit.id];
-    const protection = readProtection(meta?.protection);
-    if (isLocked(meta?.protection) || protection?.reason === 'completed') continue;
+    if (!visit || !canRepairTargetForOccasion(doc, visit.id, 'rain')) return;
     const candidate = doc.placeDetails[visit.placeId];
     const corePlace = doc.core.places.find(p => p.id === visit.placeId);
     const kind = candidate?.indoorOutdoor ?? classifyIndoorOutdoor(candidate?.category ?? null, candidate?.typecode ?? null, candidate?.name ?? corePlace?.name ?? visit.title);
-    if (kind === 'outdoor') outdoorVisits.push({ id: visit.id, name: visit.title });
-    if (!meta?.mustVisit) unlockedFallback.push(visit.id);
-  }
+    const pref = preferredRank.get(visit.id) ?? Number.MAX_SAFE_INTEGER;
+    if (kind === 'outdoor') outdoorCandidates.push({ id: visit.id, name: visit.title, pref, dayIndex });
+    else otherCandidates.push({ id: visit.id, pref, dayIndex });
+  });
+  const byPref = (a: { pref: number; dayIndex: number }, b: { pref: number; dayIndex: number }) => a.pref - b.pref || a.dayIndex - b.dayIndex;
+  outdoorCandidates.sort(byPref);
+  otherCandidates.sort(byPref);
+
+  const firstOutdoorId = outdoorCandidates[0]?.id;
+  const firstFallbackId = firstOutdoorId ?? otherCandidates[0]?.id;
   return {
-    outdoorCount: outdoorVisits.length,
-    outdoorNames: outdoorVisits.map(v => v.name),
-    ...(outdoorVisits[0] ? { firstOutdoorVisitId: outdoorVisits[0].id } : {}),
-    ...(outdoorVisits[0]?.id ?? unlockedFallback[0] ? { fallbackVisitId: outdoorVisits[0]?.id ?? unlockedFallback[0] } : {}),
+    outdoorCount: outdoorCandidates.length,
+    outdoorNames: outdoorCandidates.map(v => v.name),
+    ...(firstOutdoorId ? { firstOutdoorVisitId: firstOutdoorId } : {}),
+    ...(firstFallbackId ? { fallbackVisitId: firstFallbackId } : {}),
     dayId: day.id,
   };
 }
@@ -66,6 +75,7 @@ export type WeatherBannerProps = {
   target: DayRainTarget;
   variant: 'today' | 'workbench';
   showManualShortcut?: boolean;
+  busy?: boolean;
   onOpenRainRepair: (request: WeatherRepairRequest) => void;
 };
 
@@ -74,7 +84,7 @@ function fetchedClock(iso: string, timeZone: string): string {
 }
 
 export function WeatherBanner({
-  view, loading = false, timeZone, target, variant, showManualShortcut = false, onOpenRainRepair,
+  view, loading = false, timeZone, target, variant, showManualShortcut = false, busy = false, onOpenRainRepair,
 }: WeatherBannerProps) {
   const denseClass = variant === 'workbench' ? ' is-workbench' : '';
 
@@ -105,15 +115,15 @@ export function WeatherBanner({
             <p className="weather-banner-outdoor">
               {target.outdoorCount > 0
                 ? `当日仍有 ${target.outdoorCount} 个未锁定户外站点${namesPreview ? `（${namesPreview}${target.outdoorNames.length > 3 ? ' 等' : ''}）` : ''}`
-                : '当日暂无已标注的未锁定户外站点（可在面板中手动选择调整对象）'}
+                : '当日暂无未锁定可调整的户外站点（可在面板中手动选择调整对象）'}
             </p>
           </div>
         </div>
         <div className="weather-banner-actions">
-          <Button type="button" variant="default" className="weather-rain-btn" onClick={() => onOpenRainRepair(rainRepairRequestFor(target))}>
+          <Button type="button" variant="default" className="weather-rain-btn" disabled={busy} onClick={() => onOpenRainRepair(rainRepairRequestFor(target))}>
             一键室内改程
           </Button>
-          <span className="weather-action-hint">{target.firstOutdoorVisitId ? '预选首个未锁定户外站' : '面板内选择站点'} · 支持离线比选</span>
+          <span className="weather-action-hint">{target.firstOutdoorVisitId ? '预选可调整的未锁定户外站' : '面板内选择站点'} · 支持离线比选</span>
         </div>
       </section>
     );
@@ -142,7 +152,7 @@ export function WeatherBanner({
       ? `当前实测预报仅覆盖 ${dates[0]} 至 ${dates.at(-1)}，不借用其他日期天气 · ${view.sourceLabel}`
       : `本次预报未返回日期列表 · ${view.sourceLabel}`;
   } else if (view.kind === 'unavailable') {
-    statusText = '未获取实测天气（天气服务暂不可用）';
+    statusText = view.code === 'INVALID_CITY' ? '未获取实测天气：缺少城市名称' : '未获取实测天气（天气服务暂不可用）';
     detailText = view.reason;
   } else {
     statusText = isDemo ? '示例演示：未连接实时天气' : '未获取实测天气';
@@ -156,11 +166,15 @@ export function WeatherBanner({
       <div className="weather-unavailable-copy">
         <p className="weather-unavailable-title"><CloudOff aria-hidden="true" /><span>{statusText}</span></p>
         <p className="weather-banner-source">{detailText}</p>
-        {isDemo && <p className="weather-banner-source">示例演示说明：静态 Demo 不发起天气请求，下方快捷入口用于体验雨天改程交互。</p>}
+        {isDemo && <p className="weather-banner-source">
+          {showManualShortcut
+            ? '示例演示说明：静态 Demo 不发起天气请求，下方快捷入口用于体验雨天改程交互。'
+            : '示例演示说明：静态 Demo 不发起天气请求，可使用下方「现场下雨换室内」体验改程交互。'}
+        </p>}
       </div>
       {showManualShortcut && (
         <div className="weather-banner-actions">
-          <Button type="button" variant="ghost" className="weather-manual-btn" onClick={() => onOpenRainRepair(rainRepairRequestFor(target, true))}>
+          <Button type="button" variant="ghost" className="weather-manual-btn" disabled={busy} onClick={() => onOpenRainRepair(rainRepairRequestFor(target, true))}>
             现场变天 / 下雨了 → 快速换室内
           </Button>
           <span className="weather-action-hint">手动入口 · 离线可用 · 不改动锁定项</span>
@@ -177,67 +191,103 @@ export type WeatherBannerContainerProps = {
   weatherOptions?: Omit<WeatherFetchOptions, 'signal'>;
   onOpenRepair: (request: WeatherRepairRequest) => void;
   showManualShortcut?: boolean;
+  busy?: boolean;
+  /** Optional priority order of visit ids (e.g. TodayView current/next non-past order) for rain target selection. */
+  preferredVisitIds?: readonly string[];
 };
+
+/** Deterministic non-network view used both before effects run (SSR/first render) and for non-fetch branches. */
+export function nonFetchWeatherView(input: { staticDemo: boolean; offline: boolean; hasChannel: boolean; hasCity: boolean }): WeatherDayView {
+  if (input.staticDemo) return { kind: 'offline', code: 'STATIC_DEMO', reason: '静态示例模式不请求在线天气，可手动体验下雨改程。' };
+  if (input.offline) return { kind: 'offline', code: 'OFFLINE', reason: '当前离线，未请求在线天气。' };
+  if (input.hasChannel && !input.hasCity) return { kind: 'unavailable', code: 'INVALID_CITY', reason: '缺少有效的城市名称，未查询天气。' };
+  return { kind: 'offline', code: 'NO_MAP_CHANNEL', reason: '未配置高德地图 Key，且本机网关未启用在线地图。' };
+}
+
+/** Pure scope guard: a cached state entry is only rendered for the exact city+date scope that produced it. */
+export function resolveScopeWeatherView(
+  state: { key: string; view: WeatherDayView | null }, scopeKey: string, fallback: WeatherDayView | null,
+): WeatherDayView | null {
+  return state.key === scopeKey ? state.view : fallback;
+}
+
+export function resolveScopeLoading(state: { key: string; loading: boolean }, scopeKey: string, needsFetch: boolean): boolean {
+  return state.key === scopeKey ? state.loading : needsFetch;
+}
+
+/** Pure assembly of fetch options passed by WeatherBannerContainer into fetchCityWeather (preserves injected deps). */
+export function buildContainerWeatherOptions(
+  base: Omit<WeatherFetchOptions, 'signal'> | undefined,
+  resolved: { directKey: string | null; gatewayReady: boolean; csrfToken: string; staticDemo: boolean; signal: AbortSignal },
+): WeatherFetchOptions {
+  return {
+    directKey: resolved.directKey || null,
+    gatewayReady: resolved.gatewayReady,
+    csrfToken: resolved.csrfToken,
+    staticDemo: resolved.staticDemo,
+    ...(base?.fetchImpl ? { fetchImpl: base.fetchImpl } : {}),
+    ...(base?.fetchDirectWeather ? { fetchDirectWeather: base.fetchDirectWeather } : {}),
+    ...(base?.now ? { now: base.now } : {}),
+    signal: resolved.signal,
+  };
+}
 
 /** Connected weather banner that fetches a city forecast once (30m cache) and aligns per viewed day.date locally. */
 export function WeatherBannerContainer({
-  doc, date, variant, weatherOptions = {}, onOpenRepair, showManualShortcut = false,
+  doc, date, variant, weatherOptions = {}, onOpenRepair, showManualShortcut = false, busy = false, preferredVisitIds,
 }: WeatherBannerContainerProps) {
-  const city = doc.request.city || '';
+  const city = (doc.request.city || '').trim();
   const timeZone = doc.core.trip.timeZone || 'Asia/Shanghai';
   const directKey = weatherOptions.directKey?.trim() || '';
   const gatewayReady = Boolean(weatherOptions.gatewayReady);
   const csrfToken = weatherOptions.csrfToken ?? '';
   const staticDemo = Boolean(weatherOptions.staticDemo);
   const offlineFlag = Boolean(weatherOptions.offline);
-  const needsFetch = Boolean(city) && !staticDemo && !offlineFlag && Boolean(directKey || gatewayReady);
+  const hasChannel = Boolean(directKey || gatewayReady);
+  const needsFetch = Boolean(city) && !staticDemo && !offlineFlag && hasChannel;
 
-  const [state, setState] = useState<{ date: string; view: WeatherDayView | null; loading: boolean }>(() => {
-    const initial = fetchCityWeatherSyncPlaceholder(staticDemo, offlineFlag, Boolean(directKey || gatewayReady));
-    return { date, view: initial, loading: !initial };
-  });
+  const scopeKey = `${city}\u0000${date}`;
+  const nonFetchView = useMemo(
+    () => nonFetchWeatherView({ staticDemo, offline: offlineFlag, hasChannel, hasCity: Boolean(city) }),
+    [staticDemo, offlineFlag, hasChannel, city],
+  );
+  const [state, setState] = useState<{ key: string; view: WeatherDayView | null; loading: boolean }>(() => ({
+    key: scopeKey, view: needsFetch ? null : nonFetchView, loading: needsFetch,
+  }));
 
   useEffect(() => {
     if (!needsFetch) {
-      setState({ date, view: offlineViewFor(staticDemo, offlineFlag), loading: false });
+      setState({ key: scopeKey, view: nonFetchView, loading: false });
       return;
     }
     const controller = new AbortController();
     let active = true;
-    setState(prev => ({ date, view: prev.date === date ? prev.view : null, loading: true }));
-    void fetchCityWeather(city, {
+    setState(prev => ({ key: scopeKey, view: prev.key === scopeKey ? prev.view : null, loading: true }));
+    void fetchCityWeather(city, buildContainerWeatherOptions(weatherOptions, {
       directKey: directKey || null, gatewayReady, csrfToken, staticDemo, signal: controller.signal,
-    }).then(result => {
-      if (active && !controller.signal.aborted) setState({ date, view: alignForecastToDate(result, date), loading: false });
+    })).then(result => {
+      if (active) setState({ key: scopeKey, view: alignForecastToDate(result, date), loading: false });
     }, () => {
-      if (active && !controller.signal.aborted) {
-        setState({ date, view: { kind: 'unavailable', code: 'WEATHER_QUERY_FAILED', reason: '天气查询未完成，未获取实测天气。' }, loading: false });
-      }
+      if (active) setState({ key: scopeKey, view: { kind: 'unavailable', code: 'WEATHER_QUERY_FAILED', reason: '天气查询未完成，未获取实测天气。' }, loading: false });
     });
     return () => { active = false; controller.abort(); };
-  }, [needsFetch, city, date, directKey, gatewayReady, csrfToken, staticDemo, offlineFlag]);
+    // weatherOptions object identity may change per render; individual fields below capture the effective inputs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [needsFetch, scopeKey, city, date, directKey, gatewayReady, csrfToken, staticDemo, offlineFlag, nonFetchView, weatherOptions.fetchImpl, weatherOptions.fetchDirectWeather, weatherOptions.now]);
 
-  const target = selectRainTargetForDay(doc, date);
+  // Never render a previous (city, date) scope's view, even during the render before useEffect cleanup runs.
+  const currentView = resolveScopeWeatherView(state, scopeKey, needsFetch ? null : nonFetchView);
+  const target = useMemo(() => selectRainTargetForDay(doc, date, preferredVisitIds), [doc, date, preferredVisitIds]);
   return (
     <WeatherBanner
-      view={state.view}
-      loading={state.loading}
+      view={currentView}
+      loading={resolveScopeLoading(state, scopeKey, needsFetch)}
       timeZone={timeZone}
       target={target}
       variant={variant}
       showManualShortcut={showManualShortcut}
+      busy={busy}
       onOpenRainRepair={onOpenRepair}
     />
   );
-}
-
-function offlineViewFor(staticDemo: boolean, offlineFlag: boolean): WeatherDayView {
-  if (staticDemo) return { kind: 'offline', code: 'STATIC_DEMO', reason: '静态示例模式不请求在线天气，可手动体验下雨改程。' };
-  if (offlineFlag) return { kind: 'offline', code: 'OFFLINE', reason: '当前离线，未请求在线天气。' };
-  return { kind: 'offline', code: 'NO_MAP_CHANNEL', reason: '未配置高德地图 Key，且本机网关未启用在线地图。' };
-}
-
-function fetchCityWeatherSyncPlaceholder(staticDemo: boolean, offlineFlag: boolean, hasChannel: boolean): WeatherDayView | null {
-  if (!hasChannel || staticDemo || offlineFlag) return offlineViewFor(staticDemo, offlineFlag);
-  return null;
 }

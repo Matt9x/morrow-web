@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WeatherSummary } from '@morrow/amap';
 import {
-  alignForecastToDate, clearWeatherCache, fetchCityWeather, forecastRainExpected, WEATHER_CACHE_TTL_MS,
+  alignForecastToDate, clearWeatherCache, fetchCityWeather, forecastRainExpected, WEATHER_CACHE_MAX_ENTRIES, WEATHER_CACHE_TTL_MS,
 } from './weather';
 
 const summaryFixture: WeatherSummary = {
@@ -167,6 +167,36 @@ describe('weather client: 30-minute cache and 4-day exact date alignment', () =>
     expect(r1.status).toBe('ok');
     expect(r2.status).toBe('ok');
     expect(directSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses key-free cache keys separated by gateway-fallback mode and enforces bounded LRU capacity', async () => {
+    const spyA = vi.fn(async () => summaryFixture);
+    // Same city and same channel mode but different key string -> cache key contains no raw key fragment (hits same entry).
+    await fetchCityWeather('杭州', { directKey: 'secret-key-111111', fetchDirectWeather: spyA });
+    await fetchCityWeather('杭州', { directKey: 'another-key-999999', fetchDirectWeather: spyA });
+    expect(spyA).toHaveBeenCalledTimes(1);
+
+    // Enabling gateway fallback changes cache mode -> fetches under distinct cache entry rather than colliding.
+    await fetchCityWeather('杭州', { directKey: 'secret-key-111111', gatewayReady: true, fetchDirectWeather: spyA });
+    expect(spyA).toHaveBeenCalledTimes(2);
+
+    // Bounded LRU: exceeding capacity evicts the least recently used city.
+    clearWeatherCache();
+    const citySpy = vi.fn(async () => summaryFixture);
+    for (let i = 0; i < WEATHER_CACHE_MAX_ENTRIES; i++) {
+      await fetchCityWeather(`城市${i}`, { directKey: 'k-lru', fetchDirectWeather: citySpy });
+    }
+    expect(citySpy).toHaveBeenCalledTimes(WEATHER_CACHE_MAX_ENTRIES);
+    // Touch first city (recency refresh), then add one extra city to overflow by 1.
+    await fetchCityWeather('城市0', { directKey: 'k-lru', fetchDirectWeather: citySpy });
+    expect(citySpy).toHaveBeenCalledTimes(WEATHER_CACHE_MAX_ENTRIES); // hit
+    await fetchCityWeather('溢出城市', { directKey: 'k-lru', fetchDirectWeather: citySpy });
+    expect(citySpy).toHaveBeenCalledTimes(WEATHER_CACHE_MAX_ENTRIES + 1);
+    // Most recently touched '城市0' stays cached; second-oldest '城市1' was evicted -> refetches.
+    await fetchCityWeather('城市0', { directKey: 'k-lru', fetchDirectWeather: citySpy });
+    expect(citySpy).toHaveBeenCalledTimes(WEATHER_CACHE_MAX_ENTRIES + 1);
+    await fetchCityWeather('城市1', { directKey: 'k-lru', fetchDirectWeather: citySpy });
+    expect(citySpy).toHaveBeenCalledTimes(WEATHER_CACHE_MAX_ENTRIES + 2);
   });
 
   it('aligns strictly by day.date: rain only on matching rainy day despite summary.rainExpected=true', () => {

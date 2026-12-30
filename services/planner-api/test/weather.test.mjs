@@ -46,6 +46,7 @@ test('GET /api/weather returns HTTP 200 { available: false, reason } when live d
   const dCookie = await login(disabledApp);
   const dRes = await getWeather(disabledApp, dCookie, '杭州');
   assert.equal(dRes.statusCode, 200);
+  assert.equal(dRes.headers['cache-control'], 'no-store');
   assert.equal(dRes.json().available, false);
   assert.equal(typeof dRes.json().reason, 'string');
   assert.equal(calls, 0);
@@ -84,6 +85,7 @@ test('GET /api/weather serves weather, honors 30-minute session cache, cache exp
 
   const first = await getWeather(app, cookie, '杭州');
   assert.equal(first.statusCode, 200);
+  assert.equal(first.headers['cache-control'], 'no-store');
   assert.equal(first.json().available, true);
   assert.equal(first.json().weather.city, '杭州');
   assert.equal(calls, 1);

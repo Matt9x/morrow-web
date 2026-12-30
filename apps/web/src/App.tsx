@@ -241,7 +241,7 @@ export default function App() {
       pulse={pulse} activeStop={activeStop} validation={validation} busy={busy} routeBusy={routeBusy} tempUnlocks={tempUnlocks}
       setBookingId={setBookingId} setShowEdit={setShowEdit} setEditTitle={setEditTitle} setProtection={setProtection} edit={edit}
       setFocusedStop={setFocusedStop} view={view} flashShift={flashShift} canSearch={canSearch} searchPlaces={searchPlaces}
-      weatherBanner={currentDay ? <WeatherBannerContainer doc={doc} date={dayDate} variant="workbench" weatherOptions={weatherChannelOptions} onOpenRepair={openRepairWithPreset} /> : null}
+      weatherBanner={currentDay ? <WeatherBannerContainer doc={doc} date={dayDate} variant="workbench" weatherOptions={weatherChannelOptions} onOpenRepair={openRepairWithPreset} busy={busy || routeBusy} /> : null}
       searchText={searchText} setSearchText={setSearchText} searching={searching} places={places} addPlace={addPlace}
       addPlaceToPool={addPlaceToPool} chooseAnchor={chooseAnchor} manualPlace={manualPlace} setManualPlace={setManualPlace}
       addManualPlace={addManualPlace} manualPoolCandidate={manualPoolCandidate} viewerActorId={viewerActorId} />

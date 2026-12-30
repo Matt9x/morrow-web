@@ -163,7 +163,10 @@ test('M2 WeatherBanner: offline manual rain repair in TodayView and browser-dire
   const todayBanner = page.locator('.today-view .weather-banner');
   await expect(todayBanner).toBeVisible();
   await expect(todayBanner).toHaveAttribute('data-weather-kind', 'offline');
-  await todayBanner.getByRole('button', { name: '现场变天 / 下雨了 → 快速换室内' }).click();
+  // Single manual rain entry on TodayView: banner stays compact without a duplicate rain button; emergency bar is the one entry.
+  await expect(todayBanner.getByRole('button')).toHaveCount(0);
+  await expect(page.locator('.today-emergency').getByRole('button')).toHaveCount(2);
+  await page.locator('.today-emergency').getByRole('button', { name: '现场下雨换室内' }).click();
   const repairDialog = page.getByRole('dialog', { name: '临时变化，尽量少改' });
   await expect(repairDialog).toBeVisible();
   await expect(repairDialog.getByLabel('发生了什么')).toHaveValue('rain');

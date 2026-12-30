@@ -4,7 +4,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { isLocked } from '@morrow/web-core';
 import { applyChanges, createSampleTrip } from '@morrow/web-core';
-import { WeatherBanner, WeatherBannerContainer, rainRepairRequestFor, selectRainTargetForDay, type DayRainTarget } from './WeatherBanner';
+import {
+  buildContainerWeatherOptions, nonFetchWeatherView, resolveScopeLoading, resolveScopeWeatherView,
+  WeatherBanner, WeatherBannerContainer, rainRepairRequestFor, selectRainTargetForDay, type DayRainTarget,
+} from './WeatherBanner';
+import { resolveInitialRepairSelection } from '../family-repair/assess';
+import TodayView from './TodayView';
 import type { WeatherDayView } from '../providers/weather';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -45,7 +50,7 @@ describe('M2-2 WeatherBanner: four required rendering branches', () => {
     expect(html).toContain('当日仍有 2 个未锁定户外站点');
     expect(html).toContain('湖滨步行街');
     expect(html).toContain('一键室内改程');
-    expect(html).toContain('预选首个未锁定户外站');
+    expect(html).toContain('预选可调整的未锁定户外站');
   });
 
   it('fair branch renders compact weather & temperature summary with provenance and no rain-repair CTA', () => {
@@ -185,4 +190,101 @@ describe('M2-2 rain repair target selection and container offline safety', () =>
     expect(css).toContain('@media (prefers-reduced-motion: reduce)');
     expect(css).toContain('min-height: 44px');
   });
+
+  it('Medium 1: excludes mustVisit flag and request.mustVisit outdoor stops and agrees with Repair resolver target', () => {
+    const doc = createSampleTrip('杭州', 1); // Day 1: 湖滨步行街 (v0), 西湖文化广场 (v1), both outdoor
+    const day = doc.core.days[0]!;
+    const v0 = day.visitIds[0]!;
+    const v1 = day.visitIds[1]!;
+
+    const mustVisitDoc = structuredClone(doc);
+    mustVisitDoc.visitDetails[v0]!.mustVisit = true;
+    const sel = selectRainTargetForDay(mustVisitDoc, day.date);
+    expect(sel.outdoorCount).toBe(1);
+    expect(sel.firstOutdoorVisitId).toBe(v1); // skips mustVisit v0, picks adjustable outdoor v1 directly
+    expect(rainRepairRequestFor(sel).visitId).toBe(v1);
+    expect(resolveInitialRepairSelection(mustVisitDoc, { initialVisitId: rainRepairRequestFor(sel).visitId, initialOccasion: 'rain' }).targetId).toBe(v1);
+
+    // request.mustVisit names also excluded for both outdoor preselection and manual fallback.
+    const reqMustDoc = structuredClone(mustVisitDoc);
+    reqMustDoc.request.mustVisit.push('西湖文化广场');
+    const sel2 = selectRainTargetForDay(reqMustDoc, day.date);
+    expect(sel2.outdoorCount).toBe(0);
+    expect(sel2.firstOutdoorVisitId).toBeUndefined();
+    expect(sel2.fallbackVisitId).toBeUndefined(); // both day stops are now mustVisit-protected; never preselect one
+    expect(rainRepairRequestFor(sel2).visitId).toBeUndefined();
+  });
+
+  it('Medium 3: non-past preferredVisitIds ranks current/next outdoor ahead of past outdoor and matches TodayView order', () => {
+    const doc = createSampleTrip('杭州', 1);
+    const [v0, v1] = doc.core.days[0]!.visitIds;
+    const withOrder = selectRainTargetForDay(doc, doc.core.days[0]!.date, [v1!, v0!]);
+    expect(withOrder.firstOutdoorVisitId).toBe(v1);
+    expect(rainRepairRequestFor(withOrder).visitId).toBe(v1);
+
+    // TodayView in offline mode keeps a single manual rain entry (emergency bar), without a duplicate WeatherBanner button.
+    const html = renderToStaticMarkup(
+      <TodayView doc={doc} now="2026-12-31T04:00:00.000Z" onSetProtection={noop} onOpenRepair={noop} onOpenBooking={noop} onExit={noop} />,
+    );
+    expect(html).not.toContain('现场变天 / 下雨了');
+    expect((html.match(/现场下雨换室内/g) ?? []).length).toBe(1);
+    const bannerHtml = /<section class="weather-banner[^"]*" data-weather-kind="offline"[\s\S]*?<\/section>/.exec(html)?.[0] ?? '';
+    expect(bannerHtml).not.toContain('<button');
+    expect(html).toContain('现场下雨换室内');
+  });
+
+  it('Medium 2: scope key prevents cross-city same-date stale weather and empty city reports INVALID_CITY not NO_MAP_CHANNEL', () => {
+    const staleState = { key: `杭州\u0000${dayStr()}`, view: rainView, loading: false };
+    const shanghaiScope = `上海\u0000${dayStr()}`;
+    expect(resolveScopeWeatherView(staleState, shanghaiScope, null)).toBeNull();
+    expect(resolveScopeLoading(staleState, shanghaiScope, true)).toBe(true);
+    expect(resolveScopeWeatherView(staleState, staleState.key, null)).toBe(rainView);
+
+    const nf = nonFetchWeatherView({ staticDemo: false, offline: false, hasChannel: true, hasCity: false });
+    expect(nf).toMatchObject({ kind: 'unavailable', code: 'INVALID_CITY' });
+    const nfHtml = renderToStaticMarkup(
+      <WeatherBanner view={nf} timeZone="Asia/Shanghai" target={target} variant="today" onOpenRainRepair={noop} />,
+    );
+    expect(nfHtml).toContain('data-weather-kind="unavailable"');
+    expect(nfHtml).toContain('缺少城市名称');
+    expect(nfHtml).not.toContain('未配置高德地图 Key');
+
+    const doc = createSampleTrip('杭州', 1);
+    doc.request.city = '   ';
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const html = renderToStaticMarkup(
+      <WeatherBannerContainer doc={doc} date={doc.core.days[0]!.date} variant="today" weatherOptions={{ directKey: 'configured-key' }} onOpenRepair={noop} />,
+    );
+    expect(html).toContain('data-weather-kind="unavailable"');
+    expect(html).toContain('缺少城市名称');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('Low 1: busy disables rain and manual buttons and buildContainerWeatherOptions forwards injected deps', () => {
+    const rainBusy = renderToStaticMarkup(
+      <WeatherBanner view={rainView} timeZone="Asia/Shanghai" target={target} variant="today" busy onOpenRainRepair={noop} />,
+    );
+    expect(rainBusy).toContain('disabled=""');
+
+    const manualBusy = renderToStaticMarkup(
+      <WeatherBanner view={{ kind: 'offline', code: 'OFFLINE', reason: '离线' }} timeZone="Asia/Shanghai" target={target} variant="today" showManualShortcut busy onOpenRainRepair={noop} />,
+    );
+    expect(manualBusy).toContain('disabled=""');
+
+    const fetchImpl = vi.fn() as unknown as typeof fetch;
+    const fetchDirectWeather = vi.fn();
+    const now = () => 123;
+    const built = buildContainerWeatherOptions({ fetchImpl, fetchDirectWeather, now }, {
+      directKey: 'k', gatewayReady: true, csrfToken: 'c', staticDemo: false, signal: AbortSignal.timeout(1000),
+    });
+    expect(built.fetchImpl).toBe(fetchImpl);
+    expect(built.fetchDirectWeather).toBe(fetchDirectWeather);
+    expect(built.now).toBe(now);
+    expect(built.csrfToken).toBe('c');
+  });
+
+  function dayStr() {
+    return '2027-01-01';
+  }
 });

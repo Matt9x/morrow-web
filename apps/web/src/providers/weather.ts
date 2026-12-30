@@ -2,6 +2,7 @@ import type { WeatherForecast, WeatherSummary } from '@morrow/amap';
 import { fetchWeather } from './amap/index';
 
 export const WEATHER_CACHE_TTL_MS = 30 * 60 * 1000;
+export const WEATHER_CACHE_MAX_ENTRIES = 50;
 const RAIN_WORDS = /雨|雪|雷|冰雹/;
 
 export type WeatherChannel = 'direct' | 'gateway';
@@ -173,11 +174,17 @@ export function fetchCityWeather(cityInput: string, options: WeatherFetchOptions
   if (!city || city.length > 100) return Promise.resolve({ status: 'unavailable', code: 'INVALID_CITY', reason: '缺少有效的城市名称，未查询天气。' });
 
   const directKey = options.directKey?.trim() || '';
-  const channelKey = directKey ? `direct:${directKey.slice(-6)}:${city}` : options.gatewayReady ? `gateway:${city}` : '';
+  // Cache keys carry only channel kind + whether gateway fallback is enabled (never raw key fragments).
+  const channelKey = directKey ? `direct:${options.gatewayReady ? 'with-gw' : 'no-gw'}:${city}` : options.gatewayReady ? `gateway:${city}` : '';
   const nowMs = options.now?.() ?? Date.now();
   if (channelKey) {
     const cached = cityWeatherCache.get(channelKey);
-    if (cached && cached.expiresAt > nowMs) return cached.value;
+    if (cached && cached.expiresAt > nowMs) {
+      // LRU touch: refresh recency order on hit.
+      cityWeatherCache.delete(channelKey);
+      cityWeatherCache.set(channelKey, cached);
+      return cached.value;
+    }
     cityWeatherCache.delete(channelKey);
   }
 
@@ -193,6 +200,13 @@ export function fetchCityWeather(cityInput: string, options: WeatherFetchOptions
     if (channelKey && cityWeatherCache.get(channelKey)?.value === tracked) cityWeatherCache.delete(channelKey);
     throw error;
   });
-  if (channelKey) cityWeatherCache.set(channelKey, { expiresAt: nowMs + WEATHER_CACHE_TTL_MS, value: tracked });
+  if (channelKey) {
+    cityWeatherCache.set(channelKey, { expiresAt: nowMs + WEATHER_CACHE_TTL_MS, value: tracked });
+    while (cityWeatherCache.size > WEATHER_CACHE_MAX_ENTRIES) {
+      const oldestKey = cityWeatherCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      cityWeatherCache.delete(oldestKey);
+    }
+  }
   return tracked;
 }
