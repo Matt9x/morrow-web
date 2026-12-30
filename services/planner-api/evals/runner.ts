@@ -2,7 +2,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createTripDocument, type PlaceCandidate, type TripDocument } from '@morrow/web-core';
 import { runAgnesPlanner } from '../src/planner.ts';
-import type { ConversationMessage, PlannerInput } from '../src/planner-engine.ts';
+import type { ConversationMessage, PlannerInput } from '@morrow/planner-engine';
 import { buildRepairDocument, cityTableBrief, createFrozenSandbox, repairFamilyBrief, replacementFactsBrief } from './sandbox.ts';
 import { scoreRun, type CaseScore, type RunSnapshot } from './scorer.ts';
 

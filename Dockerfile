@@ -7,6 +7,7 @@ COPY packages/protocol ./packages/protocol
 COPY packages/amap ./packages/amap
 COPY packages/web-core ./packages/web-core
 COPY packages/web-store ./packages/web-store
+COPY packages/planner-engine ./packages/planner-engine
 COPY services/planner-api ./services/planner-api
 COPY apps/web ./apps/web
 RUN pnpm install --frozen-lockfile --ignore-scripts && pnpm web:build

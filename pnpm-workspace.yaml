@@ -4,6 +4,7 @@ packages:
   - packages/protocol
   - packages/web-core
   - packages/web-store
+  - packages/planner-engine
   - services/planner-api
   - apps/web
 minimumReleaseAgeExclude:

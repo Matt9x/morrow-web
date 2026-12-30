@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { StoredOperation } from '@morrow/domain';
 import type { PlaceCandidate, RouteFact, TripDocument } from '@morrow/web-core';
-import type { ConversationMessage } from './planner-engine.ts';
+import type { ConversationMessage } from '@morrow/planner-engine';
 
 export type StoredSession = {
   id: string; csrf: string; ownerScope: string; actorId: string; createdAt: number; expiresAt: number;

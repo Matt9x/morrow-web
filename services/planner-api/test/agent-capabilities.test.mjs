@@ -5,7 +5,7 @@ import {
 } from '@morrow/web-core';
 import { runAgnesPlanner } from '../src/planner.ts';
 import { factKey } from '../src/route-query.ts';
-import { plannerProjection, prewarmDocumentFacts, repairContext } from '../src/planner-engine.ts';
+import { plannerProjection, prewarmDocumentFacts, repairContext } from '@morrow/planner-engine';
 
 const date = '2030-05-20';
 const clock = value => `${date}T${value}:00+08:00`;
