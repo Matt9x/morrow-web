@@ -7,7 +7,7 @@ import {
 import { publicTripDocument, TripDocumentSchema, type PlaceCandidate, type TripDocument } from '@morrow/web-core';
 import { prewarmDocumentFacts } from '@morrow/planner-engine';
 import { departureTimeSchema, factKey, queryKey, transitDeparture } from '../route-query.ts';
-import { placeTtlMs, routeTtlMs, SESSION_COOKIE, type ApiConfig, type Dependencies } from '../config.ts';
+import { placeTtlMs, routeTtlMs, weatherTtlMs, SESSION_COOKIE, type ApiConfig, type Dependencies } from '../config.ts';
 import { boundedSet, digest, errorReply, parseCookies, disconnectSignal, withTimeout, type Session } from '../security.ts';
 import { errorCodeOf, logError, redactSecrets } from '../errors.ts';
 
@@ -121,7 +121,7 @@ type MapProxyRoutesOptions = {
 
 export function registerMapProxyRoutes(app: ReturnType<typeof Fastify>, opts: MapProxyRoutesOptions): void {
   const { cfg, live, mapConfigured, secrets, now, authorize, loadSessionById, persistSession, withMapSlot } = opts;
-  const { mapFetch, placesTransport, estimateRouteCall } = opts.mapTransports;
+  const { mapFetch, placesTransport, estimateRouteCall, weatherTransport } = opts.mapTransports;
 
   async function cachedMapCall<T>(session: Session, cacheKey: string, ttlMs: number, signal: AbortSignal, fn: (callSignal: AbortSignal) => Promise<T>): Promise<T> {
     const cached = session.cache.get(cacheKey);
@@ -147,6 +147,39 @@ export function registerMapProxyRoutes(app: ReturnType<typeof Fastify>, opts: Ma
     } catch (error) {
       req.log.warn({ err: logError(error, secrets) }, 'place search failed');
       return mapErrorResponse(reply, error);
+    }
+  });
+
+  // Read-only GET weather lookup: session cookie auth, shared QPS pacing + withMapSlot cap, 30-minute session cache.
+  app.get('/api/weather', async (req: any, reply: any) => {
+    reply.header('cache-control', 'no-store');
+    const auth = authorize(req, reply, false); if (!auth) return;
+    const rawCity = (req.query as { city?: unknown } | undefined)?.city;
+    const city = typeof rawCity === 'string' ? rawCity.trim() : '';
+    if (!city || city.length > 100) return errorReply(reply, 400, 'INVALID_WEATHER_CITY', 'Provide a city name between 1 and 100 characters.');
+    if (!live || !mapConfigured || !cfg.amapWebKey) {
+      return {
+        available: false,
+        code: !live ? 'LIVE_DISABLED' : 'AMAP_KEY_MISSING',
+        reason: !live ? '本机网关未启用在线地图调用（需开启 LIVE_ENABLED 并确认额度）。' : '本机网关未配置高德 Web 服务 Key（AMAP_WEB_KEY）。',
+      };
+    }
+    try {
+      const cacheKey = `weather\u0000${city}`;
+      const weather = await cachedMapCall(auth.session, cacheKey, weatherTtlMs, disconnectSignal(req, reply),
+        signal => weatherTransport(city, signal));
+      return { available: true, weather };
+    } catch (error) {
+      req.log.warn({ err: logError(error, secrets) }, 'weather query failed');
+      const code = errorCodeOf(error);
+      const reason = code === 'MAP_SESSION_LIMIT'
+        ? '本会话地图查询次数已达上限，天气未刷新。'
+        : code === 'MAP_RATE_LIMIT' || code === 'MAP_RATE_LIMITED'
+          ? '天气查询触发频率限制，请稍后再试或现场手动改程。'
+          : code === 'INVALID_INPUT'
+            ? '未能识别该城市的高德行政区代码，未获取天气。'
+            : '天气服务暂不可用，未获取到实测天气。';
+      return { available: false, code: typeof code === 'string' && code ? code : 'WEATHER_UNAVAILABLE', reason };
     }
   });
 

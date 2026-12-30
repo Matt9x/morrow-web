@@ -7,6 +7,7 @@ export const SESSION_COOKIE = 'morrow_session';
 export const sessionTtlMs = 12 * 60 * 60 * 1000;
 export const placeTtlMs = 24 * 60 * 60 * 1000;
 export const routeTtlMs = 30 * 60 * 1000;
+export const weatherTtlMs = 30 * 60 * 1000;
 export const maxBodyBytes = 512 * 1024;
 
 export type ApiConfig = {

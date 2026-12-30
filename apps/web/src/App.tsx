@@ -36,6 +36,7 @@ import { ConstraintsDialog } from './workbench/ConstraintsDialog';
 import { ItineraryPane } from './workbench/ItineraryPane';
 import { TopBar } from './workbench/TopBar';
 import { MobileNav } from './workbench/MobileNav';
+import { WeatherBannerContainer } from './on-trip/WeatherBanner';
 import { DayNav, MapRoutePane, TripIntro, WorkspaceFooter } from './workbench/WorkbenchSections';
 import { staticDemo, type Pane, type ReviewFocus } from './workbench/shared';
 import type { Occasion } from './family-repair/assess';
@@ -129,6 +130,8 @@ export default function App() {
   const directModel = hasModel(connections) && !useGateway;
   const canSearch = directMap || gatewayMap;
   const mapAvailable = Boolean(clientConfig?.amapJsKey && gatewayMap && !directMap && !directModel);
+  const weatherChannelOptions = useMemo(() => ({ directKey: directMap ? connections.amapKey : null, gatewayReady: gatewayMap, csrfToken, staticDemo }), [directMap, connections.amapKey, gatewayMap, csrfToken]);
+  const openRepairWithPreset = useCallback((req: { visitId?: string; occasion: Occasion; dayId?: string }) => { setRepairPreset({ visitId: req.visitId, occasion: req.occasion, dayId: req.dayId }); setFamilyPane('repair'); }, []);
   const modeLabel = directModel && directMap ? '已配置连接' : directModel ? '模型已配置' : directMap ? '高德已配置'
     : gatewayModel || gatewayMap ? '本机网关' : '本地演示';
   const liveIsland = view === 'island' && !!doc && islandCity(doc.request.city) !== null;
@@ -219,7 +222,7 @@ export default function App() {
     {!doc ? <FirstRun view={view} onReplay={() => void openRepairExample('replay')} onCreate={() => setCreateTab('blank')} onPasteTrip={() => setCreateTab('paste')} onDiscover={() => setFamilyPane('discovery')} onRepairSample={() => void openRepairExample()} onSample={loadSample} onImport={() => fileRef.current?.click()} /> : <>
       <MobileNav mobilePane={mobilePane} onTripOpen={onTripOpen} onToggleOnTrip={() => setOnTripOpen(v => !v)} onSelectPane={pane => { setOnTripOpen(false); selectMobilePane(pane); }} />
       {onTripOpen
-        ? <Suspense fallback={<p role="status" className="page-width">正在打开随行视图…</p>}><TodayView key={doc.id} doc={doc} onSetProtection={setProtection} onOpenBooking={setBookingId} onExit={() => setOnTripOpen(false)} busy={busy || routeBusy} onOpenRepair={({ visitId, occasion, dayId: presetDayId }) => { setRepairPreset({ visitId, occasion, dayId: presetDayId }); setFamilyPane('repair'); }} /></Suspense>
+        ? <Suspense fallback={<p role="status" className="page-width">正在打开随行视图…</p>}><TodayView key={doc.id} doc={doc} onSetProtection={setProtection} onOpenBooking={setBookingId} onExit={() => setOnTripOpen(false)} busy={busy || routeBusy} weatherOptions={weatherChannelOptions} onOpenRepair={openRepairWithPreset} /></Suspense>
         : <div className={'trip-workspace page-width' + (liveIsland ? ' with-world' : '')}>
     <TripIntro doc={doc} dayIndex={dayIndex} view={view} chooseDay={chooseDay} showSide={showSide} setFamilyPane={setFamilyPane}
       busy={busy} isSynthetic={isSynthetic} validation={validation} protectedVisits={protectedVisits} unverifiedVisitCount={unverifiedVisitCount}
@@ -238,6 +241,7 @@ export default function App() {
       pulse={pulse} activeStop={activeStop} validation={validation} busy={busy} routeBusy={routeBusy} tempUnlocks={tempUnlocks}
       setBookingId={setBookingId} setShowEdit={setShowEdit} setEditTitle={setEditTitle} setProtection={setProtection} edit={edit}
       setFocusedStop={setFocusedStop} view={view} flashShift={flashShift} canSearch={canSearch} searchPlaces={searchPlaces}
+      weatherBanner={currentDay ? <WeatherBannerContainer doc={doc} date={dayDate} variant="workbench" weatherOptions={weatherChannelOptions} onOpenRepair={openRepairWithPreset} busy={busy || routeBusy} /> : null}
       searchText={searchText} setSearchText={setSearchText} searching={searching} places={places} addPlace={addPlace}
       addPlaceToPool={addPlaceToPool} chooseAnchor={chooseAnchor} manualPlace={manualPlace} setManualPlace={setManualPlace}
       addManualPlace={addManualPlace} manualPoolCandidate={manualPoolCandidate} viewerActorId={viewerActorId} />

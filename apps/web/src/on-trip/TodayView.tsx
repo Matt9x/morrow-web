@@ -5,6 +5,8 @@ import type { ProtectionReason, SetStopProtectionCommand, TripDocument } from '@
 import { Button } from '@/components/ui/button';
 import { canRepairTargetForOccasion, type Occasion } from '../family-repair/assess';
 import { buildBookingLinks } from '../booking/links';
+import type { WeatherFetchOptions } from '../providers/weather';
+import { rainRepairRequestFor, selectRainTargetForDay, WeatherBannerContainer } from './WeatherBanner';
 import { ON_TRIP_STATUS_LABELS, computeOnTripTimeline, sortedTripDays, summarizeFocusCountdown, type OnTripTimeline } from './timeline';
 import './on-trip.css';
 
@@ -27,6 +29,8 @@ export type TodayViewProps = {
   /** Switch back to the main workbench. */
   onExit: () => void;
   busy?: boolean;
+  /** Weather channel options (direct key / gateway readiness / staticDemo); omitted renders offline manual mode with zero requests. */
+  weatherOptions?: Omit<WeatherFetchOptions, 'signal'>;
 };
 
 export type PreviewSelection = { dayId: string; time: string | null };
@@ -133,7 +137,7 @@ export function selectEmergencyRepairTarget(doc: TripDocument, timeline: OnTripT
   return undefined;
 }
 
-export function TodayView({ doc, now, initialPreviewTime = null, initialPreviewDayId, onSetProtection, onOpenRepair, onOpenBooking, onExit, busy = false }: TodayViewProps) {
+export function TodayView({ doc, now, initialPreviewTime = null, initialPreviewDayId, onSetProtection, onOpenRepair, onOpenBooking, onExit, busy = false, weatherOptions }: TodayViewProps) {
   const [tick, setTick] = useState(() => Date.now());
   useEffect(() => {
     if (now !== undefined) return;
@@ -178,8 +182,19 @@ export function TodayView({ doc, now, initialPreviewTime = null, initialPreviewD
     if (result.notice) setNotice(result.notice);
   };
 
+  // Shared priority order (current/next and other non-past stops first) keeps WeatherBanner rain CTA and the emergency rain button aligned.
+  const nonPastPriorityIds = useMemo(() => {
+    const ordered = [
+      timeline.focus?.id, timeline.next?.id,
+      ...timeline.stops.filter(s => s.status === 'active' || s.status === 'next' || s.status === 'upcoming').map(s => s.id),
+    ].filter((id): id is string => Boolean(id));
+    return [...new Set(ordered)];
+  }, [timeline]);
+
   const handleEmergency = (occasion: Occasion) => {
-    const request = emergencyRepairRequestFor(doc, timeline, occasion);
+    const request = occasion === 'rain' && timeline.day
+      ? rainRepairRequestFor(selectRainTargetForDay(doc, timeline.day.date, nonPastPriorityIds))
+      : emergencyRepairRequestFor(doc, timeline, occasion);
     setNotice(request.visitId ? '' : '当前没有可自动调整的未锁定站点，已为你打开改程面板（不会改动锁定项）。');
     onOpenRepair(request);
   };
@@ -202,6 +217,8 @@ export function TodayView({ doc, now, initialPreviewTime = null, initialPreviewD
         <X aria-hidden="true" />退出随行
       </Button>
     </header>
+
+    {timeline.day && <WeatherBannerContainer doc={doc} date={timeline.day.date} variant="today" weatherOptions={weatherOptions} onOpenRepair={onOpenRepair} preferredVisitIds={nonPastPriorityIds} busy={busy} />}
 
     <section className="today-emergency" aria-label="应急改程快捷条">
       <div className="today-emergency-copy">

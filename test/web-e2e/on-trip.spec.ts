@@ -142,3 +142,82 @@ test('preview date selector alone switches day without countdowns, and agent han
   await expect(page.locator('.trip-workspace')).toBeVisible();
   await expect(page.locator('#trip-assistant')).toBeVisible();
 });
+
+test('M2 WeatherBanner: offline manual rain repair in TodayView and browser-direct rain forecast into Repair preselection', async ({ page }) => {
+  const externalRequests: string[] = [];
+  page.on('request', req => {
+    const u = req.url();
+    if (!u.startsWith('http://127.0.0.1:') && !u.startsWith('data:')) externalRequests.push(u);
+  });
+
+  // 1. Offline / no-key: banner mounts on workbench day header and TodayView with zero external requests; manual shortcut opens rain Repair.
+  await page.goto('/');
+  await page.getByRole('button', { name: /查看合成示例/ }).click();
+  await expect(page.locator('.trip-workspace')).toBeVisible();
+  const wbBanner = page.locator('.itinerary-pane .weather-banner');
+  await expect(wbBanner).toBeVisible();
+  await expect(wbBanner).toHaveAttribute('data-weather-kind', 'offline');
+  await expect(wbBanner).toContainText('未获取实测天气');
+
+  await page.getByRole('button', { name: '进入随行视图' }).click();
+  const todayBanner = page.locator('.today-view .weather-banner');
+  await expect(todayBanner).toBeVisible();
+  await expect(todayBanner).toHaveAttribute('data-weather-kind', 'offline');
+  // Single manual rain entry on TodayView: banner stays compact without a duplicate rain button; emergency bar is the one entry.
+  await expect(todayBanner.getByRole('button')).toHaveCount(0);
+  await expect(page.locator('.today-emergency').getByRole('button')).toHaveCount(2);
+  await page.locator('.today-emergency').getByRole('button', { name: '现场下雨换室内' }).click();
+  const repairDialog = page.getByRole('dialog', { name: '临时变化，尽量少改' });
+  await expect(repairDialog).toBeVisible();
+  await expect(repairDialog.getByLabel('发生了什么')).toHaveValue('rain');
+  await repairDialog.getByRole('button', { name: '关闭', exact: true }).click();
+  await expect(repairDialog).toBeHidden();
+  await expect(page.locator('.today-view')).toBeVisible();
+  expect(externalRequests).toEqual([]);
+
+  // 2. Browser-direct rain forecast intercepted at restapi.amap.com (zero real network): rain banner -> 一键室内改程.
+  const dayDates = await page.evaluate(() => new Promise<string[]>((resolve, reject) => {
+    const req = indexedDB.open('morrow-web-v1');
+    req.onsuccess = () => {
+      const db = req.result;
+      const all = db.transaction('trips').objectStore('trips').getAll();
+      all.onsuccess = () => { resolve(all.result[0].core.days.map((d: { date: string }) => d.date)); db.close(); };
+      all.onerror = () => reject(all.error);
+    };
+    req.onerror = () => reject(req.error);
+  }));
+  const startDate = dayDates[0]!;
+  const day2Date = dayDates[1] ?? startDate;
+  const weatherJson = (city: string) => ({
+    status: '1', info: 'OK', infocode: '10000',
+    forecasts: [{
+      city, adcode: '330100', reporttime: '预报08:00',
+      casts: [
+        { date: startDate, dayweather: '小雨', nightweather: '阴', daytemp: '14', nighttemp: '8', daywind: '东风', nightwind: '东风', daypower: '3', nightpower: '2' },
+        { date: day2Date, dayweather: '晴', nightweather: '晴', daytemp: '18', nighttemp: '10', daywind: '南风', nightwind: '南风', daypower: '2', nightpower: '2' },
+      ],
+    }],
+  });
+  const liveJson = { status: '1', info: 'OK', infocode: '10000', lives: [{ city: '杭州', weather: '阴', temperature: '12', winddirection: '东', windpower: '3', humidity: '80%', reporttime: '08:00' }] };
+  await page.route('https://restapi.amap.com/**', async route => {
+    const url = route.request().url();
+    if (url.includes('/v3/config/district')) return route.fulfill({ json: { status: '1', districts: [{ adcode: '330100', name: '杭州市' }] } });
+    if (url.includes('extensions=all')) return route.fulfill({ json: weatherJson('杭州市') });
+    if (url.includes('weatherInfo')) return route.fulfill({ json: liveJson });
+    return route.fulfill({ json: { status: '1', pois: [] } });
+  });
+  await page.evaluate(() => {
+    localStorage.setItem('morrow.connections.v1', JSON.stringify({ amapKey: 'e2e-browser-direct-key', baseURL: '', model: '', apiKey: '' }));
+  });
+  await page.reload();
+  await expect(page.locator('.itinerary-pane .weather-banner')).toHaveAttribute('data-weather-kind', 'rain', { timeout: 10000 });
+  await expect(page.locator('.itinerary-pane .weather-banner')).toContainText('浏览器直连');
+  await expect(page.locator('.itinerary-pane .weather-banner')).toContainText('未锁定户外站点');
+
+  await page.locator('.itinerary-pane .weather-banner').getByRole('button', { name: '一键室内改程' }).click();
+  await expect(repairDialog).toBeVisible();
+  await expect(repairDialog.getByLabel('发生了什么')).toHaveValue('rain');
+  const selectedLabel = await repairDialog.getByLabel('哪一项附近需要调整').locator('option:checked').innerText();
+  expect(selectedLabel).toContain('湖滨步行街');
+  await repairDialog.getByRole('button', { name: '关闭', exact: true }).click();
+});
