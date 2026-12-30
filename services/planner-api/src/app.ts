@@ -34,7 +34,7 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
   const live = allLiveConfigured(cfg);
 
   const security = createSessionSecurity({ app, cfg, storage, now, secrets });
-  const mapTransports = createMapTransports({ app, cfg, config, deps, now, live });
+  const mapTransports = createMapTransports({ cfg, config, deps, now, live });
 
   app.addHook('onRequest', async (req, reply) => {
     const host = String(req.headers.host ?? '');

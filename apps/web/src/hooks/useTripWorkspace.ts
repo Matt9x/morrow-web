@@ -11,14 +11,6 @@ import { cities, islandCity, type City } from '../island3d/cities';
 import type { Edition } from '../editions/Edition';
 import { download, errText, opId, staticDemo, type StoreOp, type TripStore } from '../workbench/shared';
 
-export type HookBridge = {
-  busy: boolean; csrfToken: string; gatewayModel: boolean;
-  setProposal: Dispatch<SetStateAction<PlanProposal | null>>;
-  setTrace: Dispatch<SetStateAction<string[]>>;
-  setTempUnlocks: Dispatch<SetStateAction<string[]>>;
-  scheduleSyncPush: (doc: TripDocument) => void;
-};
-
 type WorkspaceOptions = {
   view: Edition; dayId: string; setDayId: Dispatch<SetStateAction<string>>;
   setCreateTab: Dispatch<SetStateAction<SetupTab | null>>;
@@ -32,15 +24,19 @@ type WorkspaceOptions = {
   currentTrip: { current: TripDocument | null };
   sessionReadyRef: { current: boolean };
   sessionActorIdRef: { current: string };
-  hookBridge: { current: HookBridge };
+  busy: boolean;
+  setProposal: Dispatch<SetStateAction<PlanProposal | null>>;
+  setTrace: Dispatch<SetStateAction<string[]>>;
+  setTempUnlocks: Dispatch<SetStateAction<string[]>>;
+  scheduleSyncPushRef: { current: (doc: TripDocument) => void };
 };
 
 export function useTripWorkspace(opts: WorkspaceOptions) {
   const {
     view, dayId, setDayId, setCreateTab, setFamilyPane, setMenuOpen, setFocusedStop,
-    setError, setFeedback, setImportError, abortRef, currentTrip, sessionReadyRef, sessionActorIdRef, hookBridge,
+    setError, setFeedback, setImportError, abortRef, currentTrip, sessionReadyRef, sessionActorIdRef,
+    busy, setProposal, setTrace, setTempUnlocks, scheduleSyncPushRef,
   } = opts;
-  const hookBridgeRef = hookBridge;
 
   const [store, setStore] = useState<TripStore | null>(null);
   const [trips, setTrips] = useState<TripDocument[]>([]);
@@ -64,10 +60,7 @@ export function useTripWorkspace(opts: WorkspaceOptions) {
   const liveIsland = view === 'island' && !!doc && islandCity(doc.request.city) !== null;
   const currentDay = doc?.core.days.find((d) => d.id === dayId) ?? doc?.core.days[0];
 
-  const setProposal = useCallback((p: PlanProposal | null) => hookBridgeRef.current.setProposal(p), [hookBridgeRef]);
-  const setTrace = useCallback((t: string[]) => hookBridgeRef.current.setTrace(t), [hookBridgeRef]);
-  const setTempUnlocks = useCallback((t: string[]) => hookBridgeRef.current.setTempUnlocks(t), [hookBridgeRef]);
-  const scheduleSyncPush = useCallback((d: TripDocument) => hookBridgeRef.current.scheduleSyncPush(d), [hookBridgeRef]);
+  const scheduleSyncPush = useCallback((d: TripDocument) => scheduleSyncPushRef.current(d), [scheduleSyncPushRef]);
 
   useEffect(() => tactileSound.arm(), []);
   useEffect(() => () => {
@@ -148,7 +141,7 @@ export function useTripWorkspace(opts: WorkspaceOptions) {
   }, [store]);
 
   const saveEditsFor = useCallback(async (baseDoc: TripDocument, changes: PlanChange[]) => {
-      if (hookBridgeRef.current.busy) throw new Error('行程正在更新，请稍后重试。');
+      if (busy) throw new Error('行程正在更新，请稍后重试。');
       if (!store) throw new Error('本地行程存储尚未就绪。');
       const operationId = opId();
       const saved = await store.apply(baseDoc.id, changes, { expectedRevision: baseDoc.revision, opId: operationId, actorId: effectiveActorForDoc(baseDoc) });
@@ -160,13 +153,13 @@ export function useTripWorkspace(opts: WorkspaceOptions) {
       setDoc(saved); setTrips(items => items.map(item => item.id === saved.id ? saved : item)); setProposal(null); setLastOp(operationId); setFeedback('已保存在此设备'); setError('');
       scheduleSyncPush(saved);
       return saved;
-  }, [hookBridgeRef.current.busy, store, liveIsland, currentDay?.id, scheduleSyncPush]);
+  }, [busy, store, liveIsland, currentDay?.id, scheduleSyncPush]);
 
   const saveEdits = useCallback(async (changes: PlanChange[]) => {
-    if (!doc || hookBridgeRef.current.busy) throw new Error('行程正在更新，请稍后重试。');
+    if (!doc || busy) throw new Error('行程正在更新，请稍后重试。');
     const base = currentTrip.current?.id === doc.id ? currentTrip.current : doc;
     await saveEditsFor(base, changes);
-  }, [doc, hookBridgeRef.current.busy, saveEditsFor]);
+  }, [doc, busy, saveEditsFor]);
 
   const editQueue = useRef<Promise<boolean>>(Promise.resolve(true));
   const edit = (changes: PlanChange[]): Promise<boolean> => {
@@ -183,7 +176,7 @@ export function useTripWorkspace(opts: WorkspaceOptions) {
   };
 
   const setProtection = async (visitId: string, locked: boolean, reason?: ProtectionReason) => {
-    if (!doc || !store || hookBridgeRef.current.busy) return;
+    if (!doc || !store || busy) return;
     const wasLocked = isLocked(doc.visitDetails[visitId]?.protection);
     try {
       const operationId = opId();
@@ -254,7 +247,7 @@ export function useTripWorkspace(opts: WorkspaceOptions) {
   };
 
   const confirmRepair = async (preview: PlanProposal) => {
-    if (!store || !doc || hookBridgeRef.current.busy) throw new Error('请先打开行程，等待当前请求完成。');
+    if (!store || !doc || busy) throw new Error('请先打开行程，等待当前请求完成。');
     const operationId = opId();
     const saved = await store.applyProposal(doc.id, preview, { opId: operationId });
     currentTrip.current = saved; setDoc(saved); setTrips(await store.list()); setLastOp(operationId); setProposal(null); setFamilyPane(null);

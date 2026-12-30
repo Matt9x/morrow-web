@@ -52,10 +52,6 @@ export function useLanSync(opts: LanSyncOptions) {
   const syncEpochs = useRef(new Map<string, number>());
   const lastPushedTurnsKey = useRef('');
 
-  csrfTokenRef.current = csrfToken;
-  sessionReadyRef.current = sessionReady;
-  sessionActorIdRef.current = sessionActorId;
-
   useEffect(() => {
     let active = true;
     if (!staticDemo) {

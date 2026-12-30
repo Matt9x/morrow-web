@@ -8,11 +8,19 @@ import { NativeDialog } from '@/components/native-dialog';
 import { BookingLinks } from '../booking/BookingDialog';
 import { placeFresh, placeFreshness, placeSourceLabel } from './shared';
 
-export function EditVisitDialog({ doc, target, title, setTitle, onClose, onSave }: { doc: TripDocument; target: string; title: string; setTitle: (title: string) => void; onClose: () => void; onSave: (changes: PlanChange[]) => void }) {
-  const visit = doc.core.visits.find((v) => v.id === target);
-  const [mustVisit, setMustVisit] = useState(Boolean(doc.visitDetails[target]?.mustVisit));
+type EditVisitDialogProps = {
+  doc: TripDocument; target: string; title: string;
+  setTitle: (title: string) => void; onClose: () => void; onSave: (changes: PlanChange[]) => void;
+};
 
+export function EditVisitDialog(props: EditVisitDialogProps) {
+  const visit = props.doc.core.visits.find((v) => v.id === props.target);
   if (!visit) return null;
+  return <EditVisitDialogBody {...props} visit={visit} />;
+}
+
+function EditVisitDialogBody({ doc, target, visit, title, setTitle, onClose, onSave }: EditVisitDialogProps & { visit: TripDocument['core']['visits'][number] }) {
+  const [mustVisit, setMustVisit] = useState(Boolean(doc.visitDetails[target]?.mustVisit));
   const dayDate = doc.core.days.find((d) => d.id === visit.dayId)?.date ?? doc.request.startDate;
   const { currency, timeZone } = doc.core.trip;
   const toClock = (value: string | undefined) => tripClock(value, timeZone);

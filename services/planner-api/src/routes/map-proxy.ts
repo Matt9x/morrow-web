@@ -7,10 +7,9 @@ import {
 import { publicTripDocument, TripDocumentSchema, type PlaceCandidate, type TripDocument } from '@morrow/web-core';
 import { prewarmDocumentFacts } from '@morrow/planner-engine';
 import { departureTimeSchema, factKey, queryKey, transitDeparture } from '../route-query.ts';
-import { allLiveConfigured, placeTtlMs, routeTtlMs, SESSION_COOKIE, type ApiConfig, type Dependencies } from '../config.ts';
+import { placeTtlMs, routeTtlMs, SESSION_COOKIE, type ApiConfig, type Dependencies } from '../config.ts';
 import { boundedSet, digest, errorReply, parseCookies, disconnectSignal, withTimeout, type Session } from '../security.ts';
 import { errorCodeOf, logError, redactSecrets } from '../errors.ts';
-import type { PlannerStorage } from '../storage.ts';
 
 function sleepMs(ms: number, signal: AbortSignal): Promise<void> {
   if (ms <= 0) return Promise.resolve();
@@ -23,7 +22,7 @@ function sleepMs(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-export function createMapTransports(opts: { app: any; cfg: ApiConfig; config: ApiConfig; deps: Dependencies; now: () => number; live: boolean }) {
+export function createMapTransports(opts: { cfg: ApiConfig; config: ApiConfig; deps: Dependencies; now: () => number; live: boolean }) {
   const { cfg, config, deps, now, live } = opts;
 
   const mapFetch = deps.mapFetch ?? ((input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init));

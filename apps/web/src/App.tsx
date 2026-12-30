@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import type { SetupTab } from '@/trip-setup/draft';
 import type { OnlineMapConfig } from './providers/online-map';
 import { Conversation } from './conversation/Conversation';
@@ -25,7 +25,7 @@ import { EditionStage, useEdition, useReadingProgress } from './editions/Edition
 import { islandCity } from './island3d/cities';
 import { selectAlternativeProposal } from './conversation/suggestions';
 import { describeChanges } from './conversation/diff';
-import { useTripWorkspace, type HookBridge } from './hooks/useTripWorkspace';
+import { useTripWorkspace } from './hooks/useTripWorkspace';
 import { useAssistantRunner } from './hooks/useAssistantRunner';
 import { useLanSync } from './hooks/useLanSync';
 import { usePlaceRoutes } from './hooks/usePlaceRoutes';
@@ -73,12 +73,17 @@ export default function App() {
   const abortRef = useRef<AbortController | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const csrfTokenRef = useRef(''); const sessionReadyRef = useRef(false); const sessionActorIdRef = useRef('');
-  const hookBridge = useRef<HookBridge>({ busy: false, csrfToken: '', gatewayModel: false, setProposal: () => {}, setTrace: () => {}, setTempUnlocks: () => {}, scheduleSyncPush: () => {} });
+  const [proposal, setProposal] = useState<PlanProposal | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [tempUnlocks, setTempUnlocks] = useState<string[]>([]);
+  const [trace, setTrace] = useState<string[]>([]);
+  const scheduleSyncPushRef = useRef<(doc: TripDocument) => void>(() => {});
+  const gatewayModelRef = useRef(false);
   const clearReview = () => { setPinned(null); setHovered(null); };
 
   const workspace = useTripWorkspace({
     view, dayId, setDayId, setCreateTab, setFamilyPane, setMenuOpen, setFocusedStop, setError, setFeedback, setImportError,
-    abortRef, currentTrip, sessionReadyRef, sessionActorIdRef, hookBridge,
+    abortRef, currentTrip, sessionReadyRef, sessionActorIdRef, busy, setProposal, setTrace, setTempUnlocks, scheduleSyncPushRef,
   });
   const { doc, setDoc, trips, store, resumeTrip, loadState, lastOp, setLastOp, soundOn, toggleSound, pulse, entering, shifting, flashPulse, flashShift, edit, setProtection } = workspace;
   const { createTrip, importTrip, createFromDiscovery, openRepairExample, confirmRepair, saveEdits, sampleFor, loadSample, undo, exportJson, exportWithExtras, setExportWithExtras, exportMd, importJson, effectiveActorForDoc } = workspace;
@@ -99,11 +104,11 @@ export default function App() {
 
   const assistant = useAssistantRunner({
     doc, currentDay, dayIndex, loadState, store, persist: workspace.persist, currentTrip, connections, routeBusy, view,
-    clearReview, abortRef, searchController, routeController, csrfTokenRef, hookBridge,
+    clearReview, abortRef, searchController, routeController, csrfTokenRef, gatewayModelRef, scheduleSyncPushRef, busy, setBusy, proposal, setProposal, tempUnlocks, setTempUnlocks, trace, setTrace,
     setDoc, setTrips: workspace.setTrips, setLastOp, setDayId, setRightView, setMobilePane, setError, setFeedback,
     setBookingId, setPlaces, setSearchText, setManualPlace, setFamilyPane,
   });
-  const { turns, setTurns, turnsRef, turnsDocId, alternatives, setAlternatives, useGateway, offerGateway, setOfferGateway, prompt, setPrompt, busy, runStatus, proposal, setProposal, trace, localTraceRuns, tempUnlocks, setTempUnlocks, anchorConflicts } = assistant;
+  const { turns, setTurns, turnsRef, turnsDocId, alternatives, setAlternatives, useGateway, offerGateway, setOfferGateway, prompt, setPrompt, runStatus, localTraceRuns, anchorConflicts } = assistant;
   const { runPlan, cancelPlan, askAgentFromDiscovery, askAgentFromRepair, applyPlanProposal, unlockOnceAndRecompute, discardKeepingProtection } = assistant;
 
   const sync = useLanSync({
@@ -128,7 +133,11 @@ export default function App() {
   const review = hovered ?? pinned;
   const previewing = Boolean(proposal && review?.source === 'proposal' && !busy && proposal.baseRevision === doc?.revision);
   const previewChanges = previewing ? changes.filter(change => !change.dayId || change.dayId === currentDay?.id) : [];
-  Object.assign(hookBridge.current, { busy, csrfToken, gatewayModel, setProposal, setTrace: assistant.setTrace, setTempUnlocks, scheduleSyncPush: sync.scheduleSyncPush });
+  useLayoutEffect(() => {
+    scheduleSyncPushRef.current = sync.scheduleSyncPush;
+    csrfTokenRef.current = csrfToken; sessionReadyRef.current = sessionReady; sessionActorIdRef.current = sessionActorId;
+    gatewayModelRef.current = gatewayModel;
+  });
   const loadGatewayRunsStable = useCallback(() => listGatewayAgentRuns(), []);
   const loadGatewayTraceStable = useCallback((runId: string) => pullGatewayRunTrace(runId), []);
   const normalizedLocalTraces = useMemo(() => {
@@ -262,7 +271,9 @@ export default function App() {
         await saveEdits(changes);
         flashPulse(bookingId, 'lock'); if (view === 'classic') tactileSound.play('lock'); else tactileSound.perform(view, 'lock'); setBookingId(null); setFeedback('已保存预订并锁定');
       }} />}
-      {showEdit && (showEdit === 'constraints' ? <ConstraintsDialog doc={doc} onClose={() => setShowEdit(null)} onSave={(changes) => { if (showEdit !== 'constraints') setFocusedStop(showEdit); void edit(changes); setShowEdit(null); }} /> : <EditVisitDialog doc={doc} target={showEdit} title={editTitle} setTitle={setEditTitle} onClose={() => setShowEdit(null)} onSave={(changes) => { if (showEdit !== 'constraints') setFocusedStop(showEdit); void edit(changes); setShowEdit(null); }} />)}
+      {showEdit && (showEdit === 'constraints'
+        ? <ConstraintsDialog doc={doc} onClose={() => setShowEdit(null)} onSave={(changes) => { void edit(changes); setShowEdit(null); }} />
+        : <EditVisitDialog doc={doc} target={showEdit} title={editTitle} setTitle={setEditTitle} onClose={() => setShowEdit(null)} onSave={(changes) => { setFocusedStop(showEdit); void edit(changes); setShowEdit(null); }} />)}
     </>}
     {sessionDialogOpen && <SessionDialog initialActorId={sessionActorId} requiresCode={sessionRequiresCode}
       busy={sessionBusy} error={sessionError} onClose={() => { if (!sessionBusy) setSessionDialogOpen(false); }}

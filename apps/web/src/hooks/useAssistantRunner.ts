@@ -12,7 +12,6 @@ import type { Turn } from '../conversation/Conversation';
 import type { BrowserTraceRecord } from '../conversation/trace-format';
 import { tactileSound } from '@/ui/tactile-sound';
 import { errText, loadSavedTurns, opId, requiresUserInput, saveLocalTurns } from '../workbench/shared';
-import type { HookBridge } from './useTripWorkspace';
 import type { TripRequest } from '@morrow/web-core';
 
 type AssistantOptions = {
@@ -27,7 +26,10 @@ type AssistantOptions = {
   searchController: { current: AbortController | null };
   routeController: { current: AbortController | null };
   csrfTokenRef: { current: string };
-  hookBridge: { current: HookBridge };
+  gatewayModelRef: { current: boolean };
+  scheduleSyncPushRef: { current: (doc: TripDocument) => void };
+  busy: boolean; setBusy: Dispatch<SetStateAction<boolean>>; proposal: PlanProposal | null; setProposal: Dispatch<SetStateAction<PlanProposal | null>>;
+  tempUnlocks: string[]; setTempUnlocks: Dispatch<SetStateAction<string[]>>; trace: string[]; setTrace: Dispatch<SetStateAction<string[]>>;
   setDoc: (doc: TripDocument) => void; setTrips: Dispatch<SetStateAction<TripDocument[]>>;
   setLastOp: (op: string | null) => void; setDayId: (id: string) => void;
   setRightView: (v: 'map' | 'assistant' | null) => void; setMobilePane: (p: 'itinerary' | 'map' | 'assistant') => void;
@@ -40,7 +42,8 @@ type AssistantOptions = {
 export function useAssistantRunner(opts: AssistantOptions) {
   const {
     doc, currentDay, dayIndex, loadState, store, persist, currentTrip, connections, routeBusy, view,
-    clearReview, abortRef, searchController, routeController, hookBridge,
+    clearReview, abortRef, searchController, routeController, csrfTokenRef, gatewayModelRef, scheduleSyncPushRef,
+    busy, setBusy, proposal, setProposal, tempUnlocks, setTempUnlocks, trace, setTrace,
     setDoc, setTrips, setLastOp, setDayId, setRightView, setMobilePane, setError, setFeedback,
     setBookingId, setPlaces, setSearchText, setManualPlace, setFamilyPane,
   } = opts;
@@ -53,15 +56,11 @@ export function useAssistantRunner(opts: AssistantOptions) {
   const [offerGateway, setOfferGateway] = useState(false);
 
   const [prompt, setPrompt] = useState('');
-  const [busy, setBusy] = useState(false);
 
   const [runStatus, setRunStatus] = useState('');
-  const [proposal, setProposal] = useState<PlanProposal | null>(null);
 
-  const [trace, setTrace] = useState<string[]>([]);
   const [localTraceRuns, setLocalTraceRuns] = useState<BrowserTraceRecord[]>([]);
 
-  const [tempUnlocks, setTempUnlocks] = useState<string[]>([]);
 
   const pendingAgentPrompt = useRef<string | null>(null);
   const [handoffTick, setHandoffTick] = useState(0);
@@ -72,7 +71,6 @@ export function useAssistantRunner(opts: AssistantOptions) {
 
   const protectedVisits = doc?.core.visits.filter((visit) => isLocked(doc.visitDetails[visit.id]?.protection)) ?? [];
   const directModel = hasModel(connections) && !useGateway;
-  const scheduleSyncPush = useCallback((d: TripDocument) => hookBridge.current.scheduleSyncPush(d), [hookBridge]);
 
   const anchorConflicts = doc && proposal ? protectedAnchorFindings(doc, proposal.changes).filter(f => !tempUnlocks.includes(f.entityId ?? '')) : [];
 
@@ -163,8 +161,8 @@ export function useAssistantRunner(opts: AssistantOptions) {
           reply: clarification ? `${clarification.prompt}（可选：${clarification.options.join(' / ')}）` : direct.reply || streamed || '我整理了一份调整建议。',
           ...(clarification ? { clarification } : {}),
         };
-      } else if (hookBridge.current.gatewayModel) {
-        const gatewayResult = await planViaGateway(doc, hookBridge.current.csrfToken, request, signal, {
+      } else if (gatewayModelRef.current) {
+        const gatewayResult = await planViaGateway(doc, csrfTokenRef.current, request, signal, {
           onRun: id => { activeRunId.current = id; }, onStatus: showStatus,
           onTrace: message => setTrace(steps => [...steps, message]),
           onPreview: draft => { if (running()) setProposal(draft); },
@@ -190,7 +188,7 @@ export function useAssistantRunner(opts: AssistantOptions) {
         draft = undefined;
       }
       const reply = result.reply || (draft ? '建议已生成，尚未应用。' : '没有可应用的变动。');
-      if (!streamed && !hookBridge.current.gatewayModel) {
+      if (!streamed && !gatewayModelRef.current) {
         showStatus('正在校验变更');
         for (let i = 0; i < reply.length; i += 2) {
           await new Promise(resolve => setTimeout(resolve, 44));
@@ -200,7 +198,7 @@ export function useAssistantRunner(opts: AssistantOptions) {
       }
       if (currentTrip.current?.id !== doc.id || currentTrip.current.revision !== doc.revision)
         throw new Error('行程已改变，请基于当前版本重新规划。');
-      if (draft && (directModel || hookBridge.current.gatewayModel)) draft = validatePreview(doc, draft);
+      if (draft && (directModel || gatewayModelRef.current)) draft = validatePreview(doc, draft);
       result.alternatives = (result.alternatives ?? []).map(alt => validatePreview(doc, alt)).filter(alt => alt.id !== draft?.id);
       const conflicts = draft?.validation.findings.filter(f => f.severity === 'FAIL').length ?? 0;
       const affected = draft ? protectedAnchorFindings(doc, draft.changes).length : 0;
@@ -212,7 +210,7 @@ export function useAssistantRunner(opts: AssistantOptions) {
       if (draft && question === prompt.trim()) setPrompt('');
     } catch (e) {
       if (!running()) return;
-      if (e instanceof NetworkError && hookBridge.current.gatewayModel) setOfferGateway(true);
+      if (e instanceof NetworkError && gatewayModelRef.current) setOfferGateway(true);
       setProposal(null);
       const message = e instanceof SyntaxError ? '无法读取规划结果，请重试。' : errText(e);
       updateTurn({ reply: '这次没有生成提案。', detail: '请求失败 · 未改动行程' });
@@ -225,7 +223,7 @@ export function useAssistantRunner(opts: AssistantOptions) {
   const cancelPlan = () => {
     abortRef.current?.abort(); abortRef.current = null;
     const runId = activeRunId.current; activeRunId.current = '';
-    if (runId && hookBridge.current.csrfToken) void fetch(`/api/plan-runs/${encodeURIComponent(runId)}`, { method: 'DELETE', headers: { 'X-CSRF-Token': hookBridge.current.csrfToken } }).catch(() => undefined);
+    if (runId && csrfTokenRef.current) void fetch(`/api/plan-runs/${encodeURIComponent(runId)}`, { method: 'DELETE', headers: { 'X-CSRF-Token': csrfTokenRef.current } }).catch(() => undefined);
     setBusy(false); setProposal(null); updateTurn({ reply: '已停止本次规划', detail: '未改动行程' });
   };
 
@@ -275,7 +273,7 @@ export function useAssistantRunner(opts: AssistantOptions) {
       const saved = await store.applyProposal(doc.id, proposal, { opId: operationId, unlockOnce: tempUnlocks });
       currentTrip.current = saved; setDoc(saved); setTrips(items => items.map(item => item.id === saved.id ? saved : item)); setLastOp(operationId);
       setProposal(null); setAlternatives([]); setTempUnlocks([]);
-      scheduleSyncPush(saved);
+      scheduleSyncPushRef.current(saved);
       if (view !== 'classic') tactileSound.perform(view, 'confirm', dayIndex);
       updateTurn({ status: '已应用' });
       const checked = validatePlan(saved); setFeedback(checked.status === 'FEASIBLE' ? '建议已应用' : '已应用，留有待核');

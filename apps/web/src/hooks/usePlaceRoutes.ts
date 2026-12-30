@@ -1,4 +1,4 @@
-import { useEffect, useState, type Dispatch, type FormEvent, type SetStateAction } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type Dispatch, type FormEvent, type SetStateAction } from 'react';
 import { createId, publicTripDocument, reusableTransit, routeLegAt } from '@morrow/web-core';
 import type { PlaceCandidate, PlanChange, TripDocument } from '@morrow/web-core';
 import { searchPlaces as searchAmap, estimateRoute, NetworkError } from '../providers/amap';
@@ -148,15 +148,17 @@ export function usePlaceRoutes(opts: PlaceRoutesOptions) {
     setConnections(config); setUseGateway(gateway); setOfferGateway(false);
     setPlaces([]); setError(''); setProposal(null);
   };
+  const switchConnectionsRef = useRef(switchConnections);
+  useLayoutEffect(() => { switchConnectionsRef.current = switchConnections; });
   useEffect(() => {
     const reload = (event: StorageEvent) => {
       if (event.key !== null && event.key !== CONNECTIONS_KEY) return;
       const saved = readSavedConnections();
-      if (saved.scope !== 'session') switchConnections(saved.config);
+      if (saved.scope !== 'session') switchConnectionsRef.current(saved.config);
     };
     window.addEventListener('storage', reload);
     return () => window.removeEventListener('storage', reload);
-  });
+  }, []);
 
   return {
     searching, switchConnections, searchPlaces, addPlace, chooseAnchor, estimateDayRoutes,

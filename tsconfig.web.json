@@ -21,9 +21,6 @@
     "paths": {
       "@/*": [
         "./apps/web/src/*"
-      ],
-      "@morrow/planner-engine": [
-        "./packages/planner-engine/src/index.ts"
       ]
     }
   },

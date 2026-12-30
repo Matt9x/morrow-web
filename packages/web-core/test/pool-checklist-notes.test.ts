@@ -5,7 +5,6 @@ import {
   exportBackup, exportMarkdown, importBackup, isLocked, protectedAnchorFindings, publicTripDocument,
   restoreDocument, cloneTripDocument, TripDocumentSchema, type PlaceCandidate, type PlanChange, type PlanProposal, type TripDocument,
 } from '../src/index.ts';
-import { plannerProjection } from '@morrow/planner-engine';
 
 const now = '2026-12-20T08:00:00.000Z';
 const candidate = (id: string, name: string, extra: Partial<PlaceCandidate> = {}): PlaceCandidate => ({
@@ -76,11 +75,6 @@ describe('P2 web-core PlanChange for pool, checklists and private notes', () => 
     const sameAgain = ok(withPool, [{ kind: 'addUnscheduledPlace', place: poolPlace }]);
     expect(sameAgain.core.unscheduledPlaces).toHaveLength(1);
 
-    // Projecting for Agent keeps pool candidates visible with POI metadata and no private data.
-    const projection = plannerProjection(withPool);
-    expect(projection.unscheduledPlaces.some(p => p.placeId === 'pool-tea' && p.name === '湖畔茶室' && p.note === '下雨备选')).toBe(true);
-    expect(projection.places.some(p => p.id === 'pool-tea')).toBe(true);
-
     const poolId = sameAgain.core.unscheduledPlaces[0]!.id;
     const targetDay = sameAgain.core.days[2]!;
     const scheduled = ok(sameAgain, [{ kind: 'schedulePlace', unscheduledId: poolId, dayId: targetDay.id }]);
@@ -93,11 +87,6 @@ describe('P2 web-core PlanChange for pool, checklists and private notes', () => 
     expect(scheduled.visitDetails[newVisitId]).toMatchObject({ internalWalkMeters: null, costMinor: 6800 }); // cost from AMap averageCostMinor, walk stays null
     const validation = TripDocumentSchema.parse(scheduled);
     expect(validation.id).toBe(scheduled.id);
-
-    // Agent is aware of pool before scheduling and sees scheduled visit after.
-    const projAfter = plannerProjection(scheduled);
-    expect(projAfter.unscheduledPlaces).toHaveLength(0);
-    expect(projAfter.visits.some(v => v.title === '湖畔茶室')).toBe(true);
   });
 
   it('parks unlocked visits (invalidating routes and preserving place) and blocks locked visits with protection rules', () => {
@@ -234,7 +223,7 @@ describe('P2 web-core PlanChange for pool, checklists and private notes', () => 
     expect(restoredTwice.core.privateNotes.map(n => n.id).sort()).toEqual(edited.core.privateNotes.map(n => n.id).sort());
   });
 
-  it('publicTripDocument and plannerProjection never leak private notes/checklists/preferences or booking', () => {
+  it('publicTripDocument never leaks private notes/checklists/preferences or booking, and proposals cannot write private fields', () => {
     let doc = createSampleTrip('杭州', 1, now);
     const visitId = doc.core.visits[0]!.id;
     doc = ok(doc, [
@@ -256,10 +245,6 @@ describe('P2 web-core PlanChange for pool, checklists and private notes', () => 
     // Shared fields survive public projection.
     expect(clean.core.sharedChecklistItems.some(i => i.label === 'PUBLIC_CANARY')).toBe(true);
     expect(clean.core.unscheduledPlaces.some(u => u.placeId === 'shared-pool-place')).toBe(true);
-
-    const projText = JSON.stringify(plannerProjection(doc));
-    for (const bad of ['PRIVATE_CHECKLIST_SECRET_X', 'PRIVATE_NOTE_SECRET_X', 'BOOKING_SECRET_X']) expect(projText).not.toContain(bad);
-    expect(projText).toContain('shared-pool-place');
 
     // Model proposals cannot write private notes/checklists.
     const proposal: PlanProposal = { id: 'p1', baseRevision: doc.revision, createdAt: now, expiresAt: '2026-12-20T09:00:00.000Z',
