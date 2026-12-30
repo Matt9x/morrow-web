@@ -1,10 +1,40 @@
 {
   "compilerOptions": {
-    "target": "ES2023", "module": "ESNext", "moduleResolution": "Bundler",
-    "lib": ["ES2023", "DOM", "DOM.Iterable"], "jsx": "react-jsx",
-    "strict": true, "noEmit": true, "allowImportingTsExtensions": true,
-    "skipLibCheck": true, "esModuleInterop": true, "resolveJsonModule": true,
-    "types": ["node"], "paths": { "@/*": ["./apps/web/src/*"] }
+    "target": "ES2023",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": [
+      "ES2023",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "jsx": "react-jsx",
+    "strict": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
+    "types": [
+      "node"
+    ],
+    "paths": {
+      "@/*": [
+        "./apps/web/src/*"
+      ],
+      "@morrow/planner-engine": [
+        "./packages/planner-engine/src/index.ts"
+      ]
+    }
   },
-  "include": ["packages/amap/src/**/*.ts", "packages/protocol/src/**/*.ts", "packages/web-core/src/**/*.ts", "packages/web-store/src/**/*.ts", "services/planner-api/src/**/*.ts", "apps/web/src/**/*.ts", "apps/web/src/**/*.tsx"]
+  "include": [
+    "packages/amap/src/**/*.ts",
+    "packages/protocol/src/**/*.ts",
+    "packages/web-core/src/**/*.ts",
+    "packages/planner-engine/src/**/*.ts",
+    "packages/web-store/src/**/*.ts",
+    "services/planner-api/src/**/*.ts",
+    "apps/web/src/**/*.ts",
+    "apps/web/src/**/*.tsx"
+  ]
 }

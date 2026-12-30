@@ -1,5 +1,5 @@
 import { applyChanges, isLocked, protectedAnchorFindings, routeLegAt, tripClock, validatePlan, type PlanProposal, type TripDocument } from '@morrow/web-core';
-import { computeRemainingWalk } from '../src/planner-engine.ts';
+import { computeRemainingWalk } from '@morrow/planner-engine';
 import type { createFrozenSandbox } from './sandbox.ts';
 
 export type TraceToolCall = { tool: string; args: any; result?: any; error?: string; durationMs?: number };

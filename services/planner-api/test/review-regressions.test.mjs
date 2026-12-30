@@ -11,8 +11,7 @@ import { applyChanges, createSampleTrip, createTripDocument } from '@morrow/web-
 import { createApp } from '../src/app.ts';
 import { mergePrivateFields } from '../src/sync-projection.ts';
 import { runAgnesPlanner } from '../src/planner.ts';
-import { computeRemainingWalk, parseUserPlaceFacts } from '../src/planner-engine.ts';
-import { createSemaphore } from '../src/route-utils.ts';
+import { computeRemainingWalk, createSemaphore, parseUserPlaceFacts } from '@morrow/planner-engine';
 import { createFrozenSandbox, replacementFactsBrief } from '../evals/sandbox.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
