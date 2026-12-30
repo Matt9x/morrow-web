@@ -154,6 +154,21 @@ describe('weather client: 30-minute cache and 4-day exact date alignment', () =>
     expect(r2.status).toBe('ok');
   });
 
+  it('one caller aborting its own signal never cancels a shared in-flight cached city lookup for other callers', async () => {
+    const controller = new AbortController();
+    const directSpy = vi.fn(async () => {
+      await new Promise(r => setTimeout(r, 20));
+      return summaryFixture;
+    });
+    const p1 = fetchCityWeather('杭州', { directKey: 'k-shared', fetchDirectWeather: directSpy, signal: controller.signal });
+    const p2 = fetchCityWeather('杭州', { directKey: 'k-shared', fetchDirectWeather: directSpy });
+    controller.abort();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.status).toBe('ok');
+    expect(r2.status).toBe('ok');
+    expect(directSpy).toHaveBeenCalledTimes(1);
+  });
+
   it('aligns strictly by day.date: rain only on matching rainy day despite summary.rainExpected=true', () => {
     const result = {
       status: 'ok' as const, channel: 'direct' as const, sourceLabel: '高德天气预报（浏览器直连）',

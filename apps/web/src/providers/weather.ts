@@ -17,6 +17,7 @@ export type WeatherFetchOptions = {
   staticDemo?: boolean;
   /** Caller-detected offline state: must never issue network requests. */
   offline?: boolean;
+  /** Optional caller hint; shared cached city lookups use an internal 15s timeout so one consumer's abort never poisons others. */
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   /** Optional direct weather implementation override for deterministic tests. */
@@ -29,13 +30,15 @@ export type WeatherFetchResult =
   | { status: 'offline'; code: 'STATIC_DEMO' | 'OFFLINE' | 'NO_MAP_CHANNEL'; reason: string }
   | { status: 'unavailable'; code: 'INVALID_CITY' | 'UPSTREAM_UNAVAILABLE' | 'GATEWAY_UNAVAILABLE' | 'ABORTED'; reason: string };
 
+type AlignedDayCommon = {
+  date: string; channel: WeatherChannel; sourceLabel: string; fetchedAt: string; reportTime: string | null;
+  dayWeather: string; nightWeather: string; weatherText: string;
+  dayTemp: number | null; nightTemp: number | null; tempRangeText: string | null; windText: string | null;
+  rainExpected: boolean;
+};
 export type WeatherDayView =
-  | {
-      kind: 'rain' | 'fair'; date: string; channel: WeatherChannel; sourceLabel: string; fetchedAt: string; reportTime: string | null;
-      dayWeather: string; nightWeather: string; weatherText: string;
-      dayTemp: number | null; nightTemp: number | null; tempRangeText: string | null; windText: string | null;
-      rainExpected: boolean;
-    }
+  | (AlignedDayCommon & { kind: 'rain' })
+  | (AlignedDayCommon & { kind: 'fair' })
   | {
       kind: 'out-of-window'; date: string; channel: WeatherChannel; sourceLabel: string; fetchedAt: string; reportTime: string | null;
       availableDates: string[];
@@ -82,11 +85,11 @@ export function alignForecastToDate(result: WeatherFetchResult, date: string): W
   const wind = forecast.dayWind.trim();
   const power = forecast.dayPower.trim();
   const windText = wind ? `${wind}${power ? ` ${power.includes('级') ? power : power + '级'}` : ''}` : null;
-  return {
-    kind: rainExpected ? 'rain' : 'fair', date, channel, sourceLabel, fetchedAt, reportTime,
-    dayWeather, nightWeather, weatherText,
+  const common = {
+    date, channel, sourceLabel, fetchedAt, reportTime, dayWeather, nightWeather, weatherText,
     dayTemp: forecast.dayTemp, nightTemp: forecast.nightTemp, tempRangeText, windText, rainExpected,
   };
+  return rainExpected ? { ...common, kind: 'rain' as const } : { ...common, kind: 'fair' as const };
 }
 
 function isWeatherSummaryLike(value: unknown): value is WeatherSummary {
@@ -129,8 +132,8 @@ async function queryViaGateway(city: string, options: WeatherFetchOptions, signa
       fetchedAt: data.weather.retrievedAt, reportTime: data.weather.reportTime ?? null,
     };
   } catch (error) {
-    if (options.signal?.aborted || signal.aborted) {
-      return { status: 'unavailable', code: 'ABORTED', reason: '天气查询已取消。' };
+    if (signal.aborted) {
+      return { status: 'unavailable', code: 'ABORTED', reason: '天气查询超时，未获取实测天气。' };
     }
     return { status: 'unavailable', code: 'GATEWAY_UNAVAILABLE', reason: safeReasonFromError(error, [options.csrfToken], '本机网关天气查询失败，请稍后重试或手动改程。') };
   }
@@ -148,7 +151,7 @@ async function queryCityWeatherUncached(city: string, options: WeatherFetchOptio
         fetchedAt: summary.retrievedAt, reportTime: summary.reportTime ?? null,
       };
     } catch {
-      if (options.signal?.aborted) return { status: 'unavailable', code: 'ABORTED', reason: '天气查询已取消。' };
+      if (signal.aborted) return { status: 'unavailable', code: 'ABORTED', reason: '天气查询超时，未获取实测天气。' };
       // If direct key fails and gateway is ready, fall back to gateway before giving up.
       if (options.gatewayReady) return queryViaGateway(city, options, signal);
       return { status: 'unavailable', code: 'UPSTREAM_UNAVAILABLE', reason: '高德天气直连未成功（请检查 Key 授权或网络），未编造天气。' };
@@ -178,8 +181,12 @@ export function fetchCityWeather(cityInput: string, options: WeatherFetchOptions
     cityWeatherCache.delete(channelKey);
   }
 
-  const signal = options.signal ?? AbortSignal.timeout(15_000);
-  const tracked: Promise<WeatherFetchResult> = queryCityWeatherUncached(city, options, signal).then(result => {
+  // Shared city request uses an internal timeout rather than an individual component's AbortSignal:
+  // an unmounting consumer must never cancel a lookup shared via cache with other mounted consumers.
+  // Callers that unmount ignore the settled result via their own effect cleanup flags.
+  const signal = AbortSignal.timeout(15_000);
+  const sharedOptions: WeatherFetchOptions = { ...options, signal: undefined };
+  const tracked: Promise<WeatherFetchResult> = queryCityWeatherUncached(city, sharedOptions, signal).then(result => {
     if (result.status !== 'ok' && channelKey && cityWeatherCache.get(channelKey)?.value === tracked) cityWeatherCache.delete(channelKey);
     return result;
   }, error => {

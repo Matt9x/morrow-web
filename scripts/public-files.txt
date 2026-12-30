@@ -147,10 +147,13 @@ apps/web/src/island3d/world.css
 apps/web/src/lib/utils.ts
 apps/web/src/main.tsx
 apps/web/src/on-trip/TodayView.tsx
+apps/web/src/on-trip/WeatherBanner.tsx
 apps/web/src/on-trip/on-trip.css
 apps/web/src/on-trip/timeline.test.ts
 apps/web/src/on-trip/timeline.ts
 apps/web/src/on-trip/today-view.test.tsx
+apps/web/src/on-trip/weather-banner.css
+apps/web/src/on-trip/weather-banner.test.tsx
 apps/web/src/planning/WorkbenchCollections.tsx
 apps/web/src/planning/collections.css
 apps/web/src/planning/collections.test.tsx

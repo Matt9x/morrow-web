@@ -1,4 +1,4 @@
-import { Fragment, type CSSProperties, type FormEvent } from 'react';
+import { Fragment, type CSSProperties, type FormEvent, type ReactNode } from 'react';
 import {
   ArrowDown, ArrowRight, ArrowUp, Clock3, Edit3, Flag, Footprints, Lock, LockOpen, MapPin, Plus, Search, Ticket, Trash2, Wallet, X,
 } from 'lucide-react';
@@ -35,10 +35,11 @@ type ItineraryPaneProps = {
   searching: boolean; places: PlaceCandidate[]; addPlace: (p: PlaceCandidate) => void; addPlaceToPool: (p: PlaceCandidate) => void;
   chooseAnchor: (p: PlaceCandidate, end?: boolean) => void; manualPlace: string; setManualPlace: (s: string) => void;
   addManualPlace: () => void; manualPoolCandidate: (name: string) => PlaceCandidate; viewerActorId: string | undefined;
+  weatherBanner?: ReactNode;
 };
 
 export function ItineraryPane(props: ItineraryPaneProps) {
-  const { doc, dayIndex, dayDate, dayVisits, currentDay, currentDayDetails, previewing, previewChanges, clearReview, openPlace, money, clockLabel, visitListRef, entering, shifting, pulse, activeStop, validation, busy, routeBusy, tempUnlocks, setBookingId, setShowEdit, setEditTitle, setProtection, edit, setFocusedStop, view, flashShift, canSearch, searchPlaces, searchText, setSearchText, searching, places, addPlace, addPlaceToPool, chooseAnchor, manualPlace, setManualPlace, addManualPlace, manualPoolCandidate, viewerActorId } = props;
+  const { doc, dayIndex, dayDate, dayVisits, currentDay, currentDayDetails, previewing, previewChanges, clearReview, openPlace, money, clockLabel, visitListRef, entering, shifting, pulse, activeStop, validation, busy, routeBusy, tempUnlocks, setBookingId, setShowEdit, setEditTitle, setProtection, edit, setFocusedStop, view, flashShift, canSearch, searchPlaces, searchText, setSearchText, searching, places, addPlace, addPlaceToPool, chooseAnchor, manualPlace, setManualPlace, addManualPlace, manualPoolCandidate, viewerActorId, weatherBanner } = props;
 
   const insertions = (index: number) => previewChanges
     .filter(change => change.insertAt !== undefined && Math.min(change.insertAt, dayVisits.length) === index)
@@ -54,6 +55,7 @@ export function ItineraryPane(props: ItineraryPaneProps) {
               {previewing && <button className="preview-flag" onClick={clearReview}><span>变更预览</span><X /></button>}
               <Button variant="outline" className="add-stop-button" aria-label="添加地点" title="添加地点" onClick={openPlace} data-cursor="ticket" data-cursor-label="加入一站"><Plus data-icon="inline-start" /><span>添加地点</span></Button>
             </div>
+            {weatherBanner}
             <dl className="day-facts">
               <div><dt><Clock3 />当日时间</dt><dd className="num">{doc.request.dailyStart}–{doc.request.dailyEnd}</dd></div>
               <div><dt><Footprints />步行上限</dt><dd>{doc.request.maxWalkMeters == null ? '未设置' : <><span className="num">{(doc.request.maxWalkMeters / 1000).toFixed(1)}</span> km</>}</dd></div>
