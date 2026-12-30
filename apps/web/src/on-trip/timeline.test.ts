@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { applyChanges, localInstant, setStopProtection, tripClock } from '@morrow/web-core';
 import type { PlanChange, TripDocument } from '@morrow/web-core';
 import { createFamilySample } from '../family-repair/sample';
-import { calendarDayDiff, computeOnTripTimeline, formatCountdown, tripLocalDate } from './timeline';
+import { calendarDayDiff, computeOnTripTimeline, formatCountdown, sortedTripDays, summarizeFocusCountdown, tripLocalDate } from './timeline';
 
 const tz = 'Asia/Shanghai';
 const atSh = (date: string, hm: string) => localInstant(date, hm, tz)!;
@@ -138,9 +138,11 @@ describe('M1-1 on-trip timeline: per-stop status, locked anchors & station buffe
     const t = r.stops.find(s => s.id === train.id)!;
     expect(t.departure?.bufferMinutes).toBe(20);
     expect(t.departure?.legMinutes).toBeNull();
-    expect(t.departure?.latestDepartAt).toBe(t.departure?.mustArriveBy);
-    expect(t.departure?.departInMs).toBe(70 * 60_000);
-    expect(formatCountdown(t.departure?.departInMs ?? null)).toBe('1 小时 10 分钟');
+    expect(t.departure?.latestDepartAt).toBeNull();
+    expect(t.departure?.departInMs).toBeNull();
+    expect(t.departure?.mustArriveBy && tripClock(t.departure.mustArriveBy, tz)).toBe('16:10');
+    expect(t.departure?.arriveInMs).toBe(70 * 60_000);
+    expect(summarizeFocusCountdown(computeOnTripTimeline(cleared, { now: atSh('2026-11-22', '15:00'), stationBufferMinutes: 20, focusDayId: undefined }))).toBeTruthy();
   });
 });
 
@@ -245,5 +247,70 @@ describe('M1-1 on-trip timeline: preview clock injection & formatting', () => {
     expect(formatCountdown(55 * 60_000)).toBe('55 分钟');
     expect(formatCountdown(95 * 60_000)).toBe('1 小时 35 分钟');
     expect(formatCountdown(-10 * 60_000)).toBe('已超 10 分钟');
+  });
+});
+
+describe('M1 review fixes: legless latest departure, active focus countdown and focusDayId', () => {
+  it('summarizeFocusCountdown never renders latest departure clock or countdown strings when legMinutes is null', () => {
+    const doc = createFamilySample();
+    const train = doc.core.visits.find(v => v.title === '返程车站')!;
+    const cleared = structuredClone(doc);
+    cleared.dayDetails[cleared.core.days[1]!.id]!.legs = [];
+    const tl = computeOnTripTimeline(cleared, { now: atSh('2026-11-22', '13:00'), focusDayId: cleared.core.days[1]!.id });
+    // Focus train via completing park so train becomes next focus.
+    const done = setStopProtection(cleared, { kind: 'SET_STOP_PROTECTION', visitId: cleared.core.visits.find(v => v.title === '户外公园')!.id, locked: true, reason: 'completed' });
+    if (!done.ok) throw new Error('setup failed');
+    const tlTrain = computeOnTripTimeline(done.document, { now: atSh('2026-11-22', '13:00') });
+    expect(tlTrain.focus?.id).toBe(train.id);
+    const s = summarizeFocusCountdown(tlTrain);
+    expect(s.live).toBe(true);
+    expect(s.secondaryKind).toBe('depart');
+    expect(s.secondaryValueText).toBe('待核路线耗时');
+    expect(s.secondaryValueMuted).toBe(true);
+    expect(s.secondaryLines.join(' ')).not.toContain('16:10');
+    expect(s.primaryValue).not.toBeNull(); // arrival buffer countdown IS factual (16:10 - 13:00 = 3h10m)
+    expect(s.primaryValue).toBe('3 小时 10 分钟');
+    expect(tl).toBeTruthy();
+  });
+
+  it('summarizeFocusCountdown shows remaining stay time for active stops and next-stop arrival hints, never 已超', () => {
+    const doc = createFamilySample();
+    const tl = computeOnTripTimeline(doc, { now: atSh('2026-11-22', '14:00') }); // park 13:30–15:20 active
+    expect(tl.focus?.title).toBe('户外公园');
+    expect(tl.focus?.status).toBe('active');
+    const s = summarizeFocusCountdown(tl);
+    expect(s.live).toBe(true);
+    expect(s.primaryLabel).toBe('距本站结束还剩');
+    expect(s.primaryValue).toBe('1 小时 20 分钟');
+    expect(JSON.stringify(s)).not.toContain('已超');
+    expect(s.secondaryKind).toBe('next-arrival');
+    expect(s.secondaryStopTitle).toBe('返程车站');
+    expect(s.secondaryValueText).toBe('2 小时 10 分钟'); // 16:10 - 14:00 = 130m
+    expect(s.secondaryLines.join(' ')).toContain('最迟 16:10 到站（预留 20 分钟）');
+    expect(s.secondaryLines.join(' ')).toContain('建议最晚出发 15:45（1 小时 45 分钟）');
+  });
+
+  it('focusDayId switches displayed day without previewClock while never emitting fake countdown strings', () => {
+    const doc = createFamilySample();
+    const day2Id = doc.core.days[1]!.id;
+    const realBefore = computeOnTripTimeline(doc, { now: '2026-11-10T04:00:00.000Z', focusDayId: day2Id });
+    expect(realBefore.phase).toBe('before');
+    expect(realBefore.isPreview).toBe(false);
+    expect(realBefore.day?.id).toBe(day2Id);
+    expect(realBefore.day?.dayNumber).toBe(2);
+    const s = summarizeFocusCountdown(realBefore);
+    expect(s.live).toBe(false);
+    expect(s.primaryValue).toBeNull();
+    expect(s.secondaryLines.join(' ')).not.toContain('小时');
+    expect(s.secondaryLines.join(' ')).not.toContain('分钟）');
+    expect(JSON.stringify(s)).not.toContain('已超');
+
+    // Unsorted doc.core.days still yields consistent Day numbers via sortedTripDays.
+    const shuffled = structuredClone(doc);
+    shuffled.core.days.reverse();
+    expect(sortedTripDays(shuffled).map(d => d.date)).toEqual(['2026-11-21', '2026-11-22']);
+    const shuffledFocus = computeOnTripTimeline(shuffled, { now: '2026-11-10T04:00:00.000Z', focusDayId: day2Id });
+    expect(shuffledFocus.day?.dayNumber).toBe(2);
+    expect(shuffledFocus.day?.label).toContain('Day 2');
   });
 });

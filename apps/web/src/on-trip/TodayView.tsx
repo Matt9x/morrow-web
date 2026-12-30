@@ -5,10 +5,10 @@ import type { ProtectionReason, SetStopProtectionCommand, TripDocument } from '@
 import { Button } from '@/components/ui/button';
 import { canRepairTargetForOccasion, type Occasion } from '../family-repair/assess';
 import { buildBookingLinks } from '../booking/links';
-import { ON_TRIP_STATUS_LABELS, computeOnTripTimeline, formatCountdown, type OnTripTimeline } from './timeline';
+import { ON_TRIP_STATUS_LABELS, computeOnTripTimeline, sortedTripDays, summarizeFocusCountdown, type OnTripTimeline } from './timeline';
 import './on-trip.css';
 
-export type OnTripRepairRequest = { visitId?: string; occasion: Occasion };
+export type OnTripRepairRequest = { visitId?: string; occasion: Occasion; dayId?: string };
 
 export type TodayViewProps = {
   doc: TripDocument;
@@ -18,8 +18,8 @@ export type TodayViewProps = {
   initialPreviewTime?: string | null;
   /** Optional day id for initial preview clock (defaults to real focused day). */
   initialPreviewDayId?: string;
-  /** Existing workspace setProtection path (calls store.setProtection → setStopProtection, undo stack and LAN sync push). */
-  onSetProtection: (visitId: string, locked: boolean, reason?: ProtectionReason) => void | Promise<void>;
+  /** Existing workspace setProtection path (calls store.setProtection → setStopProtection, undo stack and LAN sync push); resolves true on save. */
+  onSetProtection: (visitId: string, locked: boolean, reason?: ProtectionReason) => void | boolean | Promise<boolean | void>;
   /** Open Repair dialog preselected to an affected unlocked stop and scenario. */
   onOpenRepair: (request: OnTripRepairRequest) => void;
   /** Open BookingDialog for the given stop. */
@@ -69,7 +69,8 @@ export function defaultPreviewDayId(doc: TripDocument, now?: Date | number | str
 /**
  * Pure check-in command per M1 spec:
  * - not completed → write { locked: true, reason: 'completed' }
- * - completed + visitDetails.booking present → restore { locked: true, reason: 'booking' }
+ * - completed + visitDetails.booking present → restore booking lock ({ locked: true, reason: 'booking' };
+ *   for category 'transit' restores 'transit' to match BookingDialog's own protection reason)
  * - completed + no booking → restore unlocked (locked: false, no reason)
  */
 export function checkInCommandFor(doc: TripDocument, visitId: string): SetStopProtectionCommand | null {
@@ -78,7 +79,7 @@ export function checkInCommandFor(doc: TripDocument, visitId: string): SetStopPr
   const protection = readProtection(details?.protection);
   const isCompleted = protection?.locked === true && protection.reason === 'completed';
   if (!isCompleted) return { kind: 'SET_STOP_PROTECTION', visitId, locked: true, reason: 'completed' };
-  if (details?.booking) return { kind: 'SET_STOP_PROTECTION', visitId, locked: true, reason: 'booking' };
+  if (details?.booking) return { kind: 'SET_STOP_PROTECTION', visitId, locked: true, reason: details.booking.category === 'transit' ? 'transit' : 'booking' };
   return { kind: 'SET_STOP_PROTECTION', visitId, locked: false };
 }
 
@@ -95,7 +96,29 @@ export function runCheckInToggle(
 }
 
 export function emergencyRepairRequestFor(doc: TripDocument, timeline: OnTripTimeline, occasion: Occasion): OnTripRepairRequest {
-  return { visitId: selectEmergencyRepairTarget(doc, timeline, occasion), occasion };
+  return { visitId: selectEmergencyRepairTarget(doc, timeline, occasion), occasion, dayId: timeline.day?.id };
+}
+
+/** Runs a check-in toggle and resolves the truthful user notice only after the persistence callback settles. */
+export async function performCheckInToggle(
+  doc: TripDocument,
+  visitId: string,
+  onSetProtection: (visitId: string, locked: boolean, reason?: ProtectionReason) => void | boolean | Promise<boolean | void>,
+): Promise<{ command: SetStopProtectionCommand | null; saved: boolean; notice: string }> {
+  const command = checkInCommandFor(doc, visitId);
+  if (!command) return { command: null, saved: false, notice: '' };
+  try {
+    const res = await onSetProtection(command.visitId, command.locked, command.reason);
+    if (res === false) return { command, saved: false, notice: '打卡保存未完成，未改变打卡状态，请查看错误提示后重试。' };
+    const notice = command.locked && command.reason === 'completed'
+      ? '已打卡完成（已加入撤销栈与同步队列）'
+      : command.reason === 'booking' || command.reason === 'transit'
+        ? '已取消打卡，并恢复该站预订锁定'
+        : '已取消打卡，恢复为未锁定';
+    return { command, saved: true, notice };
+  } catch {
+    return { command, saved: false, notice: '打卡保存未完成，请稍后重试。' };
+  }
 }
 
 /** Picks the current/next affected stop that is unlocked and valid for the given repair occasion. */
@@ -133,33 +156,26 @@ export function TodayView({ doc, now, initialPreviewTime = null, initialPreviewD
   }, [doc]);
 
   const realNowMs = toMs(now ?? tick);
-  const previewClock = preview.time ? { dayId: preview.dayId, time: preview.time } : null;
-  const timeline = useMemo(
-    () => computeOnTripTimeline(doc, { now: realNowMs, previewClock }),
-    [doc, realNowMs, previewClock],
-  );
+  const orderedDays = useMemo(() => sortedTripDays(doc), [doc]);
+  const realTimeline = useMemo(() => computeOnTripTimeline(doc, { now: realNowMs }), [doc, realNowMs]);
+  const previewBarVisible = realTimeline.realPhase !== 'during' || Boolean(preview.time);
+  const timeline = useMemo(() => {
+    const previewClock = preview.time ? { dayId: preview.dayId, time: preview.time } : null;
+    return previewBarVisible
+      ? computeOnTripTimeline(doc, { now: realNowMs, previewClock, focusDayId: preview.dayId })
+      : realTimeline;
+  }, [doc, realNowMs, previewBarVisible, preview.dayId, preview.time, realTimeline]);
+  const countdownSummary = useMemo(() => summarizeFocusCountdown(timeline), [timeline]);
 
   const timeZone = timeline.timeZone;
   const focus = timeline.focus;
   const focusLinks = focus ? buildBookingLinks(doc, focus.id) : [];
   const navHref = focusLinks.find(l => l.label === '高德导航')?.href ?? focusLinks.find(l => l.label === '高德搜索')?.href;
   const placeLinkHref = focusLinks.find(l => l.label === '高德地点')?.href;
-  const showLiveCountdown = timeline.phase === 'during';
 
-  const handleCheckIn = (visitId: string) => {
-    const command = checkInCommandFor(doc, visitId);
-    if (!command) return;
-    try {
-      const res = onSetProtection(command.visitId, command.locked, command.reason);
-      if (res && typeof (res as Promise<void>).then === 'function') {
-        void (res as Promise<void>).catch(() => setNotice('打卡保存未完成，请稍后重试。'));
-      }
-      if (command.locked && command.reason === 'completed') setNotice('已打卡完成（已加入撤销栈与同步队列）');
-      else if (command.reason === 'booking') setNotice('已取消打卡，并恢复该站预订锁定');
-      else setNotice('已取消打卡，恢复为未锁定');
-    } catch {
-      setNotice('打卡保存未完成，请稍后重试。');
-    }
+  const handleCheckIn = async (visitId: string) => {
+    const result = await performCheckInToggle(doc, visitId, onSetProtection);
+    if (result.notice) setNotice(result.notice);
   };
 
   const handleEmergency = (occasion: Occasion) => {
@@ -202,17 +218,17 @@ export function TodayView({ doc, now, initialPreviewTime = null, initialPreviewD
       </div>
     </section>
 
-    {timeline.realPhase !== 'during' || timeline.isPreview ? <section className="today-preview-bar" aria-label="非行程日预览时刻">
+    {previewBarVisible ? <section className="today-preview-bar" aria-label="非行程日预览时刻">
       <div className="today-preview-summary">
         <strong>{timeline.realPhase === 'before'
-          ? `距出发还有 ${realDaysUntil} 天（默认定位 Day 1）`
+          ? `距出发还有 ${realDaysUntil} 天`
           : `行程已结束 · 可切换预览时刻体验随行态`}</strong>
-        {timeline.realPhase === 'before' && timeline.day ? <span>出发日期 {doc.core.days[0]?.date} · 提前打开合成示例也可预览</span> : <span>选择日期与预览时刻，按行程时区模拟当日随行</span>}
+        {timeline.realPhase === 'before' && timeline.day ? <span>出发日期 {orderedDays[0]?.date ?? doc.request.startDate} · 当前查看 {timeline.day?.label ?? 'Day 1'}</span> : <span>选择日期与预览时刻，按行程时区模拟当日随行</span>}
       </div>
       <div className="today-preview-controls">
         <label>预览日期
           <select aria-label="预览日期" value={preview.dayId} onChange={e => setPreview(prev => previewSelectionReducer(prev, { type: 'set-day', dayId: e.target.value }))}>
-            {doc.core.days.map(d => <option key={d.id} value={d.id}>{d.date} · Day {doc.core.days.indexOf(d) + 1}</option>)}
+            {orderedDays.map((d, idx) => <option key={d.id} value={d.id}>{d.date} · Day {idx + 1}</option>)}
           </select>
         </label>
         <label>预览时刻
@@ -248,37 +264,24 @@ export function TodayView({ doc, now, initialPreviewTime = null, initialPreviewD
         </p>
 
         {focus.timed && focus.departure ? (
-          <div className="today-countdown-grid" aria-label="进站余量与最晚出发">
+          <div className="today-countdown-grid" aria-label={countdownSummary.live ? '进站余量与最晚出发' : '行程日倒计时预览说明'}>
             <div className="today-countdown-main">
-              <span className="today-countdown-label">进站余量倒计时</span>
-              <strong className="today-countdown-value num">
-                {showLiveCountdown ? (formatCountdown(focus.departure.arriveInMs) ?? '') : '进入行程日后显示'}
-              </strong>
-              <span className="today-countdown-sub">
-                最迟 {tripClock(focus.departure.mustArriveBy ?? undefined, timeZone)} 到站 · 预留 {focus.departure.bufferMinutes} 分钟
-              </span>
+              <span className="today-countdown-label">{countdownSummary.primaryLabel}</span>
+              <strong className="today-countdown-value num">{countdownSummary.primaryValue ?? '进入行程日后显示'}</strong>
+              <span className="today-countdown-sub">{countdownSummary.primarySub}</span>
             </div>
-            <div className="today-depart-box">
-              <span className="today-countdown-label">建议最晚出发</span>
-              <strong className="today-depart-value num">{tripClock(focus.departure.latestDepartAt ?? undefined, timeZone)}</strong>
-              <span className="today-countdown-sub">
-                {showLiveCountdown && focus.departure.departInMs !== null ? `距建议出发：${formatCountdown(focus.departure.departInMs)} · ` : ''}
-                {focus.departure.legMinutes !== null ? `接驳约 ${focus.departure.legMinutes} 分钟` : '接驳耗时待核，未做估算'}
-              </span>
+            <div className="today-depart-box" data-secondary-kind={countdownSummary.secondaryKind}>
+              <span className="today-countdown-label">{countdownSummary.secondaryHeading}</span>
+              {countdownSummary.secondaryStopTitle && <span className="today-next-hint-title">{countdownSummary.secondaryStopTitle}</span>}
+              <strong className={`today-depart-value num${countdownSummary.secondaryValueMuted ? ' is-muted' : ''}`}>{countdownSummary.secondaryValueText}</strong>
+              {countdownSummary.secondaryLines.map(line => <span key={line} className="today-countdown-sub">{line}</span>)}
             </div>
           </div>
         ) : (
           <p className="today-no-countdown" data-no-countdown="true">无起止时刻 · 按顺序打卡（不生成时间点或倒计时）</p>
         )}
 
-        {timeline.nextAnchor && timeline.nextAnchor.id !== focus.id && (
-          <p className="today-next-anchor">
-            下一锁定锚点：{timeline.nextAnchor.title}（{timeline.nextAnchor.timeWindowText}）
-            {timeline.nextAnchor.departure && showLiveCountdown
-              ? ` · 最迟 ${tripClock(timeline.nextAnchor.departure.mustArriveBy ?? undefined, timeZone)} 到站（余 ${formatCountdown(timeline.nextAnchor.departure.arriveInMs)}）`
-              : ''}
-          </p>
-        )}
+        {countdownSummary.anchorNoteText && <p className="today-next-anchor">{countdownSummary.anchorNoteText}</p>}
 
         <div className="today-focus-actions">
           {navHref && <a className="today-nav-primary" href={navHref} target="_blank" rel="noopener noreferrer" aria-label={`高德导航去${focus.title}`}>
@@ -286,7 +289,7 @@ export function TodayView({ doc, now, initialPreviewTime = null, initialPreviewD
           </a>}
           <Button type="button" className="today-checkin-btn" variant={focus.isCompleted ? 'outline' : 'secondary'} disabled={busy}
             aria-pressed={focus.isCompleted} aria-label={focus.isCompleted ? `取消打卡 ${focus.title}` : `打卡完成 ${focus.title}`}
-            onClick={() => handleCheckIn(focus.id)}>
+            onClick={() => { void handleCheckIn(focus.id); }}>
             <CheckCircle2 aria-hidden="true" />{focus.isCompleted ? '取消打卡' : '打卡完成'}
           </Button>
           <Button type="button" className="today-detail-btn" variant="outline" onClick={() => onOpenBooking(focus.id)}
@@ -323,7 +326,7 @@ export function TodayView({ doc, now, initialPreviewTime = null, initialPreviewD
           <div className="today-stop-actions">
             <Button type="button" size="sm" variant={stop.isCompleted ? 'outline' : 'ghost'} disabled={busy}
               aria-pressed={stop.isCompleted} aria-label={stop.isCompleted ? `取消打卡 ${stop.title}` : `打卡完成 ${stop.title}`}
-              onClick={() => handleCheckIn(stop.id)}>
+              onClick={() => { void handleCheckIn(stop.id); }}>
               {stop.isCompleted ? '取消打卡' : '打卡'}
             </Button>
             <Button type="button" size="sm" variant="ghost" aria-label={`${stop.title}预订详情`} onClick={() => onOpenBooking(stop.id)}>

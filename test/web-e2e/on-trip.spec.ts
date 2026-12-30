@@ -102,3 +102,43 @@ test('mobile bottom bar toggles TodayView and emergency Repair shortcuts presele
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
   expect(overflow).toBe(false);
 });
+
+test('preview date selector alone switches day without countdowns, and agent handoff from Repair exits TodayView', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('morrow.connections.v1', JSON.stringify({ baseURL: 'https://api.example.com/v1', model: 'mock-review-model', apiKey: 'sk-offline-test-key', amapKey: '' }));
+  });
+  await page.goto('/');
+  await page.getByRole('button', { name: /查看合成示例/ }).click();
+  await expect(page.locator('.trip-workspace')).toBeVisible();
+
+  await page.getByRole('button', { name: '进入随行视图' }).click();
+  const view = page.locator('section.today-view');
+  await expect(view).toBeVisible();
+  await expect(view).toHaveAttribute('data-phase', 'before');
+
+  const dateSelect = page.getByLabel('预览日期', { exact: true });
+  const options = await dateSelect.locator('option').all();
+  expect(options.length).toBeGreaterThanOrEqual(2);
+  const day2Value = await options[1]!.getAttribute('value');
+  const day2Label = (await options[1]!.innerText()).split(' · ')[0]!;
+  await dateSelect.selectOption(day2Value!);
+
+  // Switching preview day alone updates displayed day immediately and keeps real non-trip phase without fake countdowns.
+  await expect(view).toHaveAttribute('data-preview', 'false');
+  await expect(view.locator('.today-subline')).toContainText('Day 2');
+  await expect(view.locator('.today-timeline-head')).toContainText(day2Label);
+  await expect(view.locator('.today-countdown-value')).toHaveText('进入行程日后显示');
+
+  // Open Repair -> hand off to online Agent -> TodayView must close so conversation progress is visible.
+  await view.locator('.today-emergency').getByRole('button', { name: '现场下雨换室内' }).click();
+  const dialog = page.getByRole('dialog', { name: '临时变化，尽量少改' });
+  await expect(dialog).toBeVisible();
+  const handoff = dialog.getByRole('button', { name: '交给在线 Agent 综合重排' });
+  await expect(handoff).toBeVisible();
+  await handoff.click();
+
+  await expect(dialog).toBeHidden();
+  await expect(view).toHaveCount(0);
+  await expect(page.locator('.trip-workspace')).toBeVisible();
+  await expect(page.locator('#trip-assistant')).toBeVisible();
+});

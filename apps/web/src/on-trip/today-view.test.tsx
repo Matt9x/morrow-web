@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { applyChanges, isLocked, setStopProtection } from '@morrow/web-core';
 import type { TripDocument } from '@morrow/web-core';
 import TodayView, {
-  checkInCommandFor, emergencyRepairRequestFor, previewSelectionReducer, runCheckInToggle, selectEmergencyRepairTarget,
+  checkInCommandFor, emergencyRepairRequestFor, performCheckInToggle, previewSelectionReducer, runCheckInToggle, selectEmergencyRepairTarget,
 } from './TodayView';
 import { computeOnTripTimeline } from './timeline';
 import { resolveInitialRepairSelection } from '../family-repair/assess';
@@ -41,12 +41,12 @@ describe('M1-3 TodayView: check-in via setStopProtection and booking-lock restor
     expect(applied.document.revision).toBe(doc.revision + 1);
   });
 
-  it('restores { locked: true, reason: booking } on uncheck when visitDetails.booking exists, and keeps booking details intact', () => {
+  it('restores { locked: true, reason: booking } on uncheck for non-transit booking and keeps booking details intact', () => {
     const base = createFamilySample();
     const park = parkOf(base);
     const withBooking = applyChanges(base, [{
       kind: 'updateVisit', visitId: park.id,
-      booking: { category: 'transit', trainCode: 'G1234', confirmedAt: '2026-11-20T10:00', remark: '靠窗 5A' },
+      booking: { category: 'activity', trainCode: 'G1234', confirmedAt: '2026-11-20T10:00', remark: '靠窗 5A' },
     }]);
     expect(withBooking.ok).toBe(true);
     let doc = withBooking.document;
@@ -97,7 +97,7 @@ describe('M1-3 TodayView: check-in via setStopProtection and booking-lock restor
     expect(withBookingTrain.ok, JSON.stringify(withBookingTrain.ok ? [] : withBookingTrain.validation.findings)).toBe(true);
     const spy2 = vi.fn();
     runCheckInToggle(withBookingTrain.document, train.id, spy2);
-    expect(spy2).toHaveBeenCalledWith(train.id, true, 'booking');
+    expect(spy2).toHaveBeenCalledWith(train.id, true, 'transit'); // category === 'transit' matches BookingDialog
   });
 });
 
@@ -185,7 +185,7 @@ describe('M1-3 TodayView: focus card, AMap navigation, booking entry and Repair 
 
     for (const occasion of ['rain', 'fatigue'] as const) {
       const req = emergencyRepairRequestFor(doc, timeline, occasion);
-      expect(req).toEqual({ visitId: park.id, occasion });
+      expect(req).toEqual({ visitId: park.id, occasion, dayId: doc.core.days[1]!.id });
       const repairSel = resolveInitialRepairSelection(doc, { initialVisitId: req.visitId, initialOccasion: req.occasion });
       expect(repairSel).toEqual({ targetId: park.id, occasion });
     }
@@ -199,7 +199,7 @@ describe('M1-3 TodayView: focus card, AMap navigation, booking entry and Repair 
     custom.visitDetails[park.id]!.protection = { locked: true, reason: 'manual' };
     const lockedTimeline = computeOnTripTimeline(custom, { now: '2026-11-22T05:00:00.000Z' });
     expect(selectEmergencyRepairTarget(custom, lockedTimeline, 'rain')).toBeUndefined();
-    expect(emergencyRepairRequestFor(custom, lockedTimeline, 'rain')).toEqual({ visitId: undefined, occasion: 'rain' });
+    expect(emergencyRepairRequestFor(custom, lockedTimeline, 'rain')).toEqual({ visitId: undefined, occasion: 'rain', dayId: custom.core.days[1]!.id });
     const fallbackSel = resolveInitialRepairSelection(custom, { initialVisitId: undefined, initialOccasion: 'rain' });
     expect(isLocked(custom.visitDetails[fallbackSel.targetId]?.protection) || fallbackSel.targetId !== park.id).toBe(true);
     expect(day2).toBeTruthy();
@@ -298,5 +298,90 @@ describe('M1-3 TodayView: untimed stops never show countdowns & accessibility / 
       const topOpen = renderToStaticMarkup(<TopBar {...topProps} onTripOpen={true} />);
       expect(topOpen).toContain('aria-label="退出随行视图"');
     } finally { vi.unstubAllGlobals(); }
+  });
+});
+
+describe('M1 review round 1: TodayView rendering & async save handling', () => {
+  it('renders legless latest-departure placeholder and never shows mustArrive clock in the depart value box', () => {
+    const base = createFamilySample();
+    const cleared = structuredClone(base);
+    cleared.dayDetails[cleared.core.days[1]!.id]!.legs = [];
+    const html = renderToStaticMarkup(
+      <TodayView doc={cleared} now="2026-11-22T05:00:00.000Z" onSetProtection={noop} onOpenRepair={noop} onOpenBooking={noop} onExit={noop} />,
+    );
+    const focusHtml = focusCardHtml(html);
+    expect(focusHtml).toContain('待核路线耗时');
+    expect(focusHtml).toContain('data-secondary-kind="depart"');
+    const departBox = /<div class="today-depart-box"[\s\S]*?<\/div>/.exec(focusHtml)?.[0] ?? '';
+    expect(departBox).toContain('待核路线耗时');
+    expect(departBox).not.toContain('15:45');
+  });
+
+  it('renders remaining stay time for active focus without 已超 and points next-stop hint to train anchor', () => {
+    const doc = createFamilySample();
+    const html = renderToStaticMarkup(
+      <TodayView doc={doc} now="2026-11-22T06:00:00.000Z" onSetProtection={noop} onOpenRepair={noop} onOpenBooking={noop} onExit={noop} />,
+    );
+    const focusHtml = focusCardHtml(html);
+    expect(focusHtml).toContain('距本站结束还剩');
+    expect(focusHtml).toContain('1 小时 20 分钟');
+    expect(focusHtml).not.toContain('已超');
+    expect(focusHtml).toContain('下一站进站提示');
+    expect(focusHtml).toContain('返程车站');
+    expect(focusHtml).toContain('最迟 16:10 到站');
+  });
+
+  it('switching preview dayId alone (time still null) switches displayed day without countdowns', () => {
+    const doc = createFamilySample();
+    const day2Id = doc.core.days[1]!.id;
+    const html = renderToStaticMarkup(
+      <TodayView doc={doc} now="2026-11-10T04:00:00.000Z" initialPreviewDayId={day2Id} initialPreviewTime={null}
+        onSetProtection={noop} onOpenRepair={noop} onOpenBooking={noop} onExit={noop} />,
+    );
+    expect(html).toContain('data-phase="before"');
+    expect(html).toContain('data-preview="false"');
+    expect(html).toContain('当前查看 Day 2 · 11-22');
+    const tlHeading = /<header class="today-timeline-head">[\s\S]*?<\/header>/.exec(html)?.[0] ?? '';
+    expect(tlHeading).toContain('2026-11-22');
+    expect(focusCardHtml(html)).toContain('进入行程日后显示');
+    expect(focusCardHtml(html)).not.toContain('已超');
+
+    const sel = previewSelectionReducer({ dayId: doc.core.days[0]!.id, time: null }, { type: 'set-day', dayId: day2Id });
+    const tl = computeOnTripTimeline(doc, { now: '2026-11-10T04:00:00.000Z', previewClock: sel.time ? { dayId: sel.dayId, time: sel.time } : null, focusDayId: sel.dayId });
+    expect(tl.day?.id).toBe(day2Id);
+    expect(tl.phase).toBe('before');
+  });
+
+  it('checkInCommandFor restores transit reason for transit bookings and booking reason for others', () => {
+    const base = createFamilySample();
+    const park = parkOf(base);
+    const withTransit = applyChanges(base, [{
+      kind: 'updateVisit', visitId: park.id,
+      protection: { locked: true, reason: 'completed' },
+      booking: { category: 'transit', trainCode: 'G1234', confirmedAt: null, remark: null },
+    }]);
+    expect(withTransit.ok).toBe(true);
+    expect(checkInCommandFor(withTransit.document, park.id)).toEqual({ kind: 'SET_STOP_PROTECTION', visitId: park.id, locked: true, reason: 'transit' });
+  });
+
+  it('performCheckInToggle only reports success after persistence resolves true/void, and reports failure on false/reject', async () => {
+    const doc = createFamilySample();
+    const park = parkOf(doc);
+
+    const failFalse = await performCheckInToggle(doc, park.id, async () => false);
+    expect(failFalse.saved).toBe(false);
+    expect(failFalse.notice).toContain('未改变打卡状态');
+    expect(failFalse.notice).not.toContain('已打卡完成');
+
+    const failReject = await performCheckInToggle(doc, park.id, async () => { throw new Error('quota'); });
+    expect(failReject.saved).toBe(false);
+    expect(failReject.notice).toContain('未完成');
+
+    const okTrue = await performCheckInToggle(doc, park.id, async () => true);
+    expect(okTrue.saved).toBe(true);
+    expect(okTrue.notice).toContain('已打卡完成');
+
+    const okVoid = await performCheckInToggle(doc, park.id, noop);
+    expect(okVoid.saved).toBe(true);
   });
 });

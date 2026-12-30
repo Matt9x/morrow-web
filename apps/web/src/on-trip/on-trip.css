@@ -523,3 +523,14 @@
     transition: none !important;
   }
 }
+
+.today-next-hint-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.today-depart-value.is-muted {
+  font-size: 18px;
+  color: var(--warning-ink);
+}

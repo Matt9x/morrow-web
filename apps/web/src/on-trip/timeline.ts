@@ -27,6 +27,8 @@ export type OnTripTimelineOptions = {
   previewClock?: PreviewClockInput | null;
   /** Default station/entry buffer minutes when a stop has no visitDetails.bufferBeforeMinutes. */
   stationBufferMinutes?: number;
+  /** Explicit day to display even when previewClock is not active (e.g. preview-date selector without preview time). */
+  focusDayId?: string;
 };
 
 export type OnTripBookingSummary = {
@@ -43,11 +45,11 @@ export type OnTripDepartureInfo = {
   bufferMinutes: number;
   /** Latest safe arrival instant at the venue/station gate (ISO), null when no arrival clock exists. */
   mustArriveBy: string | null;
-  /** Suggested latest departure instant from origin (ISO); falls back to mustArriveBy when leg time is unknown. */
+  /** Suggested latest departure instant from origin (ISO); null when leg travel time is unknown (never assumes 0m leg). */
   latestDepartAt: string | null;
   /** Known incoming travel minutes from route facts; null when no route fact exists (never fabricated). */
   legMinutes: number | null;
-  /** Milliseconds until latestDepartAt (negative = past suggested departure). Null when no timing. */
+  /** Milliseconds until latestDepartAt (negative = past suggested departure). Null when timing or legMinutes is unknown. */
   departInMs: number | null;
   /** Milliseconds until mustArriveBy (进站余量倒计时). Null when no timing. */
   arriveInMs: number | null;
@@ -159,7 +161,7 @@ function resolvePreviewClock(preview: PreviewClockInput | null | undefined, time
     }
     return toEpochMs(trimmed);
   }
-  const date = preview.date ?? fallbackDate;
+  const date = preview.dayId ? fallbackDate : (preview.date ?? fallbackDate);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(preview.time)) return null;
   const iso = localInstant(date, preview.time, timeZone);
   return iso ? Date.parse(iso) : null;
@@ -195,7 +197,7 @@ function bookingSummaryOf(doc: TripDocument, visitId: string, timeZone: string):
   return { category: booking.category, categoryLabel, trainCode, confirmedClock, remark, text: parts.join(' · ') };
 }
 
-function incomingLegMinutes(doc: TripDocument, dayId: string, date: string, visitId: string, placeId: string, index: number, visitIds: string[]): number | null {
+function incomingLegMinutes(doc: TripDocument, dayId: string, date: string, placeId: string, index: number, visitIds: string[]): number | null {
   const details = doc.dayDetails[dayId];
   if (!details) return null;
   const fromPlaceId = index === 0 ? details.anchor?.id : doc.core.visits.find(v => v.id === visitIds[index - 1])?.placeId;
@@ -219,6 +221,108 @@ export function formatCountdown(ms: number | null): string | null {
   return label;
 }
 
+/** Days ordered chronologically by local date (shared by timeline and preview-day selectors). */
+export function sortedTripDays(doc: TripDocument): TripDocument['core']['days'] {
+  return [...doc.core.days].sort((a, b) => a.date.localeCompare(b.date));
+}
+
+export type FocusCountdownSummary = {
+  /** True only when phase === 'during' and focus is a timed stop with departure info. */
+  live: boolean;
+  primaryLabel: string;
+  /** Formatted countdown text when live; strictly null when not live. */
+  primaryValue: string | null;
+  primarySub: string;
+  secondaryKind: 'depart' | 'next-arrival' | 'none';
+  secondaryHeading: string;
+  secondaryStopTitle: string | null;
+  secondaryValueText: string;
+  /** True when showing a placeholder like 待核路线耗时 instead of a clock/countdown. */
+  secondaryValueMuted: boolean;
+  /** Factual lines; countdown strings are never included unless live === true. */
+  secondaryLines: string[];
+  anchorNoteText: string | null;
+};
+
+/**
+ * Pure view model for the focus-card countdown boxes:
+ * - active stop: main countdown = time left until this stop's end; secondary points at next stop / nextAnchor arrival.
+ * - upcoming/next/past focus: main = arrival station buffer countdown; secondary = latest departure (only if leg known).
+ * - Never emits countdown strings when not live, and never renders mustArriveBy as latest departure when leg is unknown.
+ */
+export function summarizeFocusCountdown(timeline: OnTripTimeline): FocusCountdownSummary {
+  const focus = timeline.focus;
+  if (!focus || !focus.timed || !focus.departure) {
+    return {
+      live: false, primaryLabel: '进站余量倒计时', primaryValue: null, primarySub: '',
+      secondaryKind: 'none', secondaryHeading: '', secondaryStopTitle: null,
+      secondaryValueText: '', secondaryValueMuted: false, secondaryLines: [], anchorNoteText: null,
+    };
+  }
+  const live = timeline.phase === 'during';
+  const tz = timeline.timeZone;
+  const dep = focus.departure;
+
+  if (focus.status === 'active' && focus.departMs !== null) {
+    const hintStop = (timeline.next && timeline.next.id !== focus.id && timeline.next.timed && timeline.next.departure ? timeline.next : null)
+      ?? (timeline.nextAnchor && timeline.nextAnchor.id !== focus.id && timeline.nextAnchor.timed && timeline.nextAnchor.departure ? timeline.nextAnchor : null);
+    let secondaryKind: FocusCountdownSummary['secondaryKind'] = 'none';
+    let secondaryHeading = '';
+    let secondaryStopTitle: string | null = null;
+    let secondaryValueText = '';
+    let secondaryValueMuted = false;
+    let secondaryLines: string[] = [];
+    if (hintStop?.departure) {
+      const hd = hintStop.departure;
+      const arriveClock = tripClock(hd.mustArriveBy ?? undefined, tz);
+      secondaryKind = 'next-arrival';
+      secondaryHeading = hintStop.id === timeline.next?.id ? '下一站进站提示' : '下一锁定锚点提示';
+      secondaryStopTitle = hintStop.title;
+      secondaryValueText = live ? (formatCountdown(hd.arriveInMs) ?? '') : `最迟 ${arriveClock} 到站`;
+      const departLine = hd.legMinutes !== null && hd.latestDepartAt
+        ? `建议最晚出发 ${tripClock(hd.latestDepartAt, tz)}${live && hd.departInMs !== null ? `（${formatCountdown(hd.departInMs)}）` : ''}`
+        : '建议最晚出发：待核路线耗时';
+      secondaryLines = [`最迟 ${arriveClock} 到站（预留 ${hd.bufferMinutes} 分钟）`, departLine];
+    } else {
+      secondaryHeading = '后续安排';
+      secondaryValueText = '暂无待赶锚点';
+      secondaryValueMuted = true;
+    }
+    const anchorNoteText = timeline.nextAnchor && timeline.nextAnchor.id !== focus.id && timeline.nextAnchor.id !== hintStop?.id && timeline.nextAnchor.departure
+      ? `下一锁定锚点：${timeline.nextAnchor.title}（${timeline.nextAnchor.timeWindowText}）${live ? ` · 最迟 ${tripClock(timeline.nextAnchor.departure.mustArriveBy ?? undefined, tz)} 到站（余 ${formatCountdown(timeline.nextAnchor.departure.arriveInMs)}）` : ''}`
+      : null;
+    return {
+      live,
+      primaryLabel: '距本站结束还剩',
+      primaryValue: live ? formatCountdown(focus.departMs - timeline.nowMs) : null,
+      primarySub: `本站时段 ${focus.timeWindowText} · 按已排结束时刻计算`,
+      secondaryKind, secondaryHeading, secondaryStopTitle, secondaryValueText, secondaryValueMuted, secondaryLines, anchorNoteText,
+    };
+  }
+
+  const mustArriveClock = tripClock(dep.mustArriveBy ?? undefined, tz);
+  const hasDepartClock = dep.legMinutes !== null && dep.latestDepartAt !== null;
+  const secondaryLines = hasDepartClock
+    ? [...(live && dep.departInMs !== null ? [`距建议出发：${formatCountdown(dep.departInMs)}`] : []), `接驳约 ${dep.legMinutes} 分钟`]
+    : ['最迟到站时刻已知，补充接驳路线后再算最晚出发'];
+  const anchorNoteText = timeline.nextAnchor && timeline.nextAnchor.id !== focus.id && timeline.nextAnchor.departure
+    ? `下一锁定锚点：${timeline.nextAnchor.title}（${timeline.nextAnchor.timeWindowText}）${live ? ` · 最迟 ${tripClock(timeline.nextAnchor.departure.mustArriveBy ?? undefined, tz)} 到站（余 ${formatCountdown(timeline.nextAnchor.departure.arriveInMs)}）` : ''}`
+    : null;
+  return {
+    live,
+    primaryLabel: '进站余量倒计时',
+    primaryValue: live ? formatCountdown(dep.arriveInMs) : null,
+    primarySub: `最迟 ${mustArriveClock} 到站 · 预留 ${dep.bufferMinutes} 分钟`,
+    secondaryKind: 'depart',
+    secondaryHeading: '建议最晚出发',
+    secondaryStopTitle: null,
+    secondaryValueText: hasDepartClock ? tripClock(dep.latestDepartAt!, tz) : '待核路线耗时',
+    secondaryValueMuted: !hasDepartClock,
+    secondaryLines,
+    anchorNoteText,
+  };
+}
+
 /**
  * Pure on-trip timeline projection. Uses only trip `timeZone` and injected clocks (never host-local getters).
  */
@@ -226,18 +330,24 @@ export function computeOnTripTimeline(doc: TripDocument, options: OnTripTimeline
   const timeZone = doc.core.trip.timeZone || DEFAULT_TIME_ZONE;
   const realNowMs = (options.now !== undefined ? toEpochMs(options.now) : null) ?? Date.now();
 
-  const daysSorted = [...doc.core.days].sort((a, b) => a.date.localeCompare(b.date));
+  const daysSorted = sortedTripDays(doc);
   const minDate = daysSorted[0]?.date ?? doc.request.startDate;
   const maxDate = daysSorted.at(-1)?.date
     ?? new Date(Date.parse(`${minDate}T00:00:00Z`) + Math.max(0, doc.request.dayCount - 1) * 86_400_000).toISOString().slice(0, 10);
 
   const real = computePhase(realNowMs, timeZone, minDate, maxDate);
-  let previewMs: number | null = null;
   const pc = options.previewClock;
+  const pcDayId = pc && typeof pc === 'object' && !(pc instanceof Date) ? pc.dayId : undefined;
+  const overrideDayId = pcDayId ?? options.focusDayId;
+  const explicitPcDate = pc && typeof pc === 'object' && !(pc instanceof Date) && !pc.dayId ? pc.date : undefined;
+  const targetDate = pcDayId
+    ? (doc.core.days.find(d => d.id === pcDayId)?.date ?? real.todayDate)
+    : (explicitPcDate ?? (overrideDayId ? (doc.core.days.find(d => d.id === overrideDayId)?.date ?? real.todayDate) : real.todayDate));
+
+  let previewMs: number | null = null;
   if (pc !== null && pc !== undefined) {
-    const pcDayId = typeof pc === 'object' && !(pc instanceof Date) ? pc.dayId : undefined;
-    const fallbackDate = pcDayId ? doc.core.days.find(d => d.id === pcDayId)?.date ?? minDate : real.todayDate;
-    previewMs = resolvePreviewClock(pc, timeZone, fallbackDate);
+    const normalized = pc && typeof pc === 'object' && !(pc instanceof Date) ? { date: targetDate, time: pc.time } : pc;
+    previewMs = resolvePreviewClock(normalized, timeZone, targetDate);
   }
   const isPreview = previewMs !== null;
   const nowMs = previewMs ?? realNowMs;
@@ -246,9 +356,8 @@ export function computeOnTripTimeline(doc: TripDocument, options: OnTripTimeline
   let focusedDay = eff.phase === 'before' ? daysSorted[0]
     : eff.phase === 'after' ? daysSorted.at(-1)
     : daysSorted.find(d => d.date === eff.todayDate) ?? daysSorted.find(d => d.date >= eff.todayDate) ?? daysSorted.at(-1);
-  // Explicit preview dayId pins which day's timeline to inspect while keeping that day's local wall clock.
-  if (pc && typeof pc === 'object' && !(pc instanceof Date) && pc.dayId) {
-    const requested = doc.core.days.find(d => d.id === pc.dayId);
+  if (overrideDayId) {
+    const requested = daysSorted.find(d => d.id === overrideDayId);
     if (requested) focusedDay = requested;
   }
   const focusedDayIndex = focusedDay ? daysSorted.findIndex(d => d.id === focusedDay.id) : -1;
@@ -276,14 +385,14 @@ export function computeOnTripTimeline(doc: TripDocument, options: OnTripTimeline
     let departure: OnTripDepartureInfo | null = null;
     if (hasValidWindow && bufferMinutes !== null) {
       const mustArriveMs = arrivalMs - bufferMinutes * 60_000;
-      const legMinutes = incomingLegMinutes(doc, focusedDay.id, focusedDay.date, visit.id, visit.placeId, index, focusedDay.visitIds);
-      const latestDepartMs = legMinutes !== null ? mustArriveMs - legMinutes * 60_000 : mustArriveMs;
+      const legMinutes = incomingLegMinutes(doc, focusedDay.id, focusedDay.date, visit.placeId, index, focusedDay.visitIds);
+      const latestDepartMs = legMinutes !== null ? mustArriveMs - legMinutes * 60_000 : null;
       departure = {
         bufferMinutes,
         mustArriveBy: new Date(mustArriveMs).toISOString(),
-        latestDepartAt: new Date(latestDepartMs).toISOString(),
+        latestDepartAt: latestDepartMs !== null ? new Date(latestDepartMs).toISOString() : null,
         legMinutes,
-        departInMs: latestDepartMs - nowMs,
+        departInMs: latestDepartMs !== null ? latestDepartMs - nowMs : null,
         arriveInMs: mustArriveMs - nowMs,
         fromLockedAnchor: requiresDepartureSlot(details?.protection),
       };

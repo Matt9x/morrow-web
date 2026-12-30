@@ -65,7 +65,7 @@ export default function App() {
   const [feedback, setFeedback] = useState('');
   const [createTab, setCreateTab] = useState<SetupTab | null>(null);
   const [familyPane, setFamilyPane] = useState<'discovery' | 'repair' | 'replay' | null>(null);
-  const [onTripOpen, setOnTripOpen] = useState(false); const [repairPreset, setRepairPreset] = useState<{ visitId?: string; occasion?: Occasion } | null>(null);
+  const [onTripOpen, setOnTripOpen] = useState(false); const [repairPreset, setRepairPreset] = useState<{ visitId?: string; occasion?: Occasion; dayId?: string } | null>(null);
   const [showEdit, setShowEdit] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState('');
   const [searchText, setSearchText] = useState('');
@@ -209,9 +209,9 @@ export default function App() {
         onPull={sessionReady ? () => { void pullCloudTrips(); } : undefined} /> : undefined} />}
     <Suspense fallback={<p role="status" className="page-width">正在打开家庭出游工具…</p>}>
       {familyPane === 'discovery' && <Discovery onCreate={createFromDiscovery} onClose={() => setFamilyPane(null)}
-        mapConfig={onlineMapConfig} modelAvailable={directModel || gatewayModel} onAskAgent={(text, seed) => void askAgentFromDiscovery(text, seed)} />}
-      {familyPane === 'repair' && doc && <Repair key={`${doc.id}:${repairPreset?.visitId ?? ''}:${repairPreset?.occasion ?? ''}`} initialDayId={dayId} initialVisitId={repairPreset?.visitId} initialOccasion={repairPreset?.occasion} document={doc} onApply={confirmRepair} onEdit={saveEdits} onClose={() => { setRepairPreset(null); setFamilyPane(null); }}
-        mapConfig={onlineMapConfig} modelAvailable={directModel || gatewayModel} onAskAgent={askAgentFromRepair} />}
+        mapConfig={onlineMapConfig} modelAvailable={directModel || gatewayModel} onAskAgent={(text, seed) => { setOnTripOpen(false); void askAgentFromDiscovery(text, seed); }} />}
+      {familyPane === 'repair' && doc && <Repair key={`${doc.id}:${repairPreset?.dayId ?? ''}:${repairPreset?.visitId ?? ''}:${repairPreset?.occasion ?? ''}`} initialDayId={repairPreset?.dayId ?? dayId} initialVisitId={repairPreset?.visitId} initialOccasion={repairPreset?.occasion} document={doc} onApply={confirmRepair} onEdit={saveEdits} onClose={() => { setRepairPreset(null); setFamilyPane(null); }}
+        mapConfig={onlineMapConfig} modelAvailable={directModel || gatewayModel} onAskAgent={(text) => { setOnTripOpen(false); askAgentFromRepair(text); }} />}
       {familyPane === 'replay' && doc && <ConflictReplay key={doc.id} document={doc} onConfirm={confirmRepair} onClose={() => setFamilyPane(null)} />}
     </Suspense>
     {createTab && <TripSetup initialTab={createTab} onClose={() => setCreateTab(null)} onCreate={createTrip} onImport={importTrip} />}
@@ -219,7 +219,7 @@ export default function App() {
     {!doc ? <FirstRun view={view} onReplay={() => void openRepairExample('replay')} onCreate={() => setCreateTab('blank')} onPasteTrip={() => setCreateTab('paste')} onDiscover={() => setFamilyPane('discovery')} onRepairSample={() => void openRepairExample()} onSample={loadSample} onImport={() => fileRef.current?.click()} /> : <>
       <MobileNav mobilePane={mobilePane} onTripOpen={onTripOpen} onToggleOnTrip={() => setOnTripOpen(v => !v)} onSelectPane={pane => { setOnTripOpen(false); selectMobilePane(pane); }} />
       {onTripOpen
-        ? <Suspense fallback={<p role="status" className="page-width">正在打开随行视图…</p>}><TodayView key={doc.id} doc={doc} onSetProtection={setProtection} onOpenBooking={setBookingId} onExit={() => setOnTripOpen(false)} busy={busy} onOpenRepair={({ visitId, occasion }) => { setRepairPreset({ visitId, occasion }); setFamilyPane('repair'); }} /></Suspense>
+        ? <Suspense fallback={<p role="status" className="page-width">正在打开随行视图…</p>}><TodayView key={doc.id} doc={doc} onSetProtection={setProtection} onOpenBooking={setBookingId} onExit={() => setOnTripOpen(false)} busy={busy || routeBusy} onOpenRepair={({ visitId, occasion, dayId: presetDayId }) => { setRepairPreset({ visitId, occasion, dayId: presetDayId }); setFamilyPane('repair'); }} /></Suspense>
         : <div className={'trip-workspace page-width' + (liveIsland ? ' with-world' : '')}>
     <TripIntro doc={doc} dayIndex={dayIndex} view={view} chooseDay={chooseDay} showSide={showSide} setFamilyPane={setFamilyPane}
       busy={busy} isSynthetic={isSynthetic} validation={validation} protectedVisits={protectedVisits} unverifiedVisitCount={unverifiedVisitCount}
