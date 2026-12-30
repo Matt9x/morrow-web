@@ -173,6 +173,13 @@ apps/web/src/providers/trace.test.ts
 apps/web/src/providers/trace.ts
 apps/web/src/providers/weather.test.ts
 apps/web/src/providers/weather.ts
+apps/web/src/share/ShareCardDialog.test.tsx
+apps/web/src/share/ShareCardDialog.tsx
+apps/web/src/share/render-card.test.ts
+apps/web/src/share/render-card.ts
+apps/web/src/share/share-card.css
+apps/web/src/share/share-model.test.ts
+apps/web/src/share/share-model.ts
 apps/web/src/styles.css
 apps/web/src/sync/SessionDialog.tsx
 apps/web/src/sync/SyncConflictDialog.tsx
@@ -250,6 +257,7 @@ packages/web-core/README.md
 packages/web-core/package.json
 packages/web-core/src/backup.ts
 packages/web-core/src/document.ts
+packages/web-core/src/ics.ts
 packages/web-core/src/index.ts
 packages/web-core/src/mutations.ts
 packages/web-core/src/protection.ts
@@ -266,6 +274,7 @@ packages/web-core/test/alpha-guards.test.ts
 packages/web-core/test/core.test.ts
 packages/web-core/test/drive-and-privacy.test.ts
 packages/web-core/test/family-trip.test.ts
+packages/web-core/test/ics.test.ts
 packages/web-core/test/pool-checklist-notes.test.ts
 packages/web-core/test/protection.test.ts
 packages/web-core/test/repair-policy.test.ts
@@ -367,6 +376,7 @@ services/planner-api/test/sync-and-security.test.mjs
 services/planner-api/test/weather.test.mjs
 services/planner-api/tsconfig.json
 test/web-e2e/alpha-static.spec.ts
+test/web-e2e/calendar-share.spec.ts
 test/web-e2e/collections.spec.ts
 test/web-e2e/connections-trace.spec.ts
 test/web-e2e/editions/editions.spec.ts

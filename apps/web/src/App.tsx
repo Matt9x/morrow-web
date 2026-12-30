@@ -21,6 +21,7 @@ import { listGatewayAgentRuns, pullGatewayRunTrace } from './providers/trace';
 import { normalizeBrowserRunTrace } from './conversation/trace-format';
 import type { TraceSource } from './conversation/TracePanel';
 import BookingDialog from './booking/BookingDialog';
+import ShareCardDialog from './share/ShareCardDialog';
 import { EditionStage, useEdition, useReadingProgress } from './editions/Edition';
 import { islandCity } from './island3d/cities';
 import { selectAlternativeProposal } from './conversation/suggestions';
@@ -56,6 +57,7 @@ export default function App() {
   const [rightView, setRightView] = useState<'map' | 'assistant' | null>(null);
   const [connections, setConnections] = useState(readConnections);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
   const [bookingId, setBookingId] = useState<string | null>(null);
   const [pinned, setPinned] = useState<ReviewFocus | null>(null);
   const [hovered, setHovered] = useState<ReviewFocus | null>(null);
@@ -91,7 +93,7 @@ export default function App() {
     abortRef, currentTrip, sessionReadyRef, sessionActorIdRef, busy, setProposal, setTrace, setTempUnlocks, scheduleSyncPushRef,
   });
   const { doc, setDoc, trips, store, resumeTrip, loadState, lastOp, setLastOp, soundOn, toggleSound, pulse, entering, shifting, flashPulse, flashShift, edit, setProtection } = workspace;
-  const { createTrip, importTrip, createFromDiscovery, openRepairExample, confirmRepair, saveEdits, sampleFor, loadSample, undo, exportJson, exportWithExtras, setExportWithExtras, exportMd, importJson, effectiveActorForDoc } = workspace;
+  const { createTrip, importTrip, createFromDiscovery, openRepairExample, confirmRepair, saveEdits, sampleFor, loadSample, undo, exportJson, exportWithExtras, setExportWithExtras, exportMd, exportCalendar, importJson, effectiveActorForDoc } = workspace;
   const currentDay = doc?.core.days.find((d) => d.id === dayId) ?? doc?.core.days[0];
   const money = (minor: number) => displayMoney(minor, doc?.core.trip.currency ?? DEFAULT_CURRENCY);
   const clockLabel = (value: string) => tripClock(value, doc?.core.trip.timeZone ?? DEFAULT_TIME_ZONE);
@@ -272,9 +274,10 @@ export default function App() {
           </aside>
         </main>
     <WorkspaceFooter feedback={feedback} exportWithExtras={exportWithExtras} setExportWithExtras={setExportWithExtras}
-      exportMd={exportMd} exportJson={exportJson} fileRef={fileRef} />
+      exportMd={exportMd} exportIcs={exportCalendar} exportJson={exportJson} openShareCard={() => setShareOpen(true)} fileRef={fileRef} />
       </div>}
 
+      {shareOpen && <ShareCardDialog key={doc.id} doc={doc} initialDayId={currentDay?.id} initialStyle={view === 'island' ? 'island' : 'rail'} onClose={() => setShareOpen(false)} />}
       {bookingId && <BookingDialog doc={doc} visitId={bookingId} onClose={() => setBookingId(null)} onSave={async changes => {
         await saveEdits(changes);
         flashPulse(bookingId, 'lock'); if (view === 'classic') tactileSound.play('lock'); else tactileSound.perform(view, 'lock'); setBookingId(null); setFeedback('已保存预订并锁定');
