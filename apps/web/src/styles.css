@@ -617,7 +617,7 @@ html:has(dialog[open]) .cursor-follower--root { opacity: 0 !important; }
   .brand-en { font-size: 12px; }
   .trip-switcher { position: static; padding-inline-start: 8px; }
   .trip-switcher .trip-switch-button { max-width: min(38vw, 200px); }
-  .crumb-label, .top-actions .desktop-ai-toggle, .undo-label { display: none; }
+  .crumb-label, .top-actions .desktop-ai-toggle, .undo-label, .today-entry-label { display: none; }
   .trip-menu { inset: calc(100% + 4px) var(--page-gutter) auto auto; }
   .top-actions [data-slot="button"] { width: 44px; height: 44px; padding: 0; }
 
@@ -667,7 +667,7 @@ html:has(dialog[open]) .cursor-follower--root { opacity: 0 !important; }
     inset: auto 0 0;
     display: grid;
     height: calc(var(--mobile-nav-height) + env(safe-area-inset-bottom));
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 4px;
     padding: 5px var(--page-gutter) calc(5px + env(safe-area-inset-bottom));
     border-block-start: 1px solid var(--line);

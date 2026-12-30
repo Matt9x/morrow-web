@@ -70,7 +70,7 @@ for (const edition of editions) {
       const { firstVisit } = await chooseSecondDayAndProtectFirst(page);
       const mobile = size.width < 760;
       if (mobile) {
-        await expect(page.getByRole('navigation', { name: '手机视图' }).getByRole('button')).toHaveText(['行程', '路线', '对话']);
+        await expect(page.getByRole('navigation', { name: '手机视图' }).getByRole('button')).toHaveText(['行程', '路线', '对话', '随行']);
       }
       await openConversation(page, mobile);
       const card = page.locator('.proposal-review');

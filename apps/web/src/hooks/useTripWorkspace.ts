@@ -175,8 +175,8 @@ export function useTripWorkspace(opts: WorkspaceOptions) {
     return next;
   };
 
-  const setProtection = async (visitId: string, locked: boolean, reason?: ProtectionReason) => {
-    if (!doc || !store || busy) return;
+  const setProtection = async (visitId: string, locked: boolean, reason?: ProtectionReason): Promise<boolean> => {
+    if (!doc || !store || busy) return false;
     const wasLocked = isLocked(doc.visitDetails[visitId]?.protection);
     try {
       const operationId = opId();
@@ -191,7 +191,8 @@ export function useTripWorkspace(opts: WorkspaceOptions) {
         else tactileSound.perform(view, locked ? 'lock' : 'unlock');
         flashPulse(visitId, locked ? 'lock' : 'unlock');
       }
-    } catch (e) { setError(errText(e)); }
+      return true;
+    } catch (e) { setError(errText(e)); return false; }
   };
 
   const createTrip = async (request: TripRequest) => {

@@ -39,6 +39,39 @@ function existingStops(doc: TripDocument, dayId: string): Stop[] {
 }
 export const emptyJourney = (): Journey => ({ minutes: null, walking: null });
 
+/**
+ * True when a visit can be preselected as a non-destructive Repair target for the given occasion:
+ * never locked, and for replace/remove never protected by hard must-visit constraints.
+ */
+export function canRepairTargetForOccasion(doc: TripDocument, visitId: string | undefined, occasion: Occasion): boolean {
+  if (!visitId) return false;
+  const visit = doc.core.visits.find(v => v.id === visitId);
+  if (!visit || isLocked(doc.visitDetails[visit.id]?.protection)) return false;
+  const placeName = doc.core.places.find(p => p.id === visit.placeId)?.name ?? "";
+  const hardMustVisit = Boolean(doc.visitDetails[visit.id]?.mustVisit) || doc.request.mustVisit.includes(placeName);
+  return occasion === "add" || !hardMustVisit;
+}
+
+export type InitialRepairSelection = { targetId: string; occasion: Occasion };
+const OCCASIONS: readonly Occasion[] = ["rain", "fatigue", "add"];
+
+/**
+ * Resolves Repair initial target & occasion with legacy fallback.
+ * Preselected visits must be unlocked and not protected by hard must-visit constraints
+ * for replace/remove occasions. Pure and offline: never mutates protection or triggers requests.
+ */
+export function resolveInitialRepairSelection(
+  doc: TripDocument,
+  init: { initialDayId?: string; initialVisitId?: string; initialOccasion?: Occasion } = {},
+): InitialRepairSelection {
+  const visits = doc.core.days.flatMap(day => day.visitIds.map(id => doc.core.visits.find(v => v.id === id)!)).filter(Boolean);
+  const unlocked = visits.filter(v => !isLocked(doc.visitDetails[v.id]?.protection) && !doc.visitDetails[v.id]?.mustVisit);
+  const fallbackTarget = unlocked.find(v => v.dayId === init.initialDayId) ?? unlocked[0] ?? visits[0];
+  const occasion: Occasion = init.initialOccasion && OCCASIONS.includes(init.initialOccasion) ? init.initialOccasion : "rain";
+  if (canRepairTargetForOccasion(doc, init.initialVisitId, occasion)) return { targetId: init.initialVisitId!, occasion };
+  return { targetId: fallbackTarget?.id ?? "", occasion };
+}
+
 export function suggestLocalAlternatives(doc: TripDocument, targetId: string, occasion: Occasion): Alternative[] {
   const target = doc.core.visits.find(v => v.id === targetId);
   if (!target) return [];

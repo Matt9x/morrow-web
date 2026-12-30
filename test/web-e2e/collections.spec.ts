@@ -110,7 +110,7 @@ test('pool, checklists and private notes work in workbench with undo, lock guard
   // 7. Mobile layout stays clean and free of horizontal overflow with collections expanded.
   await page.getByRole('button', { name: '关闭错误提示' }).count().then(async count => { if (count) await page.getByRole('button', { name: '关闭错误提示' }).click(); });
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(page.getByRole('navigation', { name: '手机视图' }).getByRole('button')).toHaveText(['行程', '路线', '对话']);
+  await expect(page.getByRole('navigation', { name: '手机视图' }).getByRole('button')).toHaveText(['行程', '路线', '对话', '随行']);
   await page.getByRole('navigation', { name: '手机视图' }).getByRole('button', { name: '行程', exact: true }).click();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });

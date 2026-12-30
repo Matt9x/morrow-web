@@ -1,4 +1,4 @@
-import { ChevronDown, MessageCircle, Plus, Undo2, Unplug, Volume2, VolumeX } from 'lucide-react';
+import { ChevronDown, MessageCircle, Navigation, Plus, Undo2, Unplug, Volume2, VolumeX } from 'lucide-react';
 import type { PlanProposal, TripDocument } from '@morrow/web-core';
 import { Button } from '@/components/ui/button';
 import { BrandMark } from '@/components/brand-mark';
@@ -16,10 +16,11 @@ type TopBarProps = {
   openSessionDialog: (presetError?: string) => void; setDismissedConflictIds: (ids: string[]) => void; setConflictNotice: (msg: string) => void;
   edition: ReturnType<typeof useEdition>; undo: () => Promise<void>; lastOp: string | null; showSide: (pane: 'map' | 'assistant') => void;
   modeLabel: string; setSettingsOpen: (v: boolean) => void; soundOn: boolean; toggleSound: () => void;
+  onTripOpen?: boolean; onToggleOnTrip?: () => void;
 };
 
 export function TopBar(props: TopBarProps) {
-  const { doc, resumeTrip, setDoc, trips, busy, routeBusy, menuOpen, setMenuOpen, setLastOp, setProposal, setCreateTab, view, sampleFor, loadSample, setFamilyPane, openRepairExample, syncStatusSummary, pullCloudTrips, pushCurrentToCloud, openSessionDialog, setDismissedConflictIds, setConflictNotice, edition, undo, lastOp, showSide, modeLabel, setSettingsOpen, soundOn, toggleSound } = props;
+  const { doc, resumeTrip, setDoc, trips, busy, routeBusy, menuOpen, setMenuOpen, setLastOp, setProposal, setCreateTab, view, sampleFor, loadSample, setFamilyPane, openRepairExample, syncStatusSummary, pullCloudTrips, pushCurrentToCloud, openSessionDialog, setDismissedConflictIds, setConflictNotice, edition, undo, lastOp, showSide, modeLabel, setSettingsOpen, soundOn, toggleSound, onTripOpen = false, onToggleOnTrip } = props;
   return (<>
     <header className="topbar">
       <div className="topbar-inner page-width">
@@ -59,6 +60,9 @@ export function TopBar(props: TopBarProps) {
         <div className="top-actions">
           {doc && <>
             <Button variant="ghost" onClick={() => void undo()} disabled={!lastOp || busy || routeBusy} aria-label="撤销上一项修改" title="撤销上一项修改"><Undo2 data-icon="inline-start" /><span className="undo-label">撤销</span></Button>
+            {onToggleOnTrip && <Button variant={onTripOpen ? 'default' : 'outline'} className="today-entry-button" aria-pressed={onTripOpen} aria-label={onTripOpen ? '退出随行视图' : '进入随行视图'} title="当日随行视图" onClick={onToggleOnTrip}>
+              <Navigation data-icon="inline-start" /><span className="today-entry-label">{onTripOpen ? '退出随行' : '随行'}</span>
+            </Button>}
             <Button variant="outline" className="desktop-ai-toggle" onClick={() => showSide('assistant')} aria-controls="trip-assistant">
               <MessageCircle />打开对话
             </Button>

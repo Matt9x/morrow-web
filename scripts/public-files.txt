@@ -86,6 +86,7 @@ apps/web/src/family-repair/Repair.tsx
 apps/web/src/family-repair/assess.ts
 apps/web/src/family-repair/online.test.ts
 apps/web/src/family-repair/online.ts
+apps/web/src/family-repair/repair-initial.test.tsx
 apps/web/src/family-repair/repair.css
 apps/web/src/family-repair/repair.test.ts
 apps/web/src/family-repair/sample.ts
@@ -145,6 +146,11 @@ apps/web/src/island3d/water.ts
 apps/web/src/island3d/world.css
 apps/web/src/lib/utils.ts
 apps/web/src/main.tsx
+apps/web/src/on-trip/TodayView.tsx
+apps/web/src/on-trip/on-trip.css
+apps/web/src/on-trip/timeline.test.ts
+apps/web/src/on-trip/timeline.ts
+apps/web/src/on-trip/today-view.test.tsx
 apps/web/src/planning/WorkbenchCollections.tsx
 apps/web/src/planning/collections.css
 apps/web/src/planning/collections.test.tsx
@@ -186,6 +192,7 @@ apps/web/src/workbench/ConstraintsDialog.tsx
 apps/web/src/workbench/EditVisitDialog.tsx
 apps/web/src/workbench/FirstRun.tsx
 apps/web/src/workbench/ItineraryPane.tsx
+apps/web/src/workbench/MobileNav.tsx
 apps/web/src/workbench/TopBar.tsx
 apps/web/src/workbench/WorkbenchSections.tsx
 apps/web/src/workbench/shared.ts
@@ -359,6 +366,7 @@ test/web-e2e/connections-trace.spec.ts
 test/web-e2e/editions/editions.spec.ts
 test/web-e2e/family-online.spec.ts
 test/web-e2e/family-pilot.spec.ts
+test/web-e2e/on-trip.spec.ts
 test/web-e2e/protection.spec.ts
 test/web-e2e/restart.spec.ts
 test/web-e2e/sync-lan.spec.ts
