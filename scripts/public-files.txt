@@ -90,6 +90,11 @@ apps/web/src/family-repair/repair.css
 apps/web/src/family-repair/repair.test.ts
 apps/web/src/family-repair/sample.ts
 apps/web/src/family-sources.ts
+apps/web/src/hooks/useAssistantRunner.ts
+apps/web/src/hooks/useLanSync.ts
+apps/web/src/hooks/usePlaceRoutes.ts
+apps/web/src/hooks/useTripWorkspace.ts
+apps/web/src/hooks/useWorkbenchNavigation.ts
 apps/web/src/island3d/LakeWorld.tsx
 apps/web/src/island3d/Scene.tsx
 apps/web/src/island3d/assets/chengdu.glb
@@ -176,6 +181,14 @@ apps/web/src/ui/scroll-stage.ts
 apps/web/src/ui/tactile-sound.test.ts
 apps/web/src/ui/tactile-sound.ts
 apps/web/src/vite-env.d.ts
+apps/web/src/workbench/Amap2DView.tsx
+apps/web/src/workbench/ConstraintsDialog.tsx
+apps/web/src/workbench/EditVisitDialog.tsx
+apps/web/src/workbench/FirstRun.tsx
+apps/web/src/workbench/ItineraryPane.tsx
+apps/web/src/workbench/TopBar.tsx
+apps/web/src/workbench/WorkbenchSections.tsx
+apps/web/src/workbench/shared.ts
 apps/web/tsconfig.json
 apps/web/vite.config.ts
 compose.yaml
