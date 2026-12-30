@@ -39,6 +39,31 @@ function existingStops(doc: TripDocument, dayId: string): Stop[] {
 }
 export const emptyJourney = (): Journey => ({ minutes: null, walking: null });
 
+export type InitialRepairSelection = { targetId: string; occasion: Occasion };
+const OCCASIONS: readonly Occasion[] = ["rain", "fatigue", "add"];
+
+/**
+ * Resolves Repair initial target & occasion with legacy fallback.
+ * Preselected visits must be unlocked and not protected by hard must-visit constraints
+ * for replace/remove occasions. Pure and offline: never mutates protection or triggers requests.
+ */
+export function resolveInitialRepairSelection(
+  doc: TripDocument,
+  init: { initialDayId?: string; initialVisitId?: string; initialOccasion?: Occasion } = {},
+): InitialRepairSelection {
+  const visits = doc.core.days.flatMap(day => day.visitIds.map(id => doc.core.visits.find(v => v.id === id)!)).filter(Boolean);
+  const unlocked = visits.filter(v => !isLocked(doc.visitDetails[v.id]?.protection) && !doc.visitDetails[v.id]?.mustVisit);
+  const fallbackTarget = unlocked.find(v => v.dayId === init.initialDayId) ?? unlocked[0] ?? visits[0];
+  const occasion: Occasion = init.initialOccasion && OCCASIONS.includes(init.initialOccasion) ? init.initialOccasion : "rain";
+  const candidate = init.initialVisitId ? visits.find(v => v.id === init.initialVisitId) : undefined;
+  if (candidate && !isLocked(doc.visitDetails[candidate.id]?.protection)) {
+    const placeName = doc.core.places.find(p => p.id === candidate.placeId)?.name ?? "";
+    const hardMustVisit = Boolean(doc.visitDetails[candidate.id]?.mustVisit) || doc.request.mustVisit.includes(placeName);
+    if (occasion === "add" || !hardMustVisit) return { targetId: candidate.id, occasion };
+  }
+  return { targetId: fallbackTarget?.id ?? "", occasion };
+}
+
 export function suggestLocalAlternatives(doc: TripDocument, targetId: string, occasion: Occasion): Alternative[] {
   const target = doc.core.visits.find(v => v.id === targetId);
   if (!target) return [];

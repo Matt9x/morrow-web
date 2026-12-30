@@ -86,6 +86,7 @@ apps/web/src/family-repair/Repair.tsx
 apps/web/src/family-repair/assess.ts
 apps/web/src/family-repair/online.test.ts
 apps/web/src/family-repair/online.ts
+apps/web/src/family-repair/repair-initial.test.tsx
 apps/web/src/family-repair/repair.css
 apps/web/src/family-repair/repair.test.ts
 apps/web/src/family-repair/sample.ts

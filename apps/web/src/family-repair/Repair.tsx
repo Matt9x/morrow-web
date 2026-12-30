@@ -2,15 +2,17 @@ import { useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { createId, isLocked, readProtection, type PlanChange, type PlanProposal, type TripDocument } from '@morrow/web-core';
 import { createOnlineMapAdapter, type OnlineMapConfig } from '../providers/online-map';
-import { assessRepair, at, emptyJourney, localClock as clock, place, rankReviews, suggestLocalAlternatives, type Alternative, type Occasion, type Review } from './assess';
+import { assessRepair, at, emptyJourney, localClock as clock, place, rankReviews, resolveInitialRepairSelection, suggestLocalAlternatives, type Alternative, type Occasion, type Review } from './assess';
 import { buildRepairAgentPrompt, candidateFromCore, hasUsableCoordinate, measureRepairLegs, repairNeighborContext, searchNearbyRepairCandidates } from './online';
 import { sampleOptions } from './sample';
 import './repair.css';
 export { createFamilySample } from './sample';
-export { assessRepair, rankReviews } from './assess';
+export { assessRepair, rankReviews, resolveInitialRepairSelection } from './assess';
+export type { Occasion } from './assess';
 
 type Props = {
-  document: TripDocument; initialDayId?: string; onApply: (p: PlanProposal) => Promise<void>; onEdit: (changes: PlanChange[]) => Promise<void>; onClose: () => void;
+  document: TripDocument; initialDayId?: string; initialVisitId?: string; initialOccasion?: Occasion;
+  onApply: (p: PlanProposal) => Promise<void>; onEdit: (changes: PlanChange[]) => Promise<void>; onClose: () => void;
   mapConfig?: OnlineMapConfig | null; modelAvailable?: boolean; onAskAgent?: (prompt: string) => void;
 };
 const occasions: Record<Occasion, string> = { rain: '下雨换室内', fatigue: '减少剩余步行', add: '想加一个地点' };
@@ -22,7 +24,7 @@ function fresh(occasion: Occasion): Alternative {
 function Measure({ label, value, onChange }: { label: string; value: number | null; onChange: (v: number | null) => void }) {
   return <label>{label}<input type="number" min="0" step="1" placeholder="未知" value={value ?? ''} onChange={e => onChange(n(e.target.value))} /></label>;
 }
-export default function Repair({ document: doc, initialDayId, onApply, onEdit, onClose, mapConfig, modelAvailable = false, onAskAgent }: Props) {
+export default function Repair({ document: doc, initialDayId, initialVisitId, initialOccasion, onApply, onEdit, onClose, mapConfig, modelAvailable = false, onAskAgent }: Props) {
   const localClock = (value?: string) => clock(value, doc.core.trip.timeZone);
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -31,13 +33,12 @@ export default function Repair({ document: doc, initialDayId, onApply, onEdit, o
     return () => { if (el?.open) el.close(); };
   }, []);
   const visits = doc.core.days.flatMap(day => day.visitIds.map(id => doc.core.visits.find(v => v.id === id)!));
-  const unlocked = visits.filter(v => !isLocked(doc.visitDetails[v.id]?.protection) && !doc.visitDetails[v.id]?.mustVisit);
-  const initialTarget = unlocked.find(v => v.dayId === initialDayId) ?? unlocked[0] ?? visits[0];
-  const [targetId, setTarget] = useState(initialTarget?.id ?? '');
-  const [occasion, setOccasion] = useState<Occasion>('rain');
+  const initialSelection = resolveInitialRepairSelection(doc, { initialDayId, initialVisitId, initialOccasion });
+  const [targetId, setTarget] = useState(initialSelection.targetId);
+  const [occasion, setOccasion] = useState<Occasion>(initialSelection.occasion);
   const [limit, setLimit] = useState<number | null>(600);
   const [options, setOptions] = useState<Alternative[]>([]);
-  const [custom, setCustom] = useState<Alternative>(() => fresh('rain'));
+  const [custom, setCustom] = useState<Alternative>(() => fresh(initialSelection.occasion));
   const editor = useRef<HTMLDetailsElement>(null);
   const [reviews, setReviews] = useState<Review[]>([]);
   const [error, setError] = useState('');
