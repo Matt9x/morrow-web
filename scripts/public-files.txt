@@ -319,9 +319,15 @@ services/planner-api/evals/sandbox.ts
 services/planner-api/evals/scorer.ts
 services/planner-api/package.json
 services/planner-api/src/app.ts
+services/planner-api/src/config.ts
 services/planner-api/src/errors.ts
 services/planner-api/src/planner.ts
 services/planner-api/src/route-query.ts
+services/planner-api/src/routes/map-proxy.ts
+services/planner-api/src/routes/plan-runs.ts
+services/planner-api/src/routes/session.ts
+services/planner-api/src/routes/sync.ts
+services/planner-api/src/security.ts
 services/planner-api/src/server.ts
 services/planner-api/src/storage.ts
 services/planner-api/src/sync-projection.ts
