@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import {
-  applyChanges, createId, createSampleTrip, createTripDocument, exportBackup, exportMarkdown, importBackup, isLocked, resolveActorId,
+  applyChanges, createId, createSampleTrip, createTripDocument, exportBackup, exportIcs, exportMarkdown, importBackup, isLocked, resolveActorId,
 } from '@morrow/web-core';
 import type { PlanChange, PlanProposal, ProtectionReason, TripDocument, TripRequest } from '@morrow/web-core';
 import { openTripStore } from '@morrow/web-store';
@@ -285,6 +285,11 @@ export function useTripWorkspace(opts: WorkspaceOptions) {
   const [exportWithExtras, setExportWithExtras] = useState(false);
   const exportMd = () => doc && download(`${doc.request.city || 'morrow'}-行程.md`,
     exportMarkdown(doc, { includeSharedChecklist: exportWithExtras, includeUnscheduledPlaces: exportWithExtras }), 'text/markdown;charset=utf-8');
+  const exportCalendar = () => {
+    if (!doc) return;
+    download(`${doc.request.city || 'morrow'}-行程日历.ics`, exportIcs(doc), 'text/calendar;charset=utf-8');
+    setFeedback('已导出日历（.ics），不含私人信息');
+  };
   const importJson = async (file: File) => {
     if (!store) return;
     setImportError('');
@@ -297,6 +302,6 @@ export function useTripWorkspace(opts: WorkspaceOptions) {
     soundOn, toggleSound, pulse, entering, shifting, flashPulse, startEntrance, flashShift,
     persist, saveEditsFor, saveEdits, edit, setProtection, effectiveActorForDoc,
     createTrip, importTrip, createFromDiscovery, openRepairExample, confirmRepair, sampleFor, loadSample, undo,
-    exportJson, exportWithExtras, setExportWithExtras, exportMd, importJson,
+    exportJson, exportWithExtras, setExportWithExtras, exportMd, exportCalendar, importJson,
   };
 }

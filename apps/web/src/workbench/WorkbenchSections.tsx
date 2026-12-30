@@ -3,7 +3,7 @@ import { DEFAULT_CURRENCY, displayMoney } from '@morrow/web-core';
 import type { TripDocument, ValidationFinding, ValidationResult } from '@morrow/web-core';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { Download, HardDrive, Upload } from 'lucide-react';
+import { CalendarPlus, Download, HardDrive, Share2, Upload } from 'lucide-react';
 import { Count, RailPrint, type Edition } from '../editions/Edition';
 import { Amap2DView } from './Amap2DView';
 import { dateLabel, type ClientConfig, type FocusTarget, type Pane, type ReviewFocus } from './shared';
@@ -130,9 +130,9 @@ export function MapRoutePane(props: MapRoutePaneProps) {
   </>);
 }
 
-export function WorkspaceFooter({ feedback, exportWithExtras, setExportWithExtras, exportMd, exportJson, fileRef }: {
+export function WorkspaceFooter({ feedback, exportWithExtras, setExportWithExtras, exportMd, exportIcs, exportJson, openShareCard, fileRef }: {
   feedback: string; exportWithExtras: boolean; setExportWithExtras: (v: boolean) => void;
-  exportMd: () => void; exportJson: () => void; fileRef: { current: HTMLInputElement | null };
+  exportMd: () => void; exportIcs: () => void; exportJson: () => void; openShareCard: () => void; fileRef: { current: HTMLInputElement | null };
 }) {
   return (<>
         <footer className="workspace-footer">
@@ -142,7 +142,9 @@ export function WorkspaceFooter({ feedback, exportWithExtras, setExportWithExtra
               <input type="checkbox" checked={exportWithExtras} onChange={event => setExportWithExtras(event.target.checked)} />含待排与共享清单
             </label>
             <Button variant="ghost" size="sm" onClick={exportMd}><Download data-icon="inline-start" />导出 Markdown</Button>
+            <Button variant="ghost" size="sm" onClick={exportIcs}><CalendarPlus data-icon="inline-start" />导出日历（.ics）</Button>
             <Button variant="ghost" size="sm" onClick={exportJson}><Download data-icon="inline-start" />备份 JSON</Button>
+            <Button variant="ghost" size="sm" onClick={openShareCard}><Share2 data-icon="inline-start" />分享长图</Button>
             <Button variant="ghost" size="sm" onClick={() => fileRef.current?.click()}><Upload data-icon="inline-start" />导入副本</Button>
           </div>
         </footer>

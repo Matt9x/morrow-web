@@ -9,4 +9,6 @@ export { createTripDocument, publicTripDocument, cloneTripDocument, resolveActor
 export { validatePlan, protectedAnchorFindings } from './validation.ts';
 export { applyChanges, applyProposal, reviewWithExceptions, setStopProtection, restoreDocument } from './mutations.ts';
 export { exportBackup, importBackup, exportMarkdown } from './backup.ts';
+export { exportIcs } from './ics.ts';
+export type { IcsExportOptions } from './ics.ts';
 export { createSampleTrip } from './samples.ts';

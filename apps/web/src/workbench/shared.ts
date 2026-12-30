@@ -49,6 +49,11 @@ export type FocusTarget = { kind: 'visit' | 'route' | 'trip'; id: string };
 export type ReviewFocus = { source: 'proposal' | 'trip'; item: ReviewTarget };
 export const escapeSelector = (value: string) => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(value) : value);
 
-export const download = (filename: string, contents: string, type: string) => {
-  const url = URL.createObjectURL(new Blob([contents], { type })); const anchor = document.createElement('a'); anchor.href = url; anchor.download = filename; anchor.click(); URL.revokeObjectURL(url);
+export const download = (filename: string, contents: string | Blob, type: string) => {
+  const blob = typeof contents === 'string' ? new Blob([contents], { type }) : contents;
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url; anchor.download = filename;
+  document.body.append(anchor); anchor.click(); anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 };

@@ -353,3 +353,32 @@ test('a stale conversation in a second tab cannot overwrite a booking', async ({
   expect(await trip(other)).toEqual(saved);
   await other.close();
 });
+
+test('calendar .ics and 2x share long image export offline under the /morrow-web/ subpath', async ({ page }) => {
+  const paths: string[] = [];
+  page.on('request', request => paths.push(new URL(request.url()).pathname));
+
+  const icsDownloadPromise = page.waitForEvent('download');
+  await button(page, '导出日历（.ics）').click();
+  const icsDownload = await icsDownloadPromise;
+  const ics = await readFile((await icsDownload.path())!, 'utf8');
+  expect(ics).toContain('BEGIN:VCALENDAR');
+  expect(ics).toContain('END:VEVENT');
+
+  await button(page, '分享长图').click();
+  const dialog = page.getByRole('dialog');
+  const canvas = dialog.getByRole('img', { name: '分享长图实时预览' });
+  await expect(canvas).toHaveAttribute('data-ready', 'true');
+  const singleHeight = await canvas.evaluate((el: HTMLCanvasElement) => el.height);
+
+  await dialog.getByRole('group', { name: '分享风格' }).getByRole('button', { name: '票根', exact: true }).click();
+  await dialog.getByRole('group', { name: '分享范围' }).getByRole('button', { name: '全程', exact: true }).click();
+  await expect.poll(() => canvas.evaluate((el: HTMLCanvasElement) => el.height)).toBeGreaterThan(singleHeight);
+
+  const pngDownloadPromise = page.waitForEvent('download');
+  await dialog.getByRole('button', { name: '下载 PNG', exact: true }).click();
+  const pngDownload = await pngDownloadPromise;
+  const buffer = await readFile((await pngDownload.path())!);
+  expect(buffer.readUInt32BE(16)).toBe(2160);
+  expect(paths.filter(path => !path.startsWith('/morrow-web/') || path.includes('/api/'))).toEqual([]);
+});
