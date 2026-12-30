@@ -3,7 +3,7 @@ import type { SetupTab } from '@/trip-setup/draft';
 import type { OnlineMapConfig } from './providers/online-map';
 import { Conversation } from './conversation/Conversation';
 import { sessionFailureText } from './providers/session';
-import { CalendarDays, Compass, Map as MapIcon, MessageCircle, Route, X } from 'lucide-react';
+import { Compass, MessageCircle, Route, X } from 'lucide-react';
 import { createId, DEFAULT_CURRENCY, DEFAULT_TIME_ZONE, displayMoney, isLocked, resolveActorId, tripClock, validatePlan } from '@morrow/web-core';
 import type { PlaceCandidate, PlanProposal, TripDocument } from '@morrow/web-core';
 import { Alert } from '@/components/ui/alert';
@@ -35,11 +35,14 @@ import { EditVisitDialog } from './workbench/EditVisitDialog';
 import { ConstraintsDialog } from './workbench/ConstraintsDialog';
 import { ItineraryPane } from './workbench/ItineraryPane';
 import { TopBar } from './workbench/TopBar';
+import { MobileNav } from './workbench/MobileNav';
 import { DayNav, MapRoutePane, TripIntro, WorkspaceFooter } from './workbench/WorkbenchSections';
 import { staticDemo, type Pane, type ReviewFocus } from './workbench/shared';
+import type { Occasion } from './family-repair/assess';
 
 const Discovery = lazy(() => import('./family-discovery/Discovery.tsx'));
 const Repair = lazy(() => import('./family-repair/Repair.tsx'));
+const TodayView = lazy(() => import('./on-trip/TodayView'));
 const ConflictReplay = lazy(() => import('./family-repair/ConflictReplay.tsx'));
 
 export default function App() {
@@ -62,6 +65,7 @@ export default function App() {
   const [feedback, setFeedback] = useState('');
   const [createTab, setCreateTab] = useState<SetupTab | null>(null);
   const [familyPane, setFamilyPane] = useState<'discovery' | 'repair' | 'replay' | null>(null);
+  const [onTripOpen, setOnTripOpen] = useState(false); const [repairPreset, setRepairPreset] = useState<{ visitId?: string; occasion?: Occasion } | null>(null);
   const [showEdit, setShowEdit] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState('');
   const [searchText, setSearchText] = useState('');
@@ -154,6 +158,7 @@ export default function App() {
   };
   const viewerActorId = doc ? resolveActorId(doc.core, sessionReady ? sessionActorId : undefined) : undefined;
   useEffect(clearReview, [doc?.id, doc?.revision]);
+  useEffect(() => { if (familyPane !== 'repair') setRepairPreset(null); }, [familyPane]);
 
   const placeRoutes = usePlaceRoutes({
     canSearch, doc, busy, currentTrip, setDoc, setTrips: workspace.setTrips, setLastOp, currentDay, dayVisits, missingLegs, clockLabel, searchText, setSearchText, places, setPlaces, manualPlace, setManualPlace,
@@ -191,8 +196,9 @@ export default function App() {
       sampleFor={sampleFor} loadSample={loadSample} setFamilyPane={setFamilyPane} openRepairExample={openRepairExample}
       syncStatusSummary={syncStatusSummary} pullCloudTrips={pullCloudTrips} pushCurrentToCloud={pushCurrentToCloud}
       openSessionDialog={openSessionDialog} setDismissedConflictIds={setDismissedConflictIds} setConflictNotice={setConflictNotice}
-      edition={edition} undo={undo} lastOp={lastOp} showSide={showSide} modeLabel={modeLabel}
-      setSettingsOpen={setSettingsOpen} soundOn={soundOn} toggleSound={toggleSound}
+      edition={edition} undo={undo} lastOp={lastOp} modeLabel={modeLabel}
+      setSettingsOpen={setSettingsOpen} soundOn={soundOn} toggleSound={toggleSound} onTripOpen={onTripOpen} onToggleOnTrip={() => setOnTripOpen(v => !v)}
+      showSide={pane => { setOnTripOpen(false); showSide(pane); }}
     />
     {settingsOpen && <ConnectionDrawer onClose={() => setSettingsOpen(false)} onChange={config => switchConnections(config)} onTest={testConnections}
       onGateway={gatewayModel && !useGateway ? () => { switchConnections(connections, true); setSettingsOpen(false); } : undefined}
@@ -204,19 +210,17 @@ export default function App() {
     <Suspense fallback={<p role="status" className="page-width">正在打开家庭出游工具…</p>}>
       {familyPane === 'discovery' && <Discovery onCreate={createFromDiscovery} onClose={() => setFamilyPane(null)}
         mapConfig={onlineMapConfig} modelAvailable={directModel || gatewayModel} onAskAgent={(text, seed) => void askAgentFromDiscovery(text, seed)} />}
-      {familyPane === 'repair' && doc && <Repair key={doc.id} initialDayId={dayId} document={doc} onApply={confirmRepair} onEdit={saveEdits} onClose={() => setFamilyPane(null)}
+      {familyPane === 'repair' && doc && <Repair key={`${doc.id}:${repairPreset?.visitId ?? ''}:${repairPreset?.occasion ?? ''}`} initialDayId={dayId} initialVisitId={repairPreset?.visitId} initialOccasion={repairPreset?.occasion} document={doc} onApply={confirmRepair} onEdit={saveEdits} onClose={() => { setRepairPreset(null); setFamilyPane(null); }}
         mapConfig={onlineMapConfig} modelAvailable={directModel || gatewayModel} onAskAgent={askAgentFromRepair} />}
       {familyPane === 'replay' && doc && <ConflictReplay key={doc.id} document={doc} onConfirm={confirmRepair} onClose={() => setFamilyPane(null)} />}
     </Suspense>
     {createTab && <TripSetup initialTab={createTab} onClose={() => setCreateTab(null)} onCreate={createTrip} onImport={importTrip} />}
     <input ref={fileRef} type="file" accept="application/json,.json" hidden onChange={(e) => { const file = e.target.files?.[0]; if (file) void importJson(file); e.currentTarget.value = ''; }} />
     {!doc ? <FirstRun view={view} onReplay={() => void openRepairExample('replay')} onCreate={() => setCreateTab('blank')} onPasteTrip={() => setCreateTab('paste')} onDiscover={() => setFamilyPane('discovery')} onRepairSample={() => void openRepairExample()} onSample={loadSample} onImport={() => fileRef.current?.click()} /> : <>
-      <nav className="mobile-nav" aria-label="手机视图">
-        <button aria-pressed={mobilePane === 'itinerary'} onClick={() => selectMobilePane('itinerary')}><CalendarDays />行程</button>
-        <button aria-pressed={mobilePane === 'map'} data-cursor="map" data-cursor-label="路线" onClick={() => selectMobilePane('map')}><MapIcon />路线</button>
-        <button aria-pressed={mobilePane === 'assistant'} onClick={() => selectMobilePane('assistant')}><MessageCircle />对话</button>
-      </nav>
-      <div className={'trip-workspace page-width' + (liveIsland ? ' with-world' : '')}>
+      <MobileNav mobilePane={mobilePane} onTripOpen={onTripOpen} onToggleOnTrip={() => setOnTripOpen(v => !v)} onSelectPane={pane => { setOnTripOpen(false); selectMobilePane(pane); }} />
+      {onTripOpen
+        ? <Suspense fallback={<p role="status" className="page-width">正在打开随行视图…</p>}><TodayView key={doc.id} doc={doc} onSetProtection={setProtection} onOpenBooking={setBookingId} onExit={() => setOnTripOpen(false)} busy={busy} onOpenRepair={({ visitId, occasion }) => { setRepairPreset({ visitId, occasion }); setFamilyPane('repair'); }} /></Suspense>
+        : <div className={'trip-workspace page-width' + (liveIsland ? ' with-world' : '')}>
     <TripIntro doc={doc} dayIndex={dayIndex} view={view} chooseDay={chooseDay} showSide={showSide} setFamilyPane={setFamilyPane}
       busy={busy} isSynthetic={isSynthetic} validation={validation} protectedVisits={protectedVisits} unverifiedVisitCount={unverifiedVisitCount}
       issueOpen={issueOpen} setIssueOpen={setIssueOpen} sortedIssues={sortedIssues} issueTarget={issueTarget}
@@ -265,7 +269,7 @@ export default function App() {
         </main>
     <WorkspaceFooter feedback={feedback} exportWithExtras={exportWithExtras} setExportWithExtras={setExportWithExtras}
       exportMd={exportMd} exportJson={exportJson} fileRef={fileRef} />
-      </div>
+      </div>}
 
       {bookingId && <BookingDialog doc={doc} visitId={bookingId} onClose={() => setBookingId(null)} onSave={async changes => {
         await saveEdits(changes);

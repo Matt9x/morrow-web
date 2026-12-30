@@ -39,6 +39,19 @@ function existingStops(doc: TripDocument, dayId: string): Stop[] {
 }
 export const emptyJourney = (): Journey => ({ minutes: null, walking: null });
 
+/**
+ * True when a visit can be preselected as a non-destructive Repair target for the given occasion:
+ * never locked, and for replace/remove never protected by hard must-visit constraints.
+ */
+export function canRepairTargetForOccasion(doc: TripDocument, visitId: string | undefined, occasion: Occasion): boolean {
+  if (!visitId) return false;
+  const visit = doc.core.visits.find(v => v.id === visitId);
+  if (!visit || isLocked(doc.visitDetails[visit.id]?.protection)) return false;
+  const placeName = doc.core.places.find(p => p.id === visit.placeId)?.name ?? "";
+  const hardMustVisit = Boolean(doc.visitDetails[visit.id]?.mustVisit) || doc.request.mustVisit.includes(placeName);
+  return occasion === "add" || !hardMustVisit;
+}
+
 export type InitialRepairSelection = { targetId: string; occasion: Occasion };
 const OCCASIONS: readonly Occasion[] = ["rain", "fatigue", "add"];
 
@@ -55,12 +68,7 @@ export function resolveInitialRepairSelection(
   const unlocked = visits.filter(v => !isLocked(doc.visitDetails[v.id]?.protection) && !doc.visitDetails[v.id]?.mustVisit);
   const fallbackTarget = unlocked.find(v => v.dayId === init.initialDayId) ?? unlocked[0] ?? visits[0];
   const occasion: Occasion = init.initialOccasion && OCCASIONS.includes(init.initialOccasion) ? init.initialOccasion : "rain";
-  const candidate = init.initialVisitId ? visits.find(v => v.id === init.initialVisitId) : undefined;
-  if (candidate && !isLocked(doc.visitDetails[candidate.id]?.protection)) {
-    const placeName = doc.core.places.find(p => p.id === candidate.placeId)?.name ?? "";
-    const hardMustVisit = Boolean(doc.visitDetails[candidate.id]?.mustVisit) || doc.request.mustVisit.includes(placeName);
-    if (occasion === "add" || !hardMustVisit) return { targetId: candidate.id, occasion };
-  }
+  if (canRepairTargetForOccasion(doc, init.initialVisitId, occasion)) return { targetId: init.initialVisitId!, occasion };
   return { targetId: fallbackTarget?.id ?? "", occasion };
 }
 

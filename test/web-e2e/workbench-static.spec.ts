@@ -103,7 +103,7 @@ test('static booking, linked preview, atomic apply and undo without network', as
 test('mobile navigation stays fixed, cancel is inert, added stop previews before apply', async ({ page }, info) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const mobile = page.getByRole('navigation', { name: '手机视图' });
-  await expect(mobile.getByRole('button')).toHaveText(['行程', '路线', '对话']);
+  await expect(mobile.getByRole('button')).toHaveText(['行程', '路线', '对话', '随行']);
   const original = await trip(page);
   await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
   expect((await mobile.boundingBox())!.y).toBeGreaterThan(760);

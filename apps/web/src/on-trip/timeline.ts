@@ -184,7 +184,9 @@ function bookingSummaryOf(doc: TripDocument, visitId: string, timeZone: string):
   if (!booking) return null;
   const categoryLabel = BOOKING_CATEGORY_LABELS[booking.category] ?? '已订安排';
   const trainCode = booking.trainCode?.trim() || null;
-  const confirmedClock = booking.confirmedAt ? tripClock(booking.confirmedAt, timeZone) || null : null;
+  const confirmedClock = booking.confirmedAt
+    ? (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(booking.confirmedAt) ? booking.confirmedAt.slice(11, 16) : tripClock(booking.confirmedAt, timeZone) || null)
+    : null;
   const remark = booking.remark?.trim() || null;
   const parts = [trainCode ? `${trainCode} 次` : categoryLabel];
   if (trainCode && booking.category !== 'transit') parts.push(categoryLabel);
