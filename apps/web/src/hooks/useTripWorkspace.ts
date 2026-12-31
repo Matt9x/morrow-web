@@ -9,7 +9,7 @@ import type { SetupTab } from '@/trip-setup/draft';
 import { buildImportedTrip, type ImportedTripInput } from '@/trip-import/build';
 import { cities, islandCity, type City } from '../island3d/cities';
 import type { Edition } from '../editions/Edition';
-import { download, errText, opId, staticDemo, type StoreOp, type TripStore } from '../workbench/shared';
+import { download, errText, opId, sanitizeFilenameSegment, staticDemo, type StoreOp, type TripStore } from '../workbench/shared';
 
 type WorkspaceOptions = {
   view: Edition; dayId: string; setDayId: Dispatch<SetStateAction<string>>;
@@ -281,13 +281,13 @@ export function useTripWorkspace(opts: WorkspaceOptions) {
     } catch (e) { setError(errText(e)); }
   };
 
-  const exportJson = () => doc && download(`${doc.request.city || 'morrow'}-行程备份.json`, exportBackup(doc), 'application/json');
+  const exportJson = () => doc && download(`${sanitizeFilenameSegment(doc.request.city)}-行程备份.json`, exportBackup(doc), 'application/json');
   const [exportWithExtras, setExportWithExtras] = useState(false);
-  const exportMd = () => doc && download(`${doc.request.city || 'morrow'}-行程.md`,
+  const exportMd = () => doc && download(`${sanitizeFilenameSegment(doc.request.city)}-行程.md`,
     exportMarkdown(doc, { includeSharedChecklist: exportWithExtras, includeUnscheduledPlaces: exportWithExtras }), 'text/markdown;charset=utf-8');
   const exportCalendar = () => {
     if (!doc) return;
-    download(`${doc.request.city || 'morrow'}-行程日历.ics`, exportIcs(doc), 'text/calendar;charset=utf-8');
+    download(`${sanitizeFilenameSegment(doc.request.city)}-行程日历.ics`, exportIcs(doc), 'text/calendar;charset=utf-8');
     setFeedback('已导出日历（.ics），不含私人信息');
   };
   const importJson = async (file: File) => {

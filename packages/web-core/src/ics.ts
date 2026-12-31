@@ -143,16 +143,22 @@ export function exportIcs(doc: TripDocument, options: IcsExportOptions = {}): st
       if (timed && arrivalMs !== null && departMs !== null) {
         const fallbackDuration = Math.max(1, visit.minimumStayMinutes ?? 60);
         const endMs = departMs > arrivalMs ? departMs : arrivalMs + fallbackDuration * 60_000;
+        const endIso = departMs > arrivalMs ? visit.timing!.depart : new Date(endMs).toISOString();
         logicalLines.push(`DTSTART:${utcDateTime(arrivalMs)}`);
         logicalLines.push(`DTEND:${utcDateTime(endMs)}`);
-        localWindowText = `${tripClock(visit.timing!.arrival, timeZone)}–${tripClock(visit.timing!.depart, timeZone)}`;
+        localWindowText = `${tripClock(visit.timing!.arrival, timeZone)}–${tripClock(endIso, timeZone)}`;
       } else {
         logicalLines.push(`DTSTART;VALUE=DATE:${compactDate(dayDate)}`);
         logicalLines.push(`DTEND;VALUE=DATE:${nextCalendarDate(dayDate)}`);
       }
 
       logicalLines.push(`SUMMARY:${escapeIcsText(summary)}`);
-      if (place?.name) logicalLines.push(`LOCATION:${escapeIcsText(place.name)}`);
+      const placeName = place?.name?.trim() || '';
+      const address = doc.placeDetails[visit.placeId]?.address?.trim() || '';
+      const location = address && placeName && !address.includes(placeName)
+        ? `${placeName}，${address}`
+        : (address || placeName);
+      if (location) logicalLines.push(`LOCATION:${escapeIcsText(location)}`);
       logicalLines.push(`DESCRIPTION:${escapeIcsText(`向野行程 · 行程时区 ${timeZone} · 当地时间 ${localWindowText}`)}`);
 
       const isCompleted = protection?.locked === true && protection.reason === 'completed';

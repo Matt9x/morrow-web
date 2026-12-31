@@ -223,4 +223,27 @@ describe('RFC 5545 exportIcs', () => {
     expect(doc.core.privateNotes).toHaveLength(1);
     expect(exportIcs(publicTripDocument(doc), { now })).not.toContain('CANARY_');
   });
+
+  it('includes placeDetails address in LOCATION without duplicating name and aligns DESCRIPTION end time for inverted windows', () => {
+    const doc = buildDoc('Asia/Shanghai', '2031-07-01', 2);
+    const [first, second] = doc.core.visits as [TripDocument['core']['visits'][number], TripDocument['core']['visits'][number]];
+    doc.placeDetails[first.placeId]!.address = '中山东一路';
+    doc.placeDetails[second.placeId]!.address = '上海虹桥站西广场';
+    // Invert depart <= arrival on the first visit; minimumStayMinutes is 60, so DTEND and DESCRIPTION end must both be 10:00.
+    first.timing = {
+      arrival: localInstant(doc.core.days[0]!.date, '09:00', 'Asia/Shanghai')!,
+      depart: localInstant(doc.core.days[0]!.date, '08:30', 'Asia/Shanghai')!,
+    };
+
+    const blocks = eventBlocks(unfold(exportIcs(doc, { now })).logical).map(lines => lines.join('\n'));
+    const firstBlock = blocks.find(b => b.includes(`UID:${encodeURIComponent(first.id)}@morrow`))!;
+    const secondBlock = blocks.find(b => b.includes(`UID:${encodeURIComponent(second.id)}@morrow`))!;
+
+    expect(firstBlock).toContain('LOCATION:外滩，中山东一路');
+    expect(firstBlock).toContain('DTSTART:20310701T010000Z');
+    expect(firstBlock).toContain('DTEND:20310701T020000Z');
+    expect(firstBlock).toContain('当地时间 09:00–10:00');
+    expect(secondBlock).toContain('LOCATION:上海虹桥站西广场');
+    expect(secondBlock).not.toContain('上海虹桥站，上海虹桥站');
+  });
 });

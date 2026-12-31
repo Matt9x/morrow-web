@@ -5,8 +5,9 @@ import { Button } from '@/components/ui/button';
 import { NativeDialog } from '@/components/native-dialog';
 import { buildShareModel, type ShareModel, type ShareScope, type ShareStyle } from './share-model';
 import {
-  canvasToPngBlob, downloadPngBlob, renderShareCard, shareOrDownloadPng, SHARE_CARD_SCALE, SHARE_CARD_WIDTH,
+  canvasToPngBlob, downloadPngBlob, getShareCardDimensions, renderShareCard, shareOrDownloadPng, SHARE_CARD_SCALE,
 } from './render-card';
+import { sanitizeFilenameSegment } from '../workbench/shared';
 import './share-card.css';
 
 export type ShareCardDialogProps = {
@@ -18,7 +19,7 @@ export type ShareCardDialogProps = {
 };
 
 export function shareCardFilename(model: ShareModel): string {
-  const safeCity = (model.city || 'morrow').replace(/[\\/:*?"<>|\s]+/g, '-').replace(/-+/g, '-').slice(0, 40) || 'morrow';
+  const safeCity = sanitizeFilenameSegment(model.city);
   const range = model.scope === 'day' ? (model.days[0]?.date ?? model.startDate) : '全程';
   return `${safeCity}-${range}-${model.style === 'rail' ? '票根' : '浮岛'}.png`;
 }
@@ -28,6 +29,7 @@ export async function exportShareCardPng(
   model: ShareModel,
   action: 'download' | 'share',
   deps?: {
+    canvas?: HTMLCanvasElement | null;
     render?: typeof renderShareCard;
     toBlob?: typeof canvasToPngBlob;
     download?: typeof downloadPngBlob;
@@ -37,8 +39,15 @@ export async function exportShareCardPng(
   const render = deps?.render ?? renderShareCard;
   const toBlob = deps?.toBlob ?? canvasToPngBlob;
   const download = deps?.download ?? downloadPngBlob;
-  const canvas = await render(model);
-  const blob = await toBlob(canvas);
+  const reusableCanvas = deps?.canvas && deps.canvas.width > 0 && deps.canvas.height > 0 ? deps.canvas : null;
+  let tempCanvas: HTMLCanvasElement | null = null;
+  let blob: Blob;
+  try {
+    const canvas = reusableCanvas ?? (tempCanvas = await render(model));
+    blob = await toBlob(canvas);
+  } finally {
+    if (tempCanvas) { tempCanvas.width = 0; tempCanvas.height = 0; }
+  }
   const filename = shareCardFilename(model);
   if (action === 'download') {
     download(blob, filename);
@@ -53,13 +62,16 @@ export function ShareCardDialog({ doc, initialDayId, initialStyle = 'rail', init
   const [scope, setScope] = useState<ShareScope>(initialScope);
   const [selectedDayId, setSelectedDayId] = useState(() =>
     initialDayId && doc.core.days.some(day => day.id === initialDayId) ? initialDayId : sortedDays[0]?.id ?? '');
+  const effectiveDayId = sortedDays.some(day => day.id === selectedDayId) ? selectedDayId : (sortedDays[0]?.id ?? '');
 
   const model = useMemo(
-    () => buildShareModel(doc, { style, scope, dayId: selectedDayId || undefined }),
-    [doc, style, scope, selectedDayId],
+    () => buildShareModel(doc, { style, scope, dayId: effectiveDayId || undefined }),
+    [doc, style, scope, effectiveDayId],
   );
+  const dims = useMemo(() => getShareCardDimensions(model), [model]);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const renderedModelRef = useRef<ShareModel | null>(null);
   const [previewState, setPreviewState] = useState<'rendering' | 'ready' | 'error'>('rendering');
   const [previewError, setPreviewError] = useState('');
   const [busyAction, setBusyAction] = useState<'download' | 'share' | null>(null);
@@ -67,24 +79,24 @@ export function ShareCardDialog({ doc, initialDayId, initialStyle = 'rail', init
   const [actionError, setActionError] = useState('');
 
   useEffect(() => {
+    const target = canvasRef.current;
+    if (!target) return;
+    const controller = new AbortController();
     let cancelled = false;
+    renderedModelRef.current = null;
     setPreviewState('rendering');
-    void renderShareCard(model).then((rendered) => {
-      if (cancelled) return;
-      const target = canvasRef.current;
-      if (!target) return;
-      target.width = rendered.width;
-      target.height = rendered.height;
-      const ctx = target.getContext('2d');
-      if (!ctx) throw new Error('当前浏览器不支持 Canvas 2D。');
-      ctx.drawImage(rendered, 0, 0);
+    setPreviewError('');
+    void renderShareCard(model, { canvas: target, signal: controller.signal }).then(() => {
+      if (cancelled || controller.signal.aborted) return;
+      renderedModelRef.current = model;
       setPreviewState('ready');
     }).catch((error: unknown) => {
-      if (cancelled) return;
+      if (cancelled || controller.signal.aborted || (error as { name?: string } | null)?.name === 'AbortError') return;
+      renderedModelRef.current = null;
       setPreviewState('error');
       setPreviewError(error instanceof Error ? error.message : '预览生成失败，请重试。');
     });
-    return () => { cancelled = true; };
+    return () => { cancelled = true; controller.abort(); };
   }, [model]);
 
   const runAction = async (action: 'download' | 'share') => {
@@ -93,7 +105,8 @@ export function ShareCardDialog({ doc, initialDayId, initialStyle = 'rail', init
     setActionError('');
     setNotice('');
     try {
-      const outcome = await exportShareCardPng(model, action);
+      const readyCanvas = previewState === 'ready' && renderedModelRef.current === model ? canvasRef.current : null;
+      const outcome = await exportShareCardPng(model, action, { canvas: readyCanvas });
       if (action === 'download') setNotice('已下载 PNG 长图');
       else if (outcome === 'shared') setNotice('已调起系统分享');
       else if (outcome === 'downloaded') setNotice('当前设备不支持直接分享文件，已自动下载 PNG 长图');
@@ -112,7 +125,7 @@ export function ShareCardDialog({ doc, initialDayId, initialStyle = 'rail', init
           <div>
             <p className="share-card-eyebrow">MORROW · 离线分享长图</p>
             <h2 id="share-card-title">分享行程长图</h2>
-            <p className="share-card-sub">实时预览 · 2x 高清 PNG · 无需联网或密钥</p>
+            <p className="share-card-sub">实时预览 · {dims.scale < SHARE_CARD_SCALE ? '高清自适应 PNG' : '2x 高清 PNG'} · 无需联网或密钥</p>
           </div>
           <Button type="button" variant="ghost" size="icon" aria-label="关闭分享预览" onClick={onClose}><X /></Button>
         </header>
@@ -138,7 +151,7 @@ export function ShareCardDialog({ doc, initialDayId, initialStyle = 'rail', init
             {scope === 'day' && sortedDays.length > 0 && (
               <label className="share-field share-day-field">
                 <span className="share-field-label">分享日期</span>
-                <select className="share-day-select" aria-label="选择分享日期" value={selectedDayId} onChange={event => setSelectedDayId(event.target.value)}>
+                <select className="share-day-select" aria-label="选择分享日期" value={effectiveDayId} onChange={event => setSelectedDayId(event.target.value)}>
                   {sortedDays.map((day, index) => <option key={day.id} value={day.id}>第 {index + 1} 天 · {day.date}</option>)}
                 </select>
               </label>
@@ -147,7 +160,7 @@ export function ShareCardDialog({ doc, initialDayId, initialStyle = 'rail', init
             <dl className="share-summary">
               <div><dt>日期</dt><dd>{model.dateRangeText}</dd></div>
               <div><dt>规模</dt><dd>{model.scope === 'day' ? `${model.days[0]?.label ?? '单日'} · ${model.totalStops} 站` : `${model.totalDayCount} 天 · 共 ${model.totalStops} 站`}</dd></div>
-              <div><dt>输出</dt><dd className="num">{SHARE_CARD_WIDTH * SHARE_CARD_SCALE} px 宽 PNG</dd></div>
+              <div><dt>输出</dt><dd className="num">{dims.pixelWidth} px 宽 PNG{dims.scale < SHARE_CARD_SCALE ? '（长图自适应缩放）' : ''}</dd></div>
             </dl>
 
             <p className="share-privacy"><ShieldCheck aria-hidden="true" /><span>已脱敏投影：不含私人笔记、私人清单、个人偏好与预订备注；锁定项仅显示徽标。</span></p>

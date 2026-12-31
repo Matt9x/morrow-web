@@ -21,7 +21,6 @@ import { listGatewayAgentRuns, pullGatewayRunTrace } from './providers/trace';
 import { normalizeBrowserRunTrace } from './conversation/trace-format';
 import type { TraceSource } from './conversation/TracePanel';
 import BookingDialog from './booking/BookingDialog';
-import ShareCardDialog from './share/ShareCardDialog';
 import { EditionStage, useEdition, useReadingProgress } from './editions/Edition';
 import { islandCity } from './island3d/cities';
 import { selectAlternativeProposal } from './conversation/suggestions';
@@ -46,6 +45,7 @@ const Discovery = lazy(() => import('./family-discovery/Discovery.tsx'));
 const Repair = lazy(() => import('./family-repair/Repair.tsx'));
 const TodayView = lazy(() => import('./on-trip/TodayView'));
 const ConflictReplay = lazy(() => import('./family-repair/ConflictReplay.tsx'));
+const ShareCardDialog = lazy(() => import('./share/ShareCardDialog'));
 
 export default function App() {
   const edition = useEdition();
@@ -277,7 +277,7 @@ export default function App() {
       exportMd={exportMd} exportIcs={exportCalendar} exportJson={exportJson} openShareCard={() => setShareOpen(true)} fileRef={fileRef} />
       </div>}
 
-      {shareOpen && <ShareCardDialog key={doc.id} doc={doc} initialDayId={currentDay?.id} initialStyle={view === 'island' ? 'island' : 'rail'} onClose={() => setShareOpen(false)} />}
+      {shareOpen && <Suspense fallback={null}><ShareCardDialog key={doc.id} doc={doc} initialDayId={currentDay?.id} initialStyle={view === 'island' ? 'island' : 'rail'} onClose={() => setShareOpen(false)} /></Suspense>}
       {bookingId && <BookingDialog doc={doc} visitId={bookingId} onClose={() => setBookingId(null)} onSave={async changes => {
         await saveEdits(changes);
         flashPulse(bookingId, 'lock'); if (view === 'classic') tactileSound.play('lock'); else tactileSound.perform(view, 'lock'); setBookingId(null); setFeedback('已保存预订并锁定');
