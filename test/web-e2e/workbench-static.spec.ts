@@ -382,3 +382,37 @@ test('calendar .ics and 2x share long image export offline under the /morrow-web
   expect(buffer.readUInt32BE(16)).toBe(2160);
   expect(paths.filter(path => !path.startsWith('/morrow-web/') || path.includes('/api/'))).toEqual([]);
 });
+
+test('PWA manifest and Service Worker scope under /morrow-web/ support offline reload of local itinerary', async ({ page, context }) => {
+  const paths: string[] = [];
+  page.on('request', request => paths.push(new URL(request.url()).pathname));
+
+  await expect(page.locator('link[rel="manifest"]')).toHaveAttribute('href', '/morrow-web/manifest.webmanifest');
+  const manifestResult = await page.evaluate(async () => {
+    const response = await fetch('./manifest.webmanifest');
+    return { status: response.status, contentType: response.headers.get('content-type') ?? '', manifest: await response.json() };
+  });
+  expect(manifestResult.status).toBe(200);
+  expect(manifestResult.contentType).toContain('application/manifest+json');
+  expect(manifestResult.manifest.start_url).toBe('./');
+  expect(manifestResult.manifest.scope).toBe('./');
+  expect(manifestResult.manifest.display).toBe('standalone');
+
+  const swInfo = await page.evaluate(async () => {
+    const reg = await navigator.serviceWorker.ready;
+    return { scope: reg.scope, script: reg.active?.scriptURL ?? '' };
+  });
+  expect(swInfo.scope).toBe('http://127.0.0.1:4189/morrow-web/');
+  expect(swInfo.script).toBe('http://127.0.0.1:4189/morrow-web/sw.js');
+  await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+
+  await context.setOffline(true);
+  try {
+    await page.reload();
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('杭州行程');
+    await expect(page.getByText('离线模式 · 修改已保存在本机', { exact: true })).toBeVisible();
+  } finally {
+    await context.setOffline(false);
+  }
+  expect(paths.filter(path => !path.startsWith('/morrow-web/') || path.includes('/api/'))).toEqual([]);
+});

@@ -1,0 +1,299 @@
+import { readFile, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import type { Plugin } from 'vite';
+import { createCacheNames, PRECACHE_CACHE_PREFIX, RUNTIME_CACHE_PREFIX, SKIP_WAITING_MESSAGE, swClassify } from './sw-routing.ts';
+
+export type PwaBuildManifest = {
+  buildId: string;
+  base: string;
+  /** Relative path of the app shell HTML within the SW scope. */
+  appShell: string;
+  /** Relative paths (within scope) of shell assets to precache at install time. */
+  precache: string[];
+  precacheBytes: number;
+  maxRuntimeEntries: number;
+};
+
+type BundleItemLike = {
+  type: string;
+  fileName: string;
+  source?: string | Uint8Array;
+  code?: string;
+  isEntry?: boolean;
+  imports?: string[];
+  dynamicImports?: string[];
+};
+
+const MAX_PRECACHE_BYTES = 6 * 1024 * 1024; // hard budget guard: never ship a multi-MB model cache at install
+const MAX_PRECACHED_FONT_BYTES = 256 * 1024; // CJK serif fonts (~1.5–2MB each) are runtime-cached on first use instead
+const PUBLIC_ICON_FILES = [
+  'favicon.svg',
+  'icons/icon.svg',
+  'icons/icon-192.png',
+  'icons/icon-512.png',
+  'icons/icon-maskable-192.png',
+  'icons/icon-maskable-512.png',
+];
+
+function assetByteSize(item: BundleItemLike): number {
+  if (typeof item.code === 'string') return new TextEncoder().encode(item.code).byteLength;
+  if (typeof item.source === 'string') return new TextEncoder().encode(item.source).byteLength;
+  if (item.source) return item.source.byteLength;
+  return 0;
+}
+
+/** Stable non-crypto content fingerprint (FNV-1a 32-bit, hex) for cache version naming. */
+function fingerprint(input: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, '0');
+}
+
+/**
+ * Pure build-time precache planner.
+ * Precaches ONLY the light application shell:
+ * - `index.html` + statically imported JS closure + HTML stylesheet links
+ * - small fonts (<256KB each) + brand icons
+ * NEVER precaches `.glb` or `.webp` assets, lazy/dynamic chunks or 3D city kits.
+ */
+export function createPwaBuildManifest(baseInput: string, bundle: Record<string, BundleItemLike>): PwaBuildManifest {
+  const base = baseInput.endsWith('/') ? baseInput : baseInput + '/';
+  const htmlEntry = Object.values(bundle).find(item =>
+    item.type === 'asset' && (item.fileName === 'index.html' || item.fileName.endsWith('/index.html')));
+  if (!htmlEntry || typeof htmlEntry.source !== 'string') {
+    throw new Error('PWA plugin requires an emitted index.html in the build bundle.');
+  }
+  const html = htmlEntry.source;
+
+  const toBundleKey = (ref: string): string | null => {
+    if (!ref || /^(?:https?:|data:|blob:|\/\/)/i.test(ref)) return null;
+    const clean = ref.split(/[?#]/)[0]!;
+    let rel = clean;
+    if (rel.startsWith(base) && base !== './') rel = rel.slice(base.length);
+    rel = rel.replace(/^\.?\//, '');
+    return rel || null;
+  };
+
+  const htmlRefs: string[] = [];
+  const attrRe = /(?:src|href)\s*=\s*["']([^"']+)["']/g;
+  let match: RegExpExecArray | null;
+  while ((match = attrRe.exec(html))) {
+    const key = toBundleKey(match[1]!);
+    if (key && bundle[key]) htmlRefs.push(key);
+  }
+
+  const selectedJs = new Set<string>();
+  const queue: string[] = [];
+  const enqueueJs = (key: string | undefined) => {
+    if (!key || selectedJs.has(key)) return;
+    const item = bundle[key];
+    if (!item || item.type !== 'chunk') return;
+    selectedJs.add(key);
+    queue.push(key);
+  };
+
+  for (const key of htmlRefs) if (key.endsWith('.js')) enqueueJs(key);
+  for (const [key, item] of Object.entries(bundle)) if (item.type === 'chunk' && item.isEntry) enqueueJs(key);
+
+  // Only follow static `imports`; deliberately never traverse `dynamicImports` (lazy dialogs, 3D cities, etc.).
+  for (let i = 0; i < queue.length; i++) {
+    const chunk = bundle[queue[i]!]!;
+    for (const dep of chunk.imports ?? []) enqueueJs(dep);
+  }
+
+  const cssFiles = new Set<string>();
+  for (const key of htmlRefs) if (key.endsWith('.css') && bundle[key]) cssFiles.add(key);
+
+  const smallFonts: string[] = [];
+  for (const [key, item] of Object.entries(bundle)) {
+    if (item.type !== 'asset' || !key.toLowerCase().endsWith('.woff2')) continue;
+    if (assetByteSize(item) <= MAX_PRECACHED_FONT_BYTES) smallFonts.push(key);
+  }
+
+  const precache = [...new Set([
+    'index.html',
+    ...[...selectedJs].sort(),
+    ...[...cssFiles].sort(),
+    ...smallFonts.sort(),
+    ...PUBLIC_ICON_FILES,
+  ])].sort();
+
+  for (const rel of precache) {
+    const lower = rel.toLowerCase();
+    if (lower.endsWith('.glb') || lower.endsWith('.webp')) {
+      throw new Error(`PWA precache must never contain heavy 3D/image asset: ${rel}`);
+    }
+    if (lower.includes('/api/') || lower === 'sw.js') {
+      throw new Error(`PWA precache contains non-cacheable path: ${rel}`);
+    }
+  }
+
+  const precacheBytes = precache.reduce((sum, rel) => sum + (bundle[rel] ? assetByteSize(bundle[rel]!) : 0), 0);
+  if (precacheBytes > MAX_PRECACHE_BYTES) {
+    throw new Error(`PWA precache exceeds light-shell budget (${precacheBytes} > ${MAX_PRECACHE_BYTES} bytes).`);
+  }
+
+  const buildId = fingerprint(`${base}\n${html}\n${precache.join('\n')}`);
+  return { buildId, base, appShell: 'index.html', precache, precacheBytes, maxRuntimeEntries: 64 };
+}
+
+/** Generates a self-contained, zero-dependency Service Worker script with embedded shell manifest. */
+export function buildServiceWorkerScript(manifest: PwaBuildManifest): string {
+  const cacheNames = createCacheNames(manifest.buildId);
+  const swConfig = {
+    buildId: manifest.buildId,
+    appShell: manifest.appShell,
+    precache: manifest.precache,
+    maxRuntimeEntries: manifest.maxRuntimeEntries,
+  };
+
+  // Emitted as plain JS (no TS syntax, no external imports, no Workbox).
+  return [
+    '// Generated at build time by morrowPwaPlugin. Do not edit directly.',
+    `const BUILD_MANIFEST = ${JSON.stringify(swConfig)};`,
+    `const PRECACHE_CACHE = ${JSON.stringify(cacheNames.precache)};`,
+    `const RUNTIME_CACHE = ${JSON.stringify(cacheNames.runtime)};`,
+    `const PRECACHE_PREFIX = ${JSON.stringify(PRECACHE_CACHE_PREFIX)};`,
+    `const RUNTIME_PREFIX = ${JSON.stringify(RUNTIME_CACHE_PREFIX)};`,
+    `const SKIP_WAITING_MESSAGE = ${JSON.stringify(SKIP_WAITING_MESSAGE)};`,
+    `const swClassify = (${swClassify.toString()});`,
+    '',
+    'const scopeBase = () => (self.registration && self.registration.scope ? self.registration.scope : new URL("./", self.location.href).href);',
+    'const shellUrl = () => new URL(BUILD_MANIFEST.appShell, scopeBase()).href;',
+    'function classify(info) {',
+    '  return swClassify(Object.assign({}, info, { scopeUrl: scopeBase(), precachePaths: BUILD_MANIFEST.precache }));',
+    '}',
+    '',
+    'self.addEventListener("install", (event) => {',
+    '  // Atomic precache of light shell only; never call skipWaiting here (user controls refresh).',
+    '  event.waitUntil((async () => {',
+    '    const cache = await caches.open(PRECACHE_CACHE);',
+    '    const requests = BUILD_MANIFEST.precache.map((rel) => new Request(new URL(rel, scopeBase()).href, { cache: "reload", credentials: "same-origin" }));',
+    '    await cache.addAll(requests);',
+    '  })());',
+    '});',
+    '',
+    'self.addEventListener("activate", (event) => {',
+    '  // Versioned cache eviction: remove only this app\'s superseded precache/runtime caches.',
+    '  event.waitUntil((async () => {',
+    '    const keys = await caches.keys();',
+    '    await Promise.all(keys.filter((key) =>',
+    '      (key.indexOf(PRECACHE_PREFIX) === 0 || key.indexOf(RUNTIME_PREFIX) === 0) && key !== PRECACHE_CACHE && key !== RUNTIME_CACHE',
+    '    ).map((key) => caches.delete(key)));',
+    '    await self.clients.claim();',
+    '  })());',
+    '});',
+    '',
+    'self.addEventListener("message", (event) => {',
+    '  if (event.data && event.data.type === SKIP_WAITING_MESSAGE) {',
+    '    event.waitUntil(Promise.resolve(self.skipWaiting()));',
+    '  }',
+    '});',
+    '',
+    'async function matchShell() {',
+    '  const cache = await caches.open(PRECACHE_CACHE);',
+    '  return (await cache.match(shellUrl())) || (await cache.match(new URL("./", scopeBase()).href));',
+    '}',
+    '',
+    'async function trimRuntimeCache(cache) {',
+    '  const max = BUILD_MANIFEST.maxRuntimeEntries || 64;',
+    '  const keys = await cache.keys();',
+    '  if (keys.length <= max) return;',
+    '  const excess = keys.length - max;',
+    '  for (let i = 0; i < excess; i++) await cache.delete(keys[i]);',
+    '}',
+    '',
+    'async function handleRuntime(request) {',
+    '  const cache = await caches.open(RUNTIME_CACHE);',
+    '  const cached = await cache.match(request);',
+    '  if (cached) return cached;',
+    '  // Only cache complete same-origin 200 responses (Cache-First, on demand per URL/city).',
+    '  const response = await fetch(request);',
+    '  if (response && response.ok && response.status === 200 && response.type !== "opaque" && !(response.headers && response.headers.get("set-cookie"))) {',
+    '    try {',
+    '      await cache.put(request, response.clone());',
+    '      await trimRuntimeCache(cache);',
+    '    } catch (err) { /* quota/cache write failure must never break a valid network response */ }',
+    '  }',
+    '  return response;',
+    '}',
+    '',
+    'async function handleNavigation(request) {',
+    '  // Network-First keeps HTML fresh; precached shell is only a fallback and is never overwritten by arbitrary navigations.',
+    '  try {',
+    '    const networkResponse = await fetch(request);',
+    '    if (networkResponse && networkResponse.ok) return networkResponse;',
+    '    return (await matchShell()) || networkResponse;',
+    '  } catch (err) {',
+    '    const shell = await matchShell();',
+    '    if (shell) return shell;',
+    '    throw err;',
+    '  }',
+    '}',
+    '',
+    'self.addEventListener("fetch", (event) => {',
+    '  const request = event.request;',
+    '  const route = classify({',
+    '    url: request.url,',
+    '    method: request.method,',
+    '    mode: request.mode,',
+    '    destination: request.destination,',
+    '    accept: request.headers ? (request.headers.get("accept") || "") : "",',
+    '    range: request.headers ? request.headers.get("range") : null,',
+    '  });',
+    '  // Strict Network-Only: do NOT call respondWith and do NOT touch caches.',
+    '  if (route.strategy === "network-only") return;',
+    '  if (route.strategy === "precache") {',
+    '    event.respondWith((async () => {',
+    '      const cache = await caches.open(PRECACHE_CACHE);',
+    '      const hit = await cache.match(request, { ignoreSearch: true });',
+    '      return hit || fetch(request);',
+    '    })());',
+    '    return;',
+    '  }',
+    '  if (route.strategy === "runtime") {',
+    '    event.respondWith(handleRuntime(request));',
+    '    return;',
+    '  }',
+    '  if (route.strategy === "navigation") {',
+    '    event.respondWith(handleNavigation(request));',
+    '  }',
+    '});',
+    '',
+  ].join('\n');
+}
+
+/**
+ * Vite build plugin emitting `sw.js` and `pwa-manifest.json` for both `/` and `/morrow-web/` builds.
+ * Uses Rollup/Vite `generateBundle` only — zero extra npm dependencies.
+ */
+export function morrowPwaPlugin(): Plugin {
+  let resolvedBase = '/';
+  let outDir = 'dist';
+  return {
+    name: 'morrow-pwa-sw',
+    apply: 'build',
+    configResolved(config) {
+      resolvedBase = config.base || '/';
+      outDir = resolve(config.root, config.build.outDir);
+    },
+    async writeBundle(options, bundle) {
+      // In Vite 8 / Rolldown `index.html` is finalized after normal generateBundle hooks;
+      // writeBundle runs once HTML and all public assets are on disk. sw.js and pwa-manifest.json
+      // never appear in `bundle` or index.html's entry import graph, so they never self-reference.
+      const dir = options.dir ? resolve(options.dir) : outDir;
+      const htmlItem = Object.values(bundle).find(item =>
+        item.type === 'asset' && (item.fileName === 'index.html' || item.fileName.endsWith('/index.html'))) as BundleItemLike | undefined;
+      const html = typeof htmlItem?.source === 'string' ? htmlItem.source : await readFile(join(dir, 'index.html'), 'utf8');
+      const merged: Record<string, BundleItemLike> = { ...(bundle as unknown as Record<string, BundleItemLike>) };
+      if (!merged['index.html']) merged['index.html'] = { type: 'asset', fileName: 'index.html', source: html };
+
+      const manifest = createPwaBuildManifest(resolvedBase, merged);
+      await writeFile(join(dir, 'pwa-manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+      await writeFile(join(dir, 'sw.js'), buildServiceWorkerScript(manifest), 'utf8');
+    },
+  };
+}

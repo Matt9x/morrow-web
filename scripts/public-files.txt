@@ -18,6 +18,13 @@ apps/web/components.json
 apps/web/index.html
 apps/web/package.json
 apps/web/public/favicon.svg
+apps/web/public/icons/apple-touch-icon.png
+apps/web/public/icons/icon-192.png
+apps/web/public/icons/icon-512.png
+apps/web/public/icons/icon-maskable-192.png
+apps/web/public/icons/icon-maskable-512.png
+apps/web/public/icons/icon.svg
+apps/web/public/manifest.webmanifest
 apps/web/scripts/pack-island.mjs
 apps/web/src/App.tsx
 apps/web/src/assets/fonts/IBM-Plex-Mono-OFL.txt
@@ -173,6 +180,15 @@ apps/web/src/providers/trace.test.ts
 apps/web/src/providers/trace.ts
 apps/web/src/providers/weather.test.ts
 apps/web/src/providers/weather.ts
+apps/web/src/pwa/PwaStatus.test.tsx
+apps/web/src/pwa/PwaStatus.tsx
+apps/web/src/pwa/pwa-plugin.test.ts
+apps/web/src/pwa/pwa-plugin.ts
+apps/web/src/pwa/pwa.css
+apps/web/src/pwa/register.test.ts
+apps/web/src/pwa/register.ts
+apps/web/src/pwa/sw-routing.test.ts
+apps/web/src/pwa/sw-routing.ts
 apps/web/src/share/ShareCardDialog.test.tsx
 apps/web/src/share/ShareCardDialog.tsx
 apps/web/src/share/render-card.test.ts
@@ -291,6 +307,7 @@ pnpm-lock.yaml
 pnpm-workspace.yaml
 scripts/bench-island.mjs
 scripts/dev-web.mjs
+scripts/generate-pwa-icons.mjs
 scripts/island/README.md
 scripts/island/build.py
 scripts/island/chengdu.blend
@@ -384,6 +401,7 @@ test/web-e2e/family-online.spec.ts
 test/web-e2e/family-pilot.spec.ts
 test/web-e2e/on-trip.spec.ts
 test/web-e2e/protection.spec.ts
+test/web-e2e/pwa.spec.ts
 test/web-e2e/restart.spec.ts
 test/web-e2e/sync-lan.spec.ts
 test/web-e2e/trip-import.spec.ts

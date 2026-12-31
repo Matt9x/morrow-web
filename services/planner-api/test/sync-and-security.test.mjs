@@ -214,7 +214,18 @@ test('production static hosting streams files with ETag/Cache-Control and suppor
   writeFileSync(join(dir, 'index.html'), '<html>morrow</html>');
   writeFileSync(join(dir, 'assets', 'app.js'), 'console.log(1);');
   writeFileSync(join(dir, 'assets', 'model.glb'), Buffer.alloc(1024 * 1024, 7));
+  writeFileSync(join(dir, 'manifest.webmanifest'), JSON.stringify({ name: '向野', start_url: './', scope: './', display: 'standalone' }));
+  writeFileSync(join(dir, 'sw.js'), 'self.addEventListener("install", () => {});');
   const app = await createApp({ logger: false, production: true, staticRoot: dir });
+  const manifestRes = await app.inject({ method: 'GET', url: '/manifest.webmanifest', headers: { host: 'localhost:4174' } });
+  assert.equal(manifestRes.statusCode, 200);
+  assert.match(manifestRes.headers['content-type'], /application\/manifest\+json/);
+  assert.equal(manifestRes.json().start_url, './');
+  assert.equal(manifestRes.json().scope, './');
+  const swRes = await app.inject({ method: 'GET', url: '/sw.js', headers: { host: 'localhost:4174' } });
+  assert.equal(swRes.statusCode, 200);
+  assert.match(swRes.headers['content-type'], /javascript/);
+  assert.match(swRes.headers['cache-control'], /no-cache/);
   const first = await app.inject({ method: 'GET', url: '/assets/app.js', headers: { host: 'localhost:4174' } });
   assert.equal(first.statusCode, 200);
   assert.match(first.headers['cache-control'], /immutable/);
