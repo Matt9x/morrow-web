@@ -32,7 +32,7 @@ jobs:
       - run: pnpm web:build:demo
   browser:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       LIVE_ENABLED: 'false'
       EXISTING_QUOTA_CONFIRMED: 'false'

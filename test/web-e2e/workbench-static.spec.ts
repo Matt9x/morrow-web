@@ -338,11 +338,14 @@ test('direct AMap fixture survives reload and returns time-bound legs without a 
 });
 
 test('a stale conversation in a second tab cannot overwrite a booking', async ({ page, context }) => {
+  test.setTimeout(60_000);
   const other = await context.newPage();
-  await other.goto('./');
+  // Use lightweight rail view in the second tab: avoids running two software-WebGL 3D loops on CI runners
+  // while the local replay streams its reply (setProposal runs only after the typewriter loop completes).
+  await other.goto('./?view=rail');
   await button(other, '打开对话').click();
   await button(other, '下午下雨换室内').click();
-  await expect(other.locator('.proposal-review')).toBeVisible();
+  await expect(other.locator('.proposal-review')).toBeVisible({ timeout: 20_000 });
   await button(page, '已订？填回信息').nth(1).click();
   await page.getByLabel('车次 / 交通编号').fill('G123');
   await button(page, '保存并保护安排').click();
