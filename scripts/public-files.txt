@@ -7,6 +7,7 @@
 .github/workflows/pages.yml
 .gitignore
 .npmrc
+ARCHITECTURE.md
 CONTRIBUTING.md
 Dockerfile
 LICENSE
@@ -387,6 +388,7 @@ services/planner-api/src/storage.ts
 services/planner-api/src/sync-projection.ts
 services/planner-api/test/agent-capabilities.test.mjs
 services/planner-api/test/api.test.mjs
+services/planner-api/test/docs-and-gate.test.mjs
 services/planner-api/test/eval-harness.test.mjs
 services/planner-api/test/planner.test.mjs
 services/planner-api/test/repair.test.mjs
@@ -401,6 +403,7 @@ test/web-e2e/connections-trace.spec.ts
 test/web-e2e/editions/editions.spec.ts
 test/web-e2e/family-online.spec.ts
 test/web-e2e/family-pilot.spec.ts
+test/web-e2e/m5-release-gate.spec.ts
 test/web-e2e/on-trip.spec.ts
 test/web-e2e/protection.spec.ts
 test/web-e2e/pwa.spec.ts
