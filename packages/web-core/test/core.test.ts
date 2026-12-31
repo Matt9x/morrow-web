@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { applyChanges, createTripDocument, createSampleTrip, createId, exportBackup, importBackup, restoreDocument,
-  TripDocumentSchema, validatePlan } from '../src/index.ts';
+import { applyChanges, createTripDocument, createSampleTrip, createId, exportBackup, importBackup, localInstant, restoreDocument,
+  reviewWithExceptions, TripDocumentSchema, validatePlan, type PlaceCandidate, type PlanProposal, type RouteFact } from '../src/index.ts';
 import { RouteFactSchema } from '../src/schemas.ts';
 
 const request = () => ({ city: '杭州', startDate: '2027-05-01', dayCount: 1, people: 2, hotel: null, hotelCostMinor: null,
@@ -301,5 +301,135 @@ describe('web core behavior', () => {
       expect(new Set(generated).size).toBe(3);
       expect(generated.every((value) => value.startsWith('op_') && /^[0-9a-f]{32}$/.test(value.slice(3)))).toBe(true);
     } finally { vi.unstubAllGlobals(); }
+  });
+});
+
+const p0Now = '2030-06-01T00:00:00.000Z';
+const p0Date = '2030-06-01';
+const p0NextDate = '2030-06-02';
+const p0Instant = (day: string, clock: string) => localInstant(day, clock, 'Asia/Shanghai')!;
+const p0Request = (extra: Partial<Record<string, unknown>> = {}) => ({
+  city: '苏州', startDate: p0Date, dayCount: 1, people: 2, hotel: null, hotelCostMinor: 0, totalBudgetMinor: null,
+  dailyStart: '09:00', dailyEnd: '20:00', maxWalkMeters: null, maxTransfers: null, mustVisit: [], preferences: [], naturalLanguage: '',
+  ...extra,
+});
+const p0Place = (id: string, name = id): PlaceCandidate => ({
+  id, name, coordinate: null, address: null, adcode: null, provenance: 'USER',
+  retrievedAt: null, expiresAt: null, applicableDate: null, estimated: true,
+});
+const p0Route = (fromPlaceId: string, toPlaceId: string): RouteFact => ({
+  fromPlaceId, toPlaceId, mode: 'walk', distanceMeters: 100, durationMinutes: 10, walkingMeters: 100, transfers: 0,
+  fareMinor: 100, provenance: 'AMAP', retrievedAt: p0Now, expiresAt: '2030-06-02T00:00:00.000Z', applicableDate: p0Date, estimated: false,
+});
+function p0OneDayVisit(timing: { arrival: string; depart: string }, openingWindow: { start: string; end: string } | null) {
+  const base = createTripDocument(p0Request() as never, p0Now);
+  const day = base.core.days[0]!;
+  const result = applyChanges(base, [{
+    kind: 'addVisit', dayId: day.id, place: p0Place('p1', '展馆'), title: '展馆', timing,
+    minimumStayMinutes: null, costMinor: 0, internalWalkMeters: 0, openingWindow,
+  }], p0Now);
+  if (!result.ok) throw new Error(`fixture failed: ${result.code}`);
+  return { doc: result.document, visitId: result.document.core.visits[0]!.id };
+}
+
+describe('P0 validation windows and budget findings', () => {
+  it('reports OUTSIDE_DAY_WINDOW for visits whose absolute interval crosses the day boundary', () => {
+    const crossDay = p0OneDayVisit({ arrival: p0Instant(p0Date, '23:00'), depart: p0Instant(p0NextDate, '01:00') }, null);
+    expect(validatePlan(crossDay.doc, p0Now).findings.some(f => f.code === 'OUTSIDE_DAY_WINDOW' && f.entityId === crossDay.visitId)).toBe(true);
+
+    const inDay = p0OneDayVisit({ arrival: p0Instant(p0Date, '10:00'), depart: p0Instant(p0Date, '11:00') }, null);
+    expect(validatePlan(inDay.doc, p0Now).findings.some(f => f.code === 'OUTSIDE_DAY_WINDOW')).toBe(false);
+  });
+
+  it('treats opening windows with end <= start as spanning midnight and still flags real opening violations', () => {
+    const lateOpen = p0OneDayVisit({ arrival: p0Instant(p0Date, '22:00'), depart: p0Instant(p0Date, '23:30') }, { start: '18:00', end: '02:00' });
+    expect(validatePlan(lateOpen.doc, p0Now).findings.some(f => f.code === 'OUTSIDE_OPENING_WINDOW')).toBe(false);
+
+    const overnight = p0OneDayVisit({ arrival: p0Instant(p0Date, '21:00'), depart: p0Instant(p0NextDate, '01:00') }, { start: '18:00', end: '02:00' });
+    expect(validatePlan(overnight.doc, p0Now).findings.some(f => f.code === 'OUTSIDE_OPENING_WINDOW')).toBe(false);
+
+    const closed = p0OneDayVisit({ arrival: p0Instant(p0Date, '18:00'), depart: p0Instant(p0Date, '19:00') }, { start: '09:00', end: '17:00' });
+    expect(validatePlan(closed.doc, p0Now).findings.some(f => f.code === 'OUTSIDE_OPENING_WINDOW')).toBe(true);
+  });
+
+  it('emits BUDGET_EXCEEDED only once when both base costs and total costs exceed the budget', () => {
+    const base = createTripDocument(p0Request({ totalBudgetMinor: 1500 }) as never, p0Now);
+    const day = base.core.days[0]!;
+    const applied = applyChanges(base, [
+      { kind: 'addVisit', dayId: day.id, place: p0Place('B', '展馆'), title: '展馆',
+        timing: { arrival: p0Instant(p0Date, '10:00'), depart: p0Instant(p0Date, '11:00') }, minimumStayMinutes: 30,
+        costMinor: 1000, internalWalkMeters: 0, openingWindow: { start: '09:00', end: '18:00' } },
+      { kind: 'setAnchor', dayId: day.id, anchor: p0Place('A', '酒店'), endAnchor: p0Place('C', '车站') },
+      { kind: 'replaceDayRoutes', dayId: day.id, legs: [p0Route('A', 'B'), p0Route('B', 'C')] },
+    ], p0Now);
+    if (!applied.ok) throw new Error(`fixture failed: ${applied.code}`);
+    expect(applied.validation.findings.filter(f => f.code === 'BUDGET_EXCEEDED')).toHaveLength(1);
+  });
+});
+
+describe('P0 mutation edge cases', () => {
+  it('addVisit and replaceVisit honor place tombstone versions after Undo removed a place', () => {
+    const base = createTripDocument(p0Request() as never, p0Now);
+    const day = base.core.days[0]!;
+    const existing = applyChanges(base, [{
+      kind: 'addVisit', dayId: day.id, place: p0Place('existing', '旧展馆'), title: '旧展馆', timing: null,
+      minimumStayMinutes: null, costMinor: null,
+    }], p0Now);
+    if (!existing.ok) throw new Error('existing fixture failed');
+    const added = applyChanges(existing.document, [{
+      kind: 'addVisit', dayId: day.id, place: p0Place('undo-place', '被撤销展馆'), title: '被撤销展馆', timing: null,
+      minimumStayMinutes: null, costMinor: null,
+    }], p0Now);
+    if (!added.ok) throw new Error('added fixture failed');
+    const undone = restoreDocument(added.document, existing.document, p0Now);
+    expect(undone.core.tombstones.some(t => t.kind === 'place' && t.id === 'undo-place')).toBe(true);
+
+    const readded = applyChanges(undone, [{
+      kind: 'addVisit', dayId: day.id, place: p0Place('undo-place', '被撤销展馆'), title: '被撤销展馆', timing: null,
+      minimumStayMinutes: null, costMinor: null,
+    }], p0Now);
+    expect(readded.ok, readded.ok ? '' : readded.code).toBe(true);
+
+    const replaced = applyChanges(undone, [{
+      kind: 'replaceVisit', visitId: existing.document.core.visits[0]!.id, place: p0Place('undo-place', '被撤销展馆'),
+      title: '被撤销展馆', timing: null, minimumStayMinutes: null, costMinor: null,
+    }], p0Now);
+    expect(replaced.ok, replaced.ok ? '' : replaced.code).toBe(true);
+  });
+
+  it('same-day moveVisit without atIndex appends to the end after removing the visit', () => {
+    const base = createTripDocument(p0Request() as never, p0Now);
+    const day = base.core.days[0]!;
+    const added = applyChanges(base, [
+      { kind: 'addVisit', dayId: day.id, place: p0Place('v1', '一'), title: '一', timing: null, minimumStayMinutes: null, costMinor: null },
+      { kind: 'addVisit', dayId: day.id, place: p0Place('v2', '二'), title: '二', timing: null, minimumStayMinutes: null, costMinor: null },
+      { kind: 'addVisit', dayId: day.id, place: p0Place('v3', '三'), title: '三', timing: null, minimumStayMinutes: null, costMinor: null },
+    ], p0Now);
+    if (!added.ok) throw new Error('fixture failed');
+    const firstId = added.document.core.days[0]!.visitIds[0]!;
+    const moved = applyChanges(added.document, [{ kind: 'moveVisit', visitId: firstId, targetDayId: day.id }], p0Now);
+    expect(moved.ok, moved.ok ? '' : moved.code).toBe(true);
+    if (moved.ok) {
+      const ids = moved.document.core.days[0]!.visitIds;
+      expect(ids).toHaveLength(3);
+      expect(ids.at(-1)).toBe(firstId);
+    }
+  });
+
+  it('reviewWithExceptions does not unlock a protected visit for parkVisit', () => {
+    const doc = createSampleTrip('杭州', 1, p0Now);
+    const visitId = doc.core.visits[0]!.id;
+    doc.visitDetails[visitId]!.protection = { locked: true, reason: 'manual' };
+    const baseProposal: PlanProposal = {
+      id: 'proposal', baseRevision: doc.revision, createdAt: p0Now, expiresAt: '2030-06-01T00:10:00.000Z',
+      summary: '改程', changes: [], sources: [], validation: { status: 'DRAFT', findings: [] },
+    };
+    const parked = reviewWithExceptions(doc, { ...baseProposal, changes: [{ kind: 'parkVisit', visitId }] }, [visitId]);
+    expect(parked.ok).toBe(false);
+    if (!parked.ok) expect(parked.findings.some(f => f.code === 'PROTECTED_ANCHOR_TOUCHED')).toBe(true);
+
+    const renamed = reviewWithExceptions(doc, { ...baseProposal, changes: [{ kind: 'updateVisit', visitId, title: '改名' }] }, [visitId]);
+    expect(renamed.ok).toBe(true);
+    if (renamed.ok) expect(renamed.document.visitDetails[visitId]!.protection).toEqual({ locked: true, reason: 'manual' });
   });
 });

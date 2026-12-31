@@ -107,6 +107,29 @@ describe('M2-2 WeatherBanner: four required rendering branches', () => {
     );
     expect(demoHtml).toContain('示例演示');
     expect(demoHtml).not.toContain('°C');
+    // Workbench has no TodayView-only 「现场下雨换室内」 entry, so its demo copy must not point to it.
+    expect(demoHtml).not.toContain('现场下雨换室内');
+    expect(demoHtml).not.toContain('下方快捷入口');
+
+    const todayDemoHtml = renderToStaticMarkup(
+      <WeatherBanner view={demo} timeZone="Asia/Shanghai" target={target} variant="today" onOpenRainRepair={noop} />,
+    );
+    expect(todayDemoHtml).toContain('现场下雨换室内');
+  });
+
+  it('P0 workbench banner receives live offline state and renders offline status without fetching', () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const doc = createSampleTrip('杭州', 1);
+    const date = doc.core.days[0]!.date;
+    expect(nonFetchWeatherView({ staticDemo: false, offline: true, hasChannel: true, hasCity: true }))
+      .toMatchObject({ kind: 'offline', code: 'OFFLINE' });
+    const offlineHtml = renderToStaticMarkup(
+      <WeatherBannerContainer doc={doc} date={date} variant="workbench" weatherOptions={{ directKey: 'configured-key', offline: true }} onOpenRepair={noop} />,
+    );
+    expect(offlineHtml).toContain('data-weather-kind="offline"');
+    expect(offlineHtml).toContain('当前离线');
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
 

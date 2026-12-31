@@ -34,6 +34,30 @@ export function loadSavedTurns(tripId: string): Turn[] {
 export function saveLocalTurns(tripId: string, turns: Turn[]) {
   try { localStorage.setItem(`morrow.turns.${tripId}`, JSON.stringify(turns.slice(-16))); } catch { /* Storage is optional. */ }
 }
+
+/** Conversation turns bound to the exact trip document they belong to. */
+export type TurnsBinding = { docId: string | undefined; turns: Turn[] };
+export function initialTurnsBinding(docId: string | undefined, load: (id: string) => Turn[]): TurnsBinding {
+  return { docId, turns: docId ? load(docId) : [] };
+}
+export function bindTurnsForDoc(current: TurnsBinding, docId: string | undefined, load: (id: string) => Turn[]): TurnsBinding {
+  if (current.docId === docId) return current;
+  return { docId, turns: docId ? load(docId) : [] };
+}
+export function updateBoundTurns(binding: TurnsBinding, action: Turn[] | ((prev: Turn[]) => Turn[])): TurnsBinding {
+  return { docId: binding.docId, turns: typeof action === 'function' ? action(binding.turns) : action };
+}
+export function turnsBelongTo(binding: TurnsBinding, docId: string | undefined): boolean {
+  return Boolean(docId) && binding.docId === docId;
+}
+/** Only persist turns locally under a trip id when the binding currently belongs to that trip. */
+export function localTurnsWriteTarget(binding: TurnsBinding, docId: string | undefined): string | null {
+  return turnsBelongTo(binding, docId) ? docId! : null;
+}
+/** Use live turns only when they belong to the requested trip; otherwise load that trip's own baseline. */
+export function baselineTurnsForTrip(binding: TurnsBinding, tripId: string, load: (id: string) => Turn[]): Turn[] {
+  return binding.docId === tripId ? binding.turns : load(tripId);
+}
 export function errText(error: unknown) {
   if (!(error instanceof Error)) return '暂时无法完成，请重试。';
   if (error.message === 'STALE_REVISION' || error.message === 'CONFLICT') return '行程版本已更新或建议已过期，请刷新后重试。';

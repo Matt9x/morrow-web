@@ -175,6 +175,8 @@ export async function runPlanner(input: PlannerInput, options: PlannerOptions, f
   async function resolveChanges(rawChanges: readonly CandidateChangeInput[]) {
     const nonRoute: PlanChange[] = [];
     const explicitLegs = new Map<string, RouteFact[]>();
+    const movedTargetDay = new Map<string, string>();
+    for (const change of rawChanges) if (change.kind === 'moveVisit') movedTargetDay.set(change.visitId, change.targetDayId);
     for (const change of rawChanges) {
       if (change.kind === 'addVisit' || change.kind === 'replaceVisit') {
         const place = facts.get(change.placeId);
@@ -210,7 +212,9 @@ export async function runPlanner(input: PlannerInput, options: PlannerOptions, f
       } else if (change.kind === 'updateVisit') {
         const visit = input.document.core.visits.find(v => v.id === change.visitId);
         if (!visit) throw new CandidateInputError('VISIT_NOT_FOUND', { visitId: change.visitId });
-        const day = input.document.core.days.find(d => d.id === visit.dayId)!;
+        const effectiveDayId = movedTargetDay.get(visit.id) ?? visit.dayId;
+        const day = input.document.core.days.find(d => d.id === effectiveDayId);
+        if (!day) throw new CandidateInputError('DAY_NOT_FOUND', { dayId: effectiveDayId });
         const existing = input.document.visitDetails[visit.id];
         const place = facts.get(visit.placeId);
         const derived = place ? derivePlaceFacts(place) : undefined;

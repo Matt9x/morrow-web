@@ -1,6 +1,22 @@
 import { PRIVATE_SCOPED_KINDS, projectActorTrip, type StoredOperation } from '@morrow/domain';
 import { currencyDefinition, TripDocumentSchema, type TripDocument } from '@morrow/web-core';
 import type { StoredTrip } from './storage.ts';
+import { defaultSessionActorId, type Session } from './security.ts';
+
+/**
+ * Resolve the caller's domain actor for a stored trip (never stored.actorId):
+ * - If session.actorId is an active member, use it directly.
+ * - Unbound default-scope sessions (same ownerScope household/browser principal) act as THIS trip's creator
+ *   per request WITHOUT mutating or persisting session.actorId, so the same browser can own many trips
+ *   (each TripDocument gets its own random creatorId).
+ * - Sessions explicitly bound to a non-member identity get null (403), never a silent fallback to creator.
+ */
+export function resolveCallerActor(stored: StoredTrip, session: Session): string | null {
+  const isActiveMember = (id: string) => stored.document.core.trip.members.some(m => m.actorId === id && m.active);
+  if (isActiveMember(session.actorId)) return session.actorId;
+  if (session.actorId === defaultSessionActorId(session.ownerScope)) return stored.document.core.trip.creatorId;
+  return null;
+}
 
 export function domainContext(doc: TripDocument, ledger: StoredOperation[], actorId: string) {
   return { actorId, operationLedger: ledger, currencyDefinitions: [currencyDefinition(doc.core.trip.currency)] };
@@ -38,7 +54,9 @@ export function mergePrivateFields(storedDoc: TripDocument, incomingDoc: TripDoc
   const privateKey = (kind: string, creatorId: string | null, id: string) => `${kind}\0${creatorId}\0${id}`;
   const tombstones = new Map<string, TripDocument['core']['tombstones'][number]>();
   for (const t of storedDoc.core.tombstones) {
-    if (!PRIVATE_SCOPED_KINDS.has(t.kind) || t.creatorId !== domainActorId)
+    // Public entity tombstones follow the client submission so Undo/restoreDocument can resurrect
+    // a deleted public entity without an old server tombstone conflicting with the live entity.
+    if (PRIVATE_SCOPED_KINDS.has(t.kind) && t.creatorId !== domainActorId)
       tombstones.set(privateKey(t.kind, t.creatorId, t.id), t);
   }
   for (const t of incomingCore.tombstones) {

@@ -5,8 +5,9 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { evaluateCommand } from '@morrow/domain';
 import { AmapError } from '@morrow/amap';
-import { applyChanges, createSampleTrip, createTripDocument } from '@morrow/web-core';
+import { applyChanges, createSampleTrip, createTripDocument, restoreDocument } from '@morrow/web-core';
 import { createApp, mergePrivateFields, projectForActor } from '../src/app.ts';
+import { isPrivateLanHost } from '../src/security.ts';
 
 function sseEvents(body) {
   return body.trim().split(/\r?\n\r?\n/).flatMap(entry => {
@@ -306,6 +307,127 @@ test('GET /api/session reuses valid LAN cookies and never increments loginFailur
   const stillOk = await app.inject({ method: 'POST', url: '/api/session', headers: { ...lanHeaders, 'content-type': 'application/json' },
     remoteAddress: lanIp, payload: { code: 'real-lan-code' } });
   assert.equal(stillOk.statusCode, 200);
+});
+
+test('LAN host whitelist only treats real IPv6 ULA addresses as private, not fc/fd-prefixed domains', async t => {
+  assert.equal(isPrivateLanHost('fc-example.com'), false);
+  assert.equal(isPrivateLanHost('fd00.example.com'), false);
+  assert.equal(isPrivateLanHost('fc00.example.com'), false);
+  assert.equal(isPrivateLanHost('[fd00::1]'), true);
+  assert.equal(isPrivateLanHost('[fc00::1]'), true);
+  const app = await createApp({ logger: false, instanceCode: 'lan-code', allowLan: true });
+  t.after(() => app.close());
+  for (const host of ['fc-example.com:4174', 'fd00.example.com:4174']) {
+    const denied = await app.inject({ method: 'GET', url: '/api/session', headers: { host, origin: `http://${host}` }, remoteAddress: '192.168.1.9' });
+    assert.equal(denied.statusCode, 403, host);
+    assert.equal(denied.json().error.code, 'HOST_NOT_ALLOWED');
+  }
+  const ipv6Host = '[fd00::1]:4174';
+  const allowed = await app.inject({ method: 'GET', url: '/api/session', headers: { host: ipv6Host, origin: `http://${ipv6Host}` }, remoteAddress: '192.168.1.9' });
+  assert.equal(allowed.statusCode, 200);
+  assert.equal(allowed.json().requiresCode, true);
+});
+
+test('sync merge accepts client Undo/restoreDocument resurrecting deleted public visits and places', async t => {
+  const app = await createApp({ logger: false });
+  t.after(() => app.close());
+  const s = await sessionFor(app);
+  const now = '2030-01-01T00:00:00.000Z';
+  const base = createSampleTrip('杭州', 1);
+  const added = applyChanges(base, [{
+    kind: 'addVisit', dayId: base.core.days[0].id, title: '新展馆', timing: null, minimumStayMinutes: null, costMinor: 1000,
+    place: { id: 'poi-undo-1', name: '新展馆', coordinate: null, address: null, adcode: null, provenance: 'USER', retrievedAt: null, expiresAt: null, applicableDate: null, estimated: false },
+  }], now, base.revision);
+  assert.equal(added.ok, true, JSON.stringify(added.findings));
+  const addedDoc = added.document;
+  const addedVisit = addedDoc.core.visits.at(-1);
+  assert.equal(addedDoc.core.visits.some(v => v.id === addedVisit.id), true);
+  const put1 = await app.inject({ method: 'PUT', url: `/api/sync/trips/${base.id}`, headers: s.headers, payload: { document: addedDoc, expectedRevision: null } });
+  assert.equal(put1.statusCode, 200, put1.body);
+
+  const undone = restoreDocument(addedDoc, base, now);
+  assert.equal(undone.core.visits.some(v => v.id === addedVisit.id), false);
+  assert.equal(undone.core.tombstones.some(t => t.kind === 'visit' && t.id === addedVisit.id), true);
+  assert.equal(undone.core.tombstones.some(t => t.kind === 'place' && t.id === addedVisit.placeId), true);
+  const put2 = await app.inject({ method: 'PUT', url: `/api/sync/trips/${base.id}`, headers: s.headers, payload: { document: undone, expectedRevision: 1 } });
+  assert.equal(put2.statusCode, 200, put2.body);
+
+  const redone = restoreDocument(undone, addedDoc, now);
+  assert.equal(redone.core.visits.some(v => v.id === addedVisit.id), true);
+  assert.equal(redone.core.tombstones.some(t => t.kind === 'visit' && t.id === addedVisit.id), false);
+  assert.equal(redone.core.tombstones.some(t => t.kind === 'place' && t.id === addedVisit.placeId), false);
+  const put3 = await app.inject({ method: 'PUT', url: `/api/sync/trips/${base.id}`, headers: s.headers, payload: { document: redone, expectedRevision: 2 } });
+  assert.equal(put3.statusCode, 200, put3.body);
+  assert.equal(put3.json().document.core.visits.some(v => v.id === addedVisit.id), true);
+  assert.equal(put3.json().document.core.tombstones.some(t => (t.kind === 'visit' && t.id === addedVisit.id) || (t.kind === 'place' && t.id === addedVisit.placeId)), false);
+});
+
+test('member permissions protect trip ownership fields, conversations and agent traces', async t => {
+  const lanHost = '192.168.1.5:4174';
+  const app = await createApp({
+    logger: false, instanceCode: 'house-code', allowLan: true, allowedHosts: [lanHost],
+    liveEnabled: true, quotaConfirmed: true, amapWebKey: 'map-k', modelApiKey: 'model-k', modelBaseUrl: 'https://model.invalid/v1',
+  }, {
+    runPlanner: async () => ({ proposal: { id: 'p-empty', changes: [] }, validation: { status: 'DRAFT', findings: [] }, reply: '已完成' }),
+  });
+  t.after(() => app.close());
+  const device1 = await sessionFor(app, lanHost, { code: 'house-code' });
+  const memberB = await sessionFor(app, lanHost, { code: 'house-code', actorId: 'member-b' });
+  const outsider = await sessionFor(app, lanHost, { code: 'house-code', actorId: 'outsider' });
+
+  const doc = createTripDocument({ city: '苏州', startDate: '2030-05-01', dayCount: 1, people: 2, hotel: null, hotelCostMinor: 0,
+    totalBudgetMinor: 100000, dailyStart: '09:00', dailyEnd: '20:00', maxWalkMeters: 5000, maxTransfers: 4, mustVisit: [], preferences: [], naturalLanguage: '' }, '2030-01-01T00:00:00.000Z');
+  doc.core.trip.members.push({ actorId: 'member-b', role: 'editor', active: true });
+  const put = await app.inject({ method: 'PUT', url: `/api/sync/trips/${doc.id}`, headers: device1.headers, payload: { document: doc, expectedRevision: null } });
+  assert.equal(put.statusCode, 200, put.body);
+
+  const forbiddenEdits = [
+    candidate => { candidate.core.trip.ownerId = 'member-b'; },
+    candidate => { candidate.core.trip.membershipVersion += 1; },
+    candidate => { candidate.core.trip.members.push({ actorId: 'member-c', role: 'viewer', active: true }); },
+    candidate => {
+      const oldTripId = candidate.core.trip.id;
+      candidate.core.trip.id = 'trip-renamed-by-editor';
+      const lists = [candidate.core.days, candidate.core.places, candidate.core.visits, candidate.core.privateNotes,
+        candidate.core.unscheduledPlaces, candidate.core.tripPreferences, candidate.core.actorPreferences,
+        candidate.core.sharedChecklistItems, candidate.core.privateChecklistItems];
+      for (const list of lists) for (const item of list) if (item.tripId === oldTripId) item.tripId = 'trip-renamed-by-editor';
+    },
+  ];
+  for (const mutate of forbiddenEdits) {
+    const candidate = structuredClone(doc);
+    mutate(candidate);
+    const denied = await app.inject({ method: 'PUT', url: `/api/sync/trips/${doc.id}`, headers: memberB.headers, payload: { document: candidate, expectedRevision: 1 } });
+    assert.equal(denied.statusCode, 403, denied.body);
+    assert.equal(denied.json().error.code, 'NOT_AUTHORIZED');
+  }
+  // Non-owner editor may still make ordinary trip edits.
+  const edited = structuredClone(doc); edited.core.trip.title = '编辑后的标题';
+  const allowed = await app.inject({ method: 'PUT', url: `/api/sync/trips/${doc.id}`, headers: memberB.headers, payload: { document: edited, expectedRevision: 1 } });
+  assert.equal(allowed.statusCode, 200, allowed.body);
+
+  const conversationPath = `/api/sync/conversations/${doc.id}`;
+  const convPut = await app.inject({ method: 'PUT', url: conversationPath, headers: device1.headers, payload: { messages: [{ role: 'user', content: '私密对话' }] } });
+  assert.equal(convPut.statusCode, 200, convPut.body);
+  assert.equal((await app.inject({ method: 'GET', url: conversationPath, headers: outsider.headers })).statusCode, 403);
+  assert.equal((await app.inject({ method: 'PUT', url: conversationPath, headers: outsider.headers, payload: { messages: [{ role: 'user', content: '越权写入' }] } })).statusCode, 403);
+  assert.equal((await app.inject({ method: 'GET', url: conversationPath, headers: memberB.headers })).statusCode, 200);
+  assert.equal((await app.inject({ method: 'PUT', url: conversationPath, headers: memberB.headers, payload: { messages: [{ role: 'user', content: '成员更新' }] } })).statusCode, 200);
+
+  const runRes = await app.inject({ method: 'POST', url: '/api/plan-runs', headers: device1.headers, payload: { document: doc, prompt: '帮我做预算', mode: 'adjust' } });
+  assert.equal(runRes.statusCode, 200, runRes.body);
+  const runId = sseEvents(runRes.body).find(event => event.runId)?.runId;
+  assert.ok(runId);
+  const tracePath = `/api/plan-runs/${runId}/trace`;
+  assert.equal((await app.inject({ method: 'GET', url: tracePath, headers: device1.headers })).statusCode, 200);
+  assert.equal((await app.inject({ method: 'GET', url: tracePath, headers: outsider.headers })).statusCode, 403);
+  assert.equal((await app.inject({ method: 'GET', url: tracePath, headers: memberB.headers })).statusCode, 200);
+  const outsiderRuns = await app.inject({ method: 'GET', url: '/api/agent-runs', headers: outsider.headers });
+  assert.equal(outsiderRuns.statusCode, 200);
+  assert.equal(outsiderRuns.json().runs.length, 0);
+  const memberRuns = await app.inject({ method: 'GET', url: '/api/agent-runs', headers: memberB.headers });
+  assert.equal(memberRuns.statusCode, 200);
+  assert.equal(memberRuns.json().runs.some(run => run.runId === runId), true);
 });
 
 test('GET /api/session on loopback returns requiresCode:false and empty-code POST can switch actorId', async t => {

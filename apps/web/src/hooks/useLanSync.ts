@@ -156,6 +156,7 @@ export function useLanSync(opts: LanSyncOptions) {
   // Debounced conversation sync after a completed turn (no-op when already synced via gateway run).
   useEffect(() => {
     if (staticDemo || !doc?.id || !sessionReady || !csrfToken || busy || !turns.length) return;
+    if (turnsDocId.current !== doc.id) return;
     const last = turns.at(-1)!;
     if (!last.reply.trim()) return;
     const key = `${doc.id}:${turns.length}:${last.reply.length}:${last.reply.slice(-32)}`;
@@ -163,6 +164,7 @@ export function useLanSync(opts: LanSyncOptions) {
     const tripId = doc.id;
     const snapshot = turns;
     const timer = window.setTimeout(() => {
+      if (turnsDocId.current !== tripId) return;
       lastPushedTurnsKey.current = key;
       void pushConversationAfterTurn(tripId, snapshot, csrfToken);
     }, 1200);

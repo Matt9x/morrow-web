@@ -16,6 +16,17 @@ function numberOrNull(value: unknown): number | null {
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
+/** Temperatures may legitimately be negative (winter / high altitude). */
+function signedNumberOrNull(value: unknown): number | null {
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  if (typeof value === 'string' && !value.trim()) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+function isWeatherLookupFallbackError(error: unknown): boolean {
+  return error instanceof AmapError &&
+    (error.code === 'MAP_UPSTREAM' || error.code === 'INVALID_INPUT' || error.code === 'MAP_NO_ROUTE');
+}
 function coordinate(value: unknown): PlaceCandidate['coordinate'] {
   if (typeof value !== 'string') return null;
   const parts = value.split(',');
@@ -172,10 +183,16 @@ async function resolveWeatherAdcode(client: AmapClientConfig, cleanCity: string,
     }
   } catch (error) {
     if (signal.aborted) throw signal.reason ?? error;
-    // Non-auth district lookup failures fall back to place/text below; auth/quota errors still surface if weather also fails.
+    // Only genuine no-result / parameter failures may fall back to place/text.
+    // Auth, quota, network and cancellation errors must propagate unchanged.
+    if (!isWeatherLookupFallbackError(error)) throw error;
   }
   const fallback = await requestAmap(client, '/v3/place/text', { keywords: cleanCity, city: cleanCity, offset: 5, page: 1, extensions: 'base' }, signal)
-    .catch(() => null);
+    .catch(error => {
+      if (signal.aborted) throw signal.reason ?? error;
+      if (isWeatherLookupFallbackError(error)) return null;
+      throw error;
+    });
   const pois = fallback && Array.isArray(fallback.pois) ? fallback.pois : [];
   for (const item of pois) {
     const entry = record(item);
@@ -209,7 +226,7 @@ export async function getWeather(client: AmapClientConfig, city: string, signal:
       if (!cast) continue;
       forecasts.push({
         date: String(cast.date ?? ''), dayWeather: String(cast.dayweather ?? ''), nightWeather: String(cast.nightweather ?? ''),
-        dayTemp: numberOrNull(cast.daytemp), nightTemp: numberOrNull(cast.nighttemp),
+        dayTemp: signedNumberOrNull(cast.daytemp), nightTemp: signedNumberOrNull(cast.nighttemp),
         dayWind: String(cast.daywind ?? ''), nightWind: String(cast.nightwind ?? ''),
         dayPower: String(cast.daypower ?? ''), nightPower: String(cast.nightpower ?? ''),
       });
@@ -218,7 +235,7 @@ export async function getWeather(client: AmapClientConfig, city: string, signal:
   const liveList = Array.isArray(baseBody.lives) ? baseBody.lives : Array.isArray(allBody.lives) ? allBody.lives : [];
   const liveRaw = record(liveList[0]);
   const live = liveRaw ? {
-    weather: String(liveRaw.weather ?? ''), temperature: numberOrNull(liveRaw.temperature),
+    weather: String(liveRaw.weather ?? ''), temperature: signedNumberOrNull(liveRaw.temperature),
     windDirection: String(liveRaw.winddirection ?? ''), windPower: String(liveRaw.windpower ?? ''),
     humidity: text(liveRaw.humidity, 20),
   } : null;

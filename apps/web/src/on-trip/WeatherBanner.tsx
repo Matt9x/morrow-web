@@ -169,7 +169,9 @@ export function WeatherBanner({
         {isDemo && <p className="weather-banner-source">
           {showManualShortcut
             ? '示例演示说明：静态 Demo 不发起天气请求，下方快捷入口用于体验雨天改程交互。'
-            : '示例演示说明：静态 Demo 不发起天气请求，可使用下方「现场下雨换室内」体验改程交互。'}
+            : variant === 'workbench'
+              ? '示例演示说明：静态 Demo 不发起天气请求，可在行程列表手动编辑或打开改程面板体验雨天改程交互。'
+              : '示例演示说明：静态 Demo 不发起天气请求，可使用下方「现场下雨换室内」体验改程交互。'}
         </p>}
       </div>
       {showManualShortcut && (

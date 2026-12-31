@@ -11,7 +11,7 @@ import { offlinePlan, validatePreview } from '../conversation/suggestions';
 import type { Turn } from '../conversation/Conversation';
 import type { BrowserTraceRecord } from '../conversation/trace-format';
 import { tactileSound } from '@/ui/tactile-sound';
-import { errText, loadSavedTurns, opId, requiresUserInput, saveLocalTurns } from '../workbench/shared';
+import { bindTurnsForDoc, errText, initialTurnsBinding, loadSavedTurns, localTurnsWriteTarget, opId, requiresUserInput, saveLocalTurns, updateBoundTurns, type TurnsBinding } from '../workbench/shared';
 import type { TripRequest } from '@morrow/web-core';
 
 type AssistantOptions = {
@@ -48,9 +48,14 @@ export function useAssistantRunner(opts: AssistantOptions) {
     setBookingId, setPlaces, setSearchText, setManualPlace, setFamilyPane,
   } = opts;
 
-  const [turns, setTurns] = useState<Turn[]>([]);
+  const [turnsBinding, setTurnsBinding] = useState<TurnsBinding>(() => initialTurnsBinding(doc?.id, loadSavedTurns));
+  const turns = turnsBinding.turns;
+  const setTurns = useCallback<Dispatch<SetStateAction<Turn[]>>>((action) => {
+    setTurnsBinding(prev => updateBoundTurns(prev, action));
+  }, []);
   const [alternatives, setAlternatives] = useState<PlanProposal[]>([]);
-  const turnsDocId = useRef<string | undefined>(undefined);
+  const turnsDocId = useRef<string | undefined>(turnsBinding.docId);
+  turnsDocId.current = turnsBinding.docId;
 
   const [useGateway, setUseGateway] = useState(false);
   const [offerGateway, setOfferGateway] = useState(false);
@@ -67,7 +72,7 @@ export function useAssistantRunner(opts: AssistantOptions) {
 
   const activeRunId = useRef('');
 
-  const turnsRef = useRef(turns); turnsRef.current = turns;
+  const turnsRef = useRef(turns); turnsRef.current = turnsBinding.turns;
 
   const protectedVisits = doc?.core.visits.filter((visit) => isLocked(doc.visitDetails[visit.id]?.protection)) ?? [];
   const directModel = hasModel(connections) && !useGateway;
@@ -80,15 +85,16 @@ export function useAssistantRunner(opts: AssistantOptions) {
   }, [proposal]);
 
   useEffect(() => {
-    turnsDocId.current = doc?.id;
-    setTurns(doc ? loadSavedTurns(doc.id) : []); setPrompt(''); setTrace([]); setProposal(null); setAlternatives([]);
+    setTurnsBinding(prev => bindTurnsForDoc(prev, doc?.id, loadSavedTurns));
+    setPrompt(''); setTrace([]); setProposal(null); setAlternatives([]);
     setRightView(null); if (!pendingAgentPrompt.current) setMobilePane('itinerary');
     setBookingId(null); setPlaces([]); setSearchText(''); setManualPlace('');
     return () => { abortRef.current?.abort(); searchController.current?.abort(); routeController.current?.abort(); };
   }, [doc?.id]);
   useEffect(() => {
-    if (doc && turnsDocId.current === doc.id) saveLocalTurns(doc.id, turns);
-  }, [doc, turns]);
+    const target = localTurnsWriteTarget(turnsBinding, doc?.id);
+    if (target) saveLocalTurns(target, turnsBinding.turns);
+  }, [doc?.id, turnsBinding]);
 
   const unlockOnceAndRecompute = (visitId: string) => {
     if (!doc || !proposal || busy || !isLocked(doc.visitDetails[visitId]?.protection)) return;

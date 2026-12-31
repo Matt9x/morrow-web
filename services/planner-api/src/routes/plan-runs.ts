@@ -9,7 +9,8 @@ import type { WeatherSummary } from '@morrow/amap';
 import { createSemaphore, prewarmDocumentFacts, type Clarification, type ConversationMessage } from '@morrow/planner-engine';
 import { factKey, queryKey, transitDeparture } from '../route-query.ts';
 import { placeTtlMs, routeTtlMs, runMapRequestCap, type ApiConfig } from '../config.ts';
-import { boundedSet, conversationMessageSchema, errorReply, withTimeout, type Session } from '../security.ts';
+import { boundedSet, conversationMessageSchema, defaultSessionActorId, errorReply, withTimeout, type Session } from '../security.ts';
+import { resolveCallerActor } from '../sync-projection.ts';
 import { classifyPlannerError, logError } from '../errors.ts';
 import { runAgnesPlanner, type PlannerInput, type PlannerResult, type PlannerStream } from '../planner.ts';
 import type { PlannerStorage } from '../storage.ts';
@@ -87,6 +88,19 @@ export function registerPlanRunRoutes(app: ReturnType<typeof Fastify>, opts: Pla
   const { cfg, live, modelConfigured, mapConfigured, now, secrets, storage, runs, isClosing, authorize, persistSession, flushDirtySessions, clearSessionFlushTimer, withMapSlot, deps } = opts;
   const { placesTransport, nearbyTransport, weatherTransport, detailTransport, estimateRouteCall } = opts.mapTransports;
 
+  function canAccessRun(session: Session, tripId: string | null, traceActorId?: unknown): boolean {
+    if (tripId) {
+      const trip = storage.getTrip(session.ownerScope, tripId);
+      if (trip) return resolveCallerActor(trip, session) !== null;
+    }
+    if (session.actorId === defaultSessionActorId(session.ownerScope)) return true;
+    return typeof traceActorId === 'string' && traceActorId === session.actorId;
+  }
+
+  function runTraceActor(trace: unknown): unknown {
+    return trace && typeof trace === 'object' ? (trace as { actorId?: unknown }).actorId : undefined;
+  }
+
   app.post('/api/plan-runs', async (req: any, reply: any) => {
     const auth = authorize(req, reply); if (!auth) return;
     const parsedBody = planBodySchema.safeParse(req.body);
@@ -102,6 +116,11 @@ export function registerPlanRunRoutes(app: ReturnType<typeof Fastify>, opts: Pla
     persistSession(auth.session);
 
     const conversationId = parsedBody.data.conversationId ?? parsedDoc.data.id;
+    for (const tripId of new Set([conversationId, parsedDoc.data.id])) {
+      const storedTrip = storage.getTrip(auth.session.ownerScope, tripId);
+      if (storedTrip && !resolveCallerActor(storedTrip, auth.session))
+        return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Not authorized to access this trip conversation.');
+    }
     const storedConversation = storage.getConversation(auth.session.ownerScope, conversationId);
     const effectiveHistory: ConversationMessage[] = parsedBody.data.history?.length
       ? parsedBody.data.history.slice(-16)
@@ -187,7 +206,7 @@ export function registerPlanRunRoutes(app: ReturnType<typeof Fastify>, opts: Pla
         };
       }
       const trace = {
-        runId, tripId: parsedDoc.data.id, revision: parsedDoc.data.revision, model: cfg.modelId, mode,
+        runId, tripId: parsedDoc.data.id, revision: parsedDoc.data.revision, model: cfg.modelId, mode, actorId: auth.session.actorId,
         startedAt, durationMs: Date.now() - startedAtMs, outcome, errorCode: finalErrorCode,
         prompt, historyMessages: effectiveHistory.length,
         statusEvents, toolProgress: progressTools, tokenUsage: tokens ?? null, estimatedCost: estimatedCost ?? null,
@@ -422,10 +441,17 @@ export function registerPlanRunRoutes(app: ReturnType<typeof Fastify>, opts: Pla
     const auth = authorize(req, reply, false); if (!auth) return;
     const stored = storage.getAgentRun(auth.session.ownerScope, String(req.params.id));
     if (!stored) return errorReply(reply, 404, 'TRACE_NOT_FOUND', 'Trace not found.');
+    if (!canAccessRun(auth.session, stored.tripId, runTraceActor(stored.trace)))
+      return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Not authorized to view this trace.');
     return { runId: stored.runId, durationMs: stored.durationMs, startedAt: stored.startedAt, outcome: stored.outcome, trace: stored.trace };
   });
   app.get('/api/agent-runs', async (req: any, reply: any) => {
     const auth = authorize(req, reply, false); if (!auth) return;
-    return { runs: storage.listAgentRuns(auth.session.ownerScope, 20) };
+    const runs = storage.listAgentRuns(auth.session.ownerScope, 20).filter(run => {
+      if (canAccessRun(auth.session, run.tripId)) return true;
+      const detail = storage.getAgentRun(auth.session.ownerScope, run.runId);
+      return canAccessRun(auth.session, run.tripId, runTraceActor(detail?.trace));
+    });
+    return { runs };
   });
 }

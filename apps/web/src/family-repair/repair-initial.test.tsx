@@ -67,6 +67,17 @@ describe('M1-2 Repair initialVisitId & initialOccasion', () => {
     reqMust.request.mustVisit.push(v2!.title);
     expect(resolveInitialRepairSelection(reqMust, { initialVisitId: v2!.id, initialOccasion: 'rain' }).targetId).not.toBe(v2!.id);
 
+    // Fallback target selection also skips request-level mustVisit places instead of picking them by default.
+    const fallbackMust = structuredClone(base);
+    const fallbackName = fallbackMust.core.places.find(p => p.id === legacyDefault.placeId)!.name;
+    fallbackMust.request.mustVisit.push(fallbackName);
+    const nextFallback = fallbackMust.core.days.flatMap(d => d.visitIds.map(id => fallbackMust.core.visits.find(v => v.id === id)!))
+      .find(v => !isLocked(fallbackMust.visitDetails[v.id]?.protection) && !fallbackMust.visitDetails[v.id]?.mustVisit && v.id !== legacyDefault.id && v.title !== legacyDefault.title)!;
+    expect(nextFallback).toBeTruthy();
+    const selected = resolveInitialRepairSelection(fallbackMust, { initialOccasion: 'rain' });
+    expect(selected.targetId).not.toBe(legacyDefault.id);
+    expect(selected.targetId).toBe(nextFallback.id);
+
     // Invalid occasion string falls back to rain while keeping valid unlocked target.
     expect(resolveInitialRepairSelection(doc, { initialVisitId: v2!.id, initialOccasion: 'snow' as Occasion }))
       .toEqual({ targetId: v2!.id, occasion: 'rain' });
