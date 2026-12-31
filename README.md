@@ -104,7 +104,7 @@ docker run --rm -p 127.0.0.1:4174:4174 morrow-web
 - 打开[重庆浮岛](http://127.0.0.1:4189/morrow-web/?city=chongqing)：轻轨穿过李子坝站、缆车交会，点列车把车站加入当天。
 - 打开[上海浮岛](http://127.0.0.1:4189/morrow-web/?city=shanghai)：轮渡沿黄浦江往返，点东方明珠或轮渡选「加入当天」。杭州保留雷峰塔、断桥与西湖游船。
 - 通用交互：拖动旋转，滚轮或双指缩放，视角按行程与日期保存在浏览器；太阳按钮切黄昏/夜间；波纹按钮单独控制水声。锁住一站后在「对话」输入「下午下雨换室内」，青色半透明建筑是未确认候选，确认后才写入，「撤销」可回退。
-- **加载与降级**：六城 `.glb` 模型（合计约 18.71 MB）按城市独立分包、只加载当前一座城市；无 WebGL 2 或性能严重卡顿时自动降级为可交互的 2D 浮岛插画与标记，离线未缓存 3D chunk 时也有错误边界兜底不白屏。
+- **加载与降级**：六城 `.glb` 模型（合计约 18.71 MB）按城市独立分包、只加载当前一座城市；帧率持续偏低时自动降档画质（`auto → compact → basic` 精简特效，最低保留 `dpr=0.5` 的精简 3D 并可手动恢复），只有无 WebGL 2、城市套件加载失败、WebGL 上下文丢失或渲染异常时才回退为可交互的 2D 浮岛插画与标记；离线未缓存 3D chunk 时也有错误边界兜底不白屏。
 
 模型与构建方法见 [scripts/island/README.md](scripts/island/README.md)，场景代码在 [apps/web/src/island3d/LakeWorld.tsx](apps/web/src/island3d/LakeWorld.tsx)，交互细节见 [PRODUCT.md](apps/web/PRODUCT.md)。
 
@@ -133,7 +133,7 @@ docker run --rm -p 127.0.0.1:4174:4174 morrow-web
 1. **本地主存储**：`TripDocument` 保存在浏览器 IndexedDB（`@morrow/web-store`），支持 `opId` 幂等、`expectedRevision` CAS、保护状态规范化与基于操作快照的撤销；连接密钥与行程数据分开存放。
 2. **共享规划引擎**：`@morrow/planner-engine` 用 `@morrow/amap` 检索 POI（室内外、营业说明、城市代码）、周边、天气和路线，自动保留未改动路段、补查缺失接驳并把 `HH:MM` 转成带时区时间，再用规则引擎复算硬条件；可修冲突有一次补查与重提机会。开机/打开旧行程时从 `placeDetails`、`dayDetails`、`facts` 预热既有事实缓存。
 3. **事实真实性**：`costMinor`、`openingWindow`、`internalWalkMeters` 禁止模型自填；UI 只有无校验冲突、非估计且时效内的事实才标「已核」，其余一律「待核」。预算与过路费口径严格区分（`tollsMinor` 不按人头倍乘，也不冒充完整打车费）。
-4. **包分层**：`@morrow/domain` / `@morrow/protocol`（无内部依赖）→ `@morrow/web-core` → `@morrow/amap` / `@morrow/web-store` → `@morrow/planner-engine` → `services/planner-api`（Fastify + SQLite）与 `apps/web`（React 19 + Three.js/R3F），代码与测试强制单向依赖。
+4. **包分层**：`@morrow/domain` / `@morrow/protocol`（无内部依赖）→ `@morrow/web-core` → `@morrow/amap` / `@morrow/web-store` → `@morrow/planner-engine` → `services/planner-api`（Fastify + SQLite）与 `apps/web`（React 19 + Three.js/R3F）；单向依赖由 workspace `package.json` 声明约束，并由 [docs-and-gate.test.mjs](services/planner-api/test/docs-and-gate.test.mjs) 自动校验精确依赖白名单、源码导入不越界与图无环。
 
 ## 开发与反馈
 
