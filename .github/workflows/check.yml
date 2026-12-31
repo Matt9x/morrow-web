@@ -45,7 +45,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec playwright install --with-deps chrome
       - run: pnpm web:build
-      - run: pnpm web:e2e --project="Chrome desktop" --reporter=line
+      - run: pnpm web:e2e --project="Chrome desktop" --project="Mobile viewport" --reporter=line
       - run: pnpm web:build:demo
       - run: pnpm web:e2e:demo --reporter=line
 
