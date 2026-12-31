@@ -2,10 +2,11 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { fileURLToPath, URL } from 'node:url';
+import { morrowPwaPlugin } from './src/pwa/pwa-plugin.ts';
 
 export default defineConfig({
   envDir: false,
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), morrowPwaPlugin()],
   build: {
     license: { fileName: 'third-party-licenses.txt' },
     // React 运行时单独成 chunk：应用代码改动时用户仍可命中缓存的框架包，
