@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { applyChanges, createTripDocument, localInstant, type PlaceCandidate, type RouteFact, type TripDocument } from '@morrow/web-core';
 import { assessRepair, type Alternative } from './assess';
-import { buildRepairAgentPrompt, measureRepairLegs, nearbyPoiToAlternative, repairNeighborContext, searchNearbyRepairCandidates } from './online';
+import { buildRepairAgentPrompt, measureRepairLegs, nearbyPoiToAlternative, repairAgentWalkLimit, repairNeighborContext, searchNearbyRepairCandidates } from './online';
 import { createFamilySample } from './sample';
 
 const date = '2026-11-22';
@@ -167,6 +167,20 @@ describe('Repair live nearby search, AMap leg measurement and anti-hallucination
     expect(prompt).toContain('苏州博物馆');
     expect(prompt).toContain('DRAFT');
     expect(prompt).toContain('平江路午餐'); // listed in must-preserve locked names
+  });
+
+  it('passes the walk limit to the agent prompt only for fatigue, not rain/add', () => {
+    const doc = tripWithCoordinates();
+    const park = doc.core.visits.find(v => v.title === '东园公园')!;
+    expect(repairAgentWalkLimit('fatigue', 600)).toBe(600);
+    expect(repairAgentWalkLimit('rain', 600)).toBeNull();
+    expect(repairAgentWalkLimit('add', 600)).toBeNull();
+
+    const rainPrompt = buildRepairAgentPrompt(doc, park.id, 'rain', repairAgentWalkLimit('rain', 600));
+    expect(rainPrompt).toContain('未指定，请按原行程步行约束执行');
+    expect(rainPrompt).not.toContain('600 米');
+    const fatiguePrompt = buildRepairAgentPrompt(doc, park.id, 'fatigue', repairAgentWalkLimit('fatigue', 600));
+    expect(fatiguePrompt).toContain('600 米');
   });
 });
 

@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createSampleTrip, exportBackup, type TripDocument } from '@morrow/web-core';
+import { baselineTurnsForTrip, bindTurnsForDoc, initialTurnsBinding, localTurnsWriteTarget, turnsBelongTo, updateBoundTurns } from '../workbench/shared';
+import type { Turn } from '../conversation/Conversation';
 import {
   adoptRemoteTrip, decidePullMerge, overwriteCloudTrip, planConversationPull, pullAndMergeSyncTrips,
   markTripSynced, pushConversationAfterTurn, pushSyncTrip, pushSyncTripAfterApply, readConversationSyncMeta, readSyncRevisions,
@@ -524,5 +526,36 @@ describe('private-field sync baseline and lossless local copy (High 2)', () => {
     expect(exported).not.toContain('常用药');
     expect(JSON.parse(exported).document.core.privateNotes).toBeUndefined();
     expect(JSON.parse(exported).document.core.privateChecklistItems).toBeUndefined();
+  });
+});
+
+describe('P0 conversation turns trip binding', () => {
+  const turn = (question: string): Turn => ({ question, reply: `${question} 的回答`, detail: '' });
+  const saved: Record<string, Turn[]> = {
+    'trip-a': [turn('A 的问题')],
+    'trip-b': [turn('B 的问题')],
+  };
+  const load = (id: string) => saved[id] ?? [];
+
+  it('never writes Trip A turns to Trip B local storage or remote baseline during a rapid switch', () => {
+    let binding = initialTurnsBinding('trip-a', load);
+    expect(binding.turns).toEqual(saved['trip-a']);
+
+    // Doc prop has already switched to Trip B in this commit, before the reset effect runs.
+    expect(turnsBelongTo(binding, 'trip-b')).toBe(false);
+    expect(localTurnsWriteTarget(binding, 'trip-b')).toBeNull();
+    // Restore/sync baseline for B must load B's own turns, not live A turns.
+    expect(baselineTurnsForTrip(binding, 'trip-b', load)).toEqual(saved['trip-b']);
+
+    // Reset effect binds B atomically with B's loaded turns.
+    binding = bindTurnsForDoc(binding, 'trip-b', load);
+    expect(binding).toEqual({ docId: 'trip-b', turns: saved['trip-b'] });
+    expect(localTurnsWriteTarget(binding, 'trip-b')).toBe('trip-b');
+    expect(baselineTurnsForTrip(binding, 'trip-a', load)).toEqual(saved['trip-a']);
+
+    // Updating turns preserves the bound trip id.
+    const updated = updateBoundTurns(binding, items => [...items, turn('B 追问')]);
+    expect(updated.docId).toBe('trip-b');
+    expect(updated.turns).toHaveLength(2);
   });
 });

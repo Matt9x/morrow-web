@@ -218,6 +218,11 @@ export async function measureRepairLegs(
   return { inbound, outbound, arrival, depart: option.depart, notes: warnings, measuredInbound, measuredOutbound };
 }
 
+/** Only fatigue repair has a walk-distance context; rain/add must not inherit the fatigue default limit. */
+export function repairAgentWalkLimit(occasion: Occasion, remainingWalk: number | null): number | null {
+  return occasion === 'fatigue' ? remainingWalk : null;
+}
+
 /** Structured handoff to main online Agent for comprehensive repair with locked constraints and walk caps. */
 export function buildRepairAgentPrompt(
   doc: TripDocument, targetId: string, occasion: Occasion, remainingWalk: number | null, selectedAlternativeName?: string,

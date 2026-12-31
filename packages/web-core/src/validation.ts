@@ -6,6 +6,11 @@ import { TripDocumentSchema } from './schemas.ts';
 import type { PlanChange, RouteFact, TripDocument, ValidationFinding, ValidationResult } from './types.ts';
 
 const instant = (v: string | undefined): number | undefined => parseAbsoluteInstant(v);
+function nextCalendarDate(date: string): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  if (!match) return date;
+  return new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]) + 1)).toISOString().slice(0, 10);
+}
 function addFinding(findings: ValidationFinding[], code: string, severity: 'FAIL' | 'UNKNOWN', message: string, entityId: string | null = null): void {
   findings.push({ code, severity, message, entityId });
 }
@@ -42,7 +47,7 @@ export function validatePlan(docInput: TripDocument, now = new Date().toISOStrin
     if (!arrival || !depart) addFinding(findings, 'VISIT_TIME_UNKNOWN', 'UNKNOWN', '停留时间尚未安排。', visit.id);
     else if (instant(arrival) === undefined || instant(depart) === undefined || instant(depart)! <= instant(arrival)!) addFinding(findings, 'INVALID_VISIT_TIME', 'FAIL', '停留时间区间无效。', visit.id);
   }
-  if (doc.request.totalBudgetMinor !== null && budgetKnown && total > doc.request.totalBudgetMinor) addFinding(findings, 'BUDGET_EXCEEDED', 'FAIL', '住宿与团队门票费用已超过预算。');
+  const baseBudgetExceeded = doc.request.totalBudgetMinor !== null && budgetKnown && total > doc.request.totalBudgetMinor;
   for (const day of doc.core.days) {
     const details = doc.dayDetails[day.id]; if (!details) { addFinding(findings, 'DAY_DETAILS_MISSING', 'UNKNOWN', '每日起终点或路线信息缺失。', day.id); continue; }
     const visits = day.visitIds.map((visitId) => doc.core.visits.find((v) => v.id === visitId)!).filter(Boolean);
@@ -102,8 +107,15 @@ export function validatePlan(docInput: TripDocument, now = new Date().toISOStrin
     if (doc.request.maxTransfers !== null && !transitUnknown && transfers > doc.request.maxTransfers) addFinding(findings, 'TRANSFER_LIMIT_EXCEEDED', 'FAIL', '换乘次数超过每日上限。', day.id);
     if (doc.request.totalBudgetMinor !== null && !transitUnknown) total += fare;
     if (doc.request.dailyStart > doc.request.dailyEnd) addFinding(findings, 'INVALID_DAY_WINDOW', 'FAIL', '每日结束时间早于开始时间。', day.id);
-    for (const visit of visits) if (visit.timing && (localClock(visit.timing.arrival) < doc.request.dailyStart || localClock(visit.timing.depart) > doc.request.dailyEnd))
-      addFinding(findings, 'OUTSIDE_DAY_WINDOW', 'FAIL', '停留时间超出每日安排时段。', visit.id);
+    const dayStartMs = dayStart ? Date.parse(dayStart) : NaN;
+    const dayEndMs = dayEnd ? Date.parse(dayEnd) : NaN;
+    for (const visit of visits) {
+      if (!visit.timing) continue;
+      const arrival = instant(visit.timing.arrival); const depart = instant(visit.timing.depart);
+      if (arrival === undefined || depart === undefined) continue;
+      if ((Number.isFinite(dayStartMs) && arrival < dayStartMs) || (Number.isFinite(dayEndMs) && depart > dayEndMs))
+        addFinding(findings, 'OUTSIDE_DAY_WINDOW', 'FAIL', '停留时间超出每日安排时段。', visit.id);
+    }
     for (const [index, visit] of visits.entries()) {
       const detailsV = doc.visitDetails[visit.id];
       if (visit.minimumStayMinutes != null && visit.timing &&
@@ -123,8 +135,22 @@ export function validatePlan(docInput: TripDocument, now = new Date().toISOStrin
         else if (matched && leg.durationMinutes !== null && previousDepart + (leg.durationMinutes + buffer) * 60000 > Date.parse(visit.timing.arrival))
           addFinding(findings, 'CONNECTION_TOO_LATE', 'FAIL', '前一项结束后，加上交通和预留时间，赶不上这一项。', visit.id);
       }
-      if (detailsV?.openingWindow && visit.timing && (localClock(visit.timing.arrival) < detailsV.openingWindow.start || localClock(visit.timing.depart) > detailsV.openingWindow.end))
-        addFinding(findings, 'OUTSIDE_OPENING_WINDOW', 'FAIL', '停留时间超出开放时间。', visit.id);
+      if (detailsV?.openingWindow && visit.timing) {
+        const arrival = instant(visit.timing.arrival); const depart = instant(visit.timing.depart);
+        const openingStart = localInstant(day.date, detailsV.openingWindow.start, timeZone);
+        let openingEnd = localInstant(day.date, detailsV.openingWindow.end, timeZone);
+        if (arrival !== undefined && depart !== undefined && openingStart && openingEnd) {
+          const startMs = Date.parse(openingStart);
+          let endMs = Date.parse(openingEnd);
+          // A window whose end clock is not after its start spans midnight into the next day.
+          if (endMs <= startMs) {
+            openingEnd = localInstant(nextCalendarDate(day.date), detailsV.openingWindow.end, timeZone);
+            if (openingEnd) endMs = Date.parse(openingEnd);
+          }
+          if (arrival < startMs || depart > endMs)
+            addFinding(findings, 'OUTSIDE_OPENING_WINDOW', 'FAIL', '停留时间超出开放时间。', visit.id);
+        }
+      }
     }
     const finalVisit = visits.at(-1);
     const returnLeg = routeLegAt(details, visits.length);
@@ -148,7 +174,8 @@ export function validatePlan(docInput: TripDocument, now = new Date().toISOStrin
       addFinding(findings, 'EVENT_OVERLAP', 'FAIL', '计划事件时间发生重叠。', event.visitId);
     if (end !== undefined && end > maxEventEnd) maxEventEnd = end;
   }
-  if (doc.request.totalBudgetMinor !== null && budgetKnown && total > doc.request.totalBudgetMinor) addFinding(findings, 'BUDGET_EXCEEDED', 'FAIL', '路线与住宿的总费用超过预算。');
+  if (doc.request.totalBudgetMinor !== null && ((budgetKnown && total > doc.request.totalBudgetMinor) || baseBudgetExceeded))
+    addFinding(findings, 'BUDGET_EXCEEDED', 'FAIL', budgetKnown ? '路线与住宿的总费用超过预算。' : '住宿与团队门票费用已超过预算。');
   if (doc.request.totalBudgetMinor !== null && !budgetKnown) addFinding(findings, 'BUDGET_UNKNOWN', 'UNKNOWN', '费用资料不完整，无法确认预算。');
   const status = findings.some((f) => f.severity === 'FAIL') ? 'CONFLICT' : findings.some((f) => f.severity === 'UNKNOWN') ? 'DRAFT' : 'FEASIBLE';
   return { status, findings };

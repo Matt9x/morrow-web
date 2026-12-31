@@ -2,8 +2,8 @@ import type Fastify from 'fastify';
 import { evaluateCommand, type ManualCommand, type StoredOperation } from '@morrow/domain';
 import { TripDocumentSchema, type TripDocument } from '@morrow/web-core';
 import { z } from 'zod';
-import type { PlannerStorage, StoredTrip } from '../storage.ts';
-import { canEdit, domainContext, mergePrivateFields, projectForActor } from '../sync-projection.ts';
+import type { PlannerStorage } from '../storage.ts';
+import { canEdit, domainContext, mergePrivateFields, projectForActor, resolveCallerActor } from '../sync-projection.ts';
 import { conversationMessageSchema, defaultSessionActorId, errorReply, type Session } from '../security.ts';
 
 type SyncRoutesOptions = {
@@ -17,20 +17,16 @@ export function registerSyncRoutes(app: ReturnType<typeof Fastify>, opts: SyncRo
 
   // ---------- Cross-device trip & conversation sync (SQLite + domain CAS + private view isolation) ----------
 
-  /**
-   * Resolve the caller's domain actor for a stored trip (never stored.actorId):
-   * - If session.actorId is an active member, use it directly.
-   * - Unbound default-scope sessions (same ownerScope household/browser principal) act as THIS trip's creator
-   *   per request WITHOUT mutating or persisting session.actorId, so the same browser can own many trips
-   *   (each TripDocument gets its own random creatorId).
-   * - Sessions explicitly bound to a non-member identity get null (403), never a silent fallback to creator.
-   */
-  function resolveCallerActor(stored: StoredTrip, session: Session): string | null {
-    const isActiveMember = (id: string) => stored.document.core.trip.members.some(m => m.actorId === id && m.active);
-    if (isActiveMember(session.actorId)) return session.actorId;
-    if (session.actorId === defaultSessionActorId(session.ownerScope)) return stored.document.core.trip.creatorId;
-    return null;
+  function conversationAccess(session: Session, conversationId: string, requireEdit: boolean): boolean {
+    const stored = storage.getTrip(session.ownerScope, conversationId);
+    if (!stored) return session.actorId === defaultSessionActorId(session.ownerScope);
+    const actorId = resolveCallerActor(stored, session);
+    if (!actorId) return false;
+    return !requireEdit || canEdit(stored, actorId);
   }
+
+  const memberKey = (members: TripDocument['core']['trip']['members']) =>
+    JSON.stringify([...members].sort((a, b) => a.actorId.localeCompare(b.actorId)));
 
   app.get('/api/sync/trips', async (req: any, reply: any) => {
     const auth = authorize(req, reply, false); if (!auth) return;
@@ -71,6 +67,16 @@ export function registerSyncRoutes(app: ReturnType<typeof Fastify>, opts: SyncRo
       if (!actorId || !canEdit(existing, actorId)) return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Only owners and editors can update a shared trip.');
       if (incoming.core.trip.creatorId !== existing.document.core.trip.creatorId)
         return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Trip creatorId cannot be changed.');
+      const caller = existing.document.core.trip.members.find(member => member.actorId === actorId && member.active);
+      if (caller?.role !== 'owner') {
+        const existingTrip = existing.document.core.trip;
+        const incomingTrip = incoming.core.trip;
+        if (incomingTrip.ownerId !== existingTrip.ownerId ||
+            incomingTrip.membershipVersion !== existingTrip.membershipVersion ||
+            incomingTrip.id !== existingTrip.id ||
+            memberKey(incomingTrip.members) !== memberKey(existingTrip.members))
+          return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Only the trip owner can change ownership, members, or membership version.');
+      }
       try { documentToSave = mergePrivateFields(existing.document, incoming, actorId); }
       catch { return errorReply(reply, 400, 'INVALID_DOCUMENT', 'Merged trip document is invalid.'); }
       ledger = existing.ledger;
@@ -129,16 +135,22 @@ export function registerSyncRoutes(app: ReturnType<typeof Fastify>, opts: SyncRo
 
   app.get('/api/sync/conversations/:id', async (req: any, reply: any) => {
     const auth = authorize(req, reply, false); if (!auth) return;
-    const stored = storage.getConversation(auth.session.ownerScope, String(req.params.id));
-    return { conversationId: String(req.params.id), version: stored?.version ?? 0, messages: stored?.messages ?? [] };
+    const conversationId = String(req.params.id);
+    if (!conversationAccess(auth.session, conversationId, false))
+      return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Not authorized to access this conversation.');
+    const stored = storage.getConversation(auth.session.ownerScope, conversationId);
+    return { conversationId, version: stored?.version ?? 0, messages: stored?.messages ?? [] };
   });
   app.put('/api/sync/conversations/:id', async (req: any, reply: any) => {
     const auth = authorize(req, reply); if (!auth) return;
+    const conversationId = String(req.params.id);
+    if (!conversationAccess(auth.session, conversationId, true))
+      return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Not authorized to update this conversation.');
     const parsed = z.array(conversationMessageSchema).max(80).safeParse(req.body?.messages);
     if (!parsed.success) return errorReply(reply, 400, 'INVALID_MESSAGES', 'Invalid conversation messages.');
     const expectedVersion = req.body.expectedVersion === undefined ? undefined : Number(req.body.expectedVersion);
     if (expectedVersion !== undefined && (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0)) return errorReply(reply, 400, 'INVALID_VERSION', 'Invalid expectedVersion.');
-    const saved = storage.putConversation(auth.session.ownerScope, String(req.params.id), parsed.data, now(), expectedVersion);
+    const saved = storage.putConversation(auth.session.ownerScope, conversationId, parsed.data, now(), expectedVersion);
     if (!saved) {
       const current = storage.getConversation(auth.session.ownerScope, String(req.params.id));
       return errorReply(reply, 409, 'STALE_CONVERSATION', 'Conversation changed elsewhere.', { currentVersion: current?.version ?? 0 });

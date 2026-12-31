@@ -15,7 +15,7 @@
     "web:demo": "node scripts/serve-demo.mjs",
     "web:e2e:demo": "playwright test --config playwright.demo.config.ts",
     "web:cases": "vitest run packages/web-core/test/alpha-cases.test.ts --reporter=verbose",
-    "web:test": "vitest run && node --import ./scripts/no-external-network.mjs --experimental-strip-types --test services/planner-api/test/*.test.mjs",
+    "web:test": "vitest run && node --import ./scripts/no-external-network.mjs --experimental-strip-types --test services/planner-api/test/*.test.mjs packages/domain/test/itinerary-import.test.mjs",
     "web:typecheck": "tsc --noEmit -p tsconfig.web.json",
     "web:e2e": "playwright test",
     "web:eval": "node scripts/web-eval.ts",

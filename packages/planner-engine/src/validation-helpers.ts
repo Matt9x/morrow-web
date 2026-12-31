@@ -83,6 +83,30 @@ export function repairContext(document: TripDocument, changes: PlanChange[], fai
   const timeZone = document.core.trip.timeZone;
   const clock = (value: string | number) => tripClock(typeof value === 'number' ? new Date(value).toISOString() : value, timeZone);
   const minuteDiff = (a: string, b: string) => (Date.parse(b) - Date.parse(a)) / 60_000;
+  // Budget is trip-wide: multi-day hotel/attraction costs must be summed with every day's transport,
+  // never one day's fare added to the whole trip's fixed costs.
+  let tripCostMinor = candidate.request.hotelCostMinor ?? 0;
+  let tripCostKnown = candidate.request.hotelCostMinor !== null;
+  let tripFareMinor = 0;
+  for (const v of candidate.core.visits) {
+    const c = candidate.visitDetails[v.id]?.costMinor;
+    if (c == null) tripCostKnown = false; else tripCostMinor += c * candidate.request.people;
+  }
+  for (const day of candidate.core.days) {
+    const details = candidate.dayDetails[day.id];
+    if (!details) { tripCostKnown = false; continue; }
+    const visits = day.visitIds.map(id => candidate.core.visits.find(v => v.id === id)!).filter(Boolean);
+    const routeNodes = details.anchor && details.endAnchor ? [details.anchor.id, ...visits.map(v => v.placeId), details.endAnchor.id] : null;
+    if (!routeNodes || details.legs.length !== routeNodes.length - 1 || details.legSlots?.some((slot, i) => slot !== i)) {
+      tripCostKnown = false;
+    }
+    for (const leg of details.legs) {
+      if (leg.mode === 'drive') { tripCostKnown = false; continue; }
+      if (leg.fareMinor === null) tripCostKnown = false; else tripFareMinor += leg.fareMinor;
+    }
+  }
+  const totalCostMinor = tripCostMinor + tripFareMinor * candidate.request.people;
+  const costKnown = tripCostKnown;
   const dayResults = candidate.core.days.filter(day => involvedDays.has(day.id) || affected.has(day.id) || day.visitIds.some(v => affected.has(v))).map(day => {
     const details = candidate.dayDetails[day.id];
     const visits = day.visitIds.map(id => candidate.core.visits.find(v => v.id === id)!).filter(Boolean);
@@ -102,24 +126,14 @@ export function repairContext(document: TripDocument, changes: PlanChange[], fai
         bufferMinutes: buffer, ready: clock(ready), scheduled: clock(Date.parse(v.timing.arrival)),
         lateByMinutes: Math.max(0, Math.round((ready - Date.parse(v.timing.arrival)) / 60_000)) };
     });
-    let walkMeters = 0; let transfers = 0; let fareMinor = 0; let metricsComplete = true; let driveFareUnknown = false;
+    let walkMeters = 0; let transfers = 0; let metricsComplete = true;
     for (const leg of details?.legs ?? []) {
       if (leg.walkingMeters === null && leg.mode !== 'drive') metricsComplete = false; else walkMeters += leg.walkingMeters ?? 0;
       if (leg.transfers === null && leg.mode !== 'drive') metricsComplete = false; else transfers += leg.transfers ?? 0;
-      // Tolls per vehicle are never multiplied by passenger count or treated as full driving fare.
-      if (leg.mode === 'drive') { driveFareUnknown = true; continue; }
-      if (leg.fareMinor === null) metricsComplete = false; else fareMinor += leg.fareMinor;
+      if (leg.mode !== 'drive' && leg.fareMinor === null) metricsComplete = false;
     }
     const internalWalkKnown = visits.every(v => candidate.visitDetails[v.id]?.internalWalkMeters != null);
     for (const v of visits) walkMeters += candidate.visitDetails[v.id]?.internalWalkMeters ?? 0;
-    let totalCostMinor = (candidate.request.hotelCostMinor ?? 0);
-    let costKnown = candidate.request.hotelCostMinor !== null;
-    for (const v of candidate.core.visits) {
-      const c = candidate.visitDetails[v.id]?.costMinor;
-      if (c == null) costKnown = false; else totalCostMinor += c * candidate.request.people;
-    }
-    totalCostMinor += fareMinor * candidate.request.people;
-    if (driveFareUnknown) costKnown = false;
 
     const finalVisit = visits.at(-1);
     const returnLeg = routeLegAt(details, visits.length);
@@ -173,17 +187,28 @@ export function repairContext(document: TripDocument, changes: PlanChange[], fai
 export function computeRemainingWalk(candidateDoc: TripDocument, baseDoc: TripDocument, changes: readonly PlanChange[]): Record<string, number | null> {
   const result: Record<string, number | null> = {};
   const indicesByDay = new Map<string, number>();
+  const runningLengths = new Map(baseDoc.core.days.map(day => [day.id, day.visitIds.length]));
+  const recordIndex = (dayId: string, idx: number) => {
+    indicesByDay.set(dayId, Math.min(indicesByDay.get(dayId) ?? Number.MAX_SAFE_INTEGER, idx));
+  };
   const baseIndexOf = (visitId: string) => {
     for (const day of baseDoc.core.days) { const idx = day.visitIds.indexOf(visitId); if (idx >= 0) return { dayId: day.id, idx }; }
     return undefined;
   };
   for (const change of changes) {
     if (change.kind === 'addVisit') {
-      const idx = change.atIndex ?? Number.MAX_SAFE_INTEGER;
-      indicesByDay.set(change.dayId, Math.min(indicesByDay.get(change.dayId) ?? Number.MAX_SAFE_INTEGER, idx));
+      const currentLength = runningLengths.get(change.dayId) ?? baseDoc.core.days.find(d => d.id === change.dayId)?.visitIds.length ?? 0;
+      const idx = change.atIndex ?? currentLength;
+      recordIndex(change.dayId, idx);
+      runningLengths.set(change.dayId, currentLength + 1);
+    } else if (change.kind === 'schedulePlace') {
+      const currentLength = runningLengths.get(change.dayId) ?? baseDoc.core.days.find(d => d.id === change.dayId)?.visitIds.length ?? 0;
+      const idx = change.atIndex ?? currentLength;
+      recordIndex(change.dayId, idx);
+      runningLengths.set(change.dayId, currentLength + 1);
     } else if ('visitId' in change && typeof change.visitId === 'string') {
       const found = baseIndexOf(change.visitId);
-      if (found) indicesByDay.set(found.dayId, Math.min(indicesByDay.get(found.dayId) ?? Number.MAX_SAFE_INTEGER, found.idx));
+      if (found) recordIndex(found.dayId, found.idx);
     } else if (change.kind === 'setAnchor') indicesByDay.set(change.dayId, 0);
     // replaceDayRoutes is deterministic route completion, not a visit-level start point change.
   }
@@ -194,7 +219,9 @@ export function computeRemainingWalk(candidateDoc: TripDocument, baseDoc: TripDo
     let total = 0; let known = true;
     for (let s = startIndex; s <= day.visitIds.length; s++) {
       const leg = routeLegAt(details, s);
-      if (!leg || leg.walkingMeters == null) { known = false; break; }
+      if (!leg) { known = false; break; }
+      if (leg.mode === 'drive') { total += leg.walkingMeters ?? 0; continue; }
+      if (leg.walkingMeters == null) { known = false; break; }
       total += leg.walkingMeters;
     }
     if (known) for (const visitId of day.visitIds.slice(startIndex)) {

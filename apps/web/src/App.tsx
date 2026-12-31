@@ -86,6 +86,7 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [tempUnlocks, setTempUnlocks] = useState<string[]>([]);
   const [trace, setTrace] = useState<string[]>([]);
+  const [online, setOnline] = useState(() => typeof navigator === 'undefined' ? true : navigator.onLine);
   const scheduleSyncPushRef = useRef<(doc: TripDocument) => void>(() => {});
   const gatewayModelRef = useRef(false);
   const clearReview = () => { setPinned(null); setHovered(null); };
@@ -118,6 +119,7 @@ export default function App() {
     setBookingId, setPlaces, setSearchText, setManualPlace, setFamilyPane,
   });
   const { turns, setTurns, turnsRef, turnsDocId, alternatives, setAlternatives, useGateway, offerGateway, setOfferGateway, prompt, setPrompt, runStatus, localTraceRuns, anchorConflicts } = assistant;
+  const currentTurns = turnsDocId.current === doc?.id ? turns : [];
   const { runPlan, cancelPlan, askAgentFromDiscovery, askAgentFromRepair, applyPlanProposal, unlockOnceAndRecompute, discardKeepingProtection } = assistant;
 
   const sync = useLanSync({
@@ -134,7 +136,7 @@ export default function App() {
   const directModel = hasModel(connections) && !useGateway;
   const canSearch = directMap || gatewayMap;
   const mapAvailable = Boolean(clientConfig?.amapJsKey && gatewayMap && !directMap && !directModel);
-  const weatherChannelOptions = useMemo(() => ({ directKey: directMap ? connections.amapKey : null, gatewayReady: gatewayMap, csrfToken, staticDemo }), [directMap, connections.amapKey, gatewayMap, csrfToken]);
+  const weatherChannelOptions = useMemo(() => ({ directKey: directMap ? connections.amapKey : null, gatewayReady: gatewayMap, csrfToken, staticDemo, offline: !online }), [directMap, connections.amapKey, gatewayMap, csrfToken, online]);
   const openRepairWithPreset = useCallback((req: { visitId?: string; occasion: Occasion; dayId?: string }) => { setRepairPreset({ visitId: req.visitId, occasion: req.occasion, dayId: req.dayId }); setFamilyPane('repair'); }, []);
   const modeLabel = directModel && directMap ? '已配置连接' : directModel ? '模型已配置' : directMap ? '高德已配置'
     : gatewayModel || gatewayMap ? '本机网关' : '本地演示';
@@ -166,6 +168,12 @@ export default function App() {
   const viewerActorId = doc ? resolveActorId(doc.core, sessionReady ? sessionActorId : undefined) : undefined;
   useEffect(clearReview, [doc?.id, doc?.revision]);
   useEffect(() => { if (familyPane !== 'repair') setRepairPreset(null); }, [familyPane]);
+  useEffect(() => {
+    const updateOnline = () => setOnline(typeof navigator === 'undefined' ? true : navigator.onLine);
+    window.addEventListener('online', updateOnline);
+    window.addEventListener('offline', updateOnline);
+    return () => { window.removeEventListener('online', updateOnline); window.removeEventListener('offline', updateOnline); };
+  }, []);
 
   const placeRoutes = usePlaceRoutes({
     canSearch, doc, busy, currentTrip, setDoc, setTrips: workspace.setTrips, setLastOp, currentDay, dayVisits, missingLegs, clockLabel, searchText, setSearchText, places, setPlaces, manualPlace, setManualPlace,
@@ -254,7 +262,7 @@ export default function App() {
       pulse={pulse} activeStop={activeStop} validation={validation} busy={busy} routeBusy={routeBusy} tempUnlocks={tempUnlocks}
       setBookingId={setBookingId} setShowEdit={setShowEdit} setEditTitle={setEditTitle} setProtection={setProtection} edit={edit}
       setFocusedStop={setFocusedStop} view={view} flashShift={flashShift} canSearch={canSearch} searchPlaces={searchPlaces}
-      weatherBanner={currentDay ? <WeatherBannerContainer doc={doc} date={dayDate} variant="workbench" weatherOptions={weatherChannelOptions} onOpenRepair={openRepairWithPreset} busy={busy || routeBusy} /> : null}
+      weatherBanner={currentDay ? <WeatherBannerContainer doc={doc} date={dayDate} variant="workbench" weatherOptions={weatherChannelOptions} onOpenRepair={openRepairWithPreset} showManualShortcut={false} busy={busy || routeBusy} /> : null}
       searchText={searchText} setSearchText={setSearchText} searching={searching} places={places} addPlace={addPlace}
       addPlaceToPool={addPlaceToPool} chooseAnchor={chooseAnchor} manualPlace={manualPlace} setManualPlace={setManualPlace}
       addManualPlace={addManualPlace} manualPoolCandidate={manualPoolCandidate} viewerActorId={viewerActorId} />
@@ -270,7 +278,7 @@ export default function App() {
       currentDay={currentDay} currentDayDetails={currentDayDetails} currentLegs={currentLegs} missingLegs={missingLegs}
       legPlaceName={legPlaceName} dayDate={dayDate} money={money} view={view} clientConfig={clientConfig} mapAvailable={mapAvailable}
       mobilePane={mobilePane} assistantOpen={assistantOpen} feedback={feedback} setFeedback={setFeedback} />
-          {currentDay && <Conversation doc={doc} day={currentDay} turns={turns} busy={busy} routeBusy={routeBusy} status={runStatus}
+          {currentDay && <Conversation doc={doc} day={currentDay} turns={currentTurns} busy={busy} routeBusy={routeBusy} status={runStatus}
             prompt={prompt} setPrompt={setPrompt} onSend={question => void runPlan(question)} onStop={cancelPlan}
             proposal={proposal} changes={changes} previewing={previewing} trace={trace} protectedNames={protectedVisits.map(v => v.title)}
             alternatives={alternatives} onSelectAlternative={alt => {
