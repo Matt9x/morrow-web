@@ -27,4 +27,13 @@ describe('PwaStatusView', () => {
     expect(html).toContain('正在刷新…');
     expect(html).toContain('离线模式 · 修改已保存在本机');
   });
+
+  it('renders a lightweight 稍后 dismiss button alongside the refresh action when onDismiss is provided', () => {
+    const html = renderToStaticMarkup(<PwaStatusView offline={false} updateAvailable onRefresh={() => undefined} onDismiss={() => undefined} />);
+    expect(html).toContain('pwa-update-toast');
+    expect(html).toContain('pwa-update-dismiss');
+    expect(html).toContain('aria-label="稍后"');
+    expect(html).toContain('>稍后</button>');
+    expect(html).toContain('aria-label="发现新版本，点击刷新"');
+  });
 });

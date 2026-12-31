@@ -38,6 +38,7 @@ import { TopBar } from './workbench/TopBar';
 import { MobileNav } from './workbench/MobileNav';
 import { WeatherBannerContainer } from './on-trip/WeatherBanner';
 import { PwaStatus } from './pwa/PwaStatus';
+import { ChunkErrorBoundary, LazyViewFallback } from './components/ChunkErrorBoundary';
 import { DayNav, MapRoutePane, TripIntro, WorkspaceFooter } from './workbench/WorkbenchSections';
 import { staticDemo, type Pane, type ReviewFocus } from './workbench/shared';
 import type { Occasion } from './family-repair/assess';
@@ -213,19 +214,28 @@ export default function App() {
       sessionSection={!staticDemo && serverAvailable ? <ConnectionSessionPanel status={syncStatusSummary}
         onOpenSession={() => openSessionDialog(sessionFailureState && !sessionReady ? sessionFailureText(sessionFailureState) : '')}
         onPull={sessionReady ? () => { void pullCloudTrips(); } : undefined} /> : undefined} />}
-    <Suspense fallback={<p role="status" className="page-width">正在打开家庭出游工具…</p>}>
-      {familyPane === 'discovery' && <Discovery onCreate={createFromDiscovery} onClose={() => setFamilyPane(null)}
-        mapConfig={onlineMapConfig} modelAvailable={directModel || gatewayModel} onAskAgent={(text, seed) => { setOnTripOpen(false); void askAgentFromDiscovery(text, seed); }} />}
-      {familyPane === 'repair' && doc && <Repair key={`${doc.id}:${repairPreset?.dayId ?? ''}:${repairPreset?.visitId ?? ''}:${repairPreset?.occasion ?? ''}`} initialDayId={repairPreset?.dayId ?? dayId} initialVisitId={repairPreset?.visitId} initialOccasion={repairPreset?.occasion} document={doc} onApply={confirmRepair} onEdit={saveEdits} onClose={() => { setRepairPreset(null); setFamilyPane(null); }}
-        mapConfig={onlineMapConfig} modelAvailable={directModel || gatewayModel} onAskAgent={(text) => { setOnTripOpen(false); askAgentFromRepair(text); }} />}
-      {familyPane === 'replay' && doc && <ConflictReplay key={doc.id} document={doc} onConfirm={confirmRepair} onClose={() => setFamilyPane(null)} />}
-    </Suspense>
+    <ChunkErrorBoundary resetKey={familyPane ?? ''} fallback={<LazyViewFallback
+      title={familyPane === 'discovery' ? '在线发现模块暂未加载' : '改程工具暂未加载'}
+      description="当前可能处于离线状态且该模块尚未缓存到本机。行程数据已保存在本机，可返回工作台继续离线使用。"
+      actionLabel="返回工作台"
+      onAction={() => { setRepairPreset(null); setFamilyPane(null); }}
+    />}>
+      <Suspense fallback={<p role="status" className="page-width">正在打开家庭出游工具…</p>}>
+        {familyPane === 'discovery' && <Discovery onCreate={createFromDiscovery} onClose={() => setFamilyPane(null)}
+          mapConfig={onlineMapConfig} modelAvailable={directModel || gatewayModel} onAskAgent={(text, seed) => { setOnTripOpen(false); void askAgentFromDiscovery(text, seed); }} />}
+        {familyPane === 'repair' && doc && <Repair key={`${doc.id}:${repairPreset?.dayId ?? ''}:${repairPreset?.visitId ?? ''}:${repairPreset?.occasion ?? ''}`} initialDayId={repairPreset?.dayId ?? dayId} initialVisitId={repairPreset?.visitId} initialOccasion={repairPreset?.occasion} document={doc} onApply={confirmRepair} onEdit={saveEdits} onClose={() => { setRepairPreset(null); setFamilyPane(null); }}
+          mapConfig={onlineMapConfig} modelAvailable={directModel || gatewayModel} onAskAgent={(text) => { setOnTripOpen(false); askAgentFromRepair(text); }} />}
+        {familyPane === 'replay' && doc && <ConflictReplay key={doc.id} document={doc} onConfirm={confirmRepair} onClose={() => setFamilyPane(null)} />}
+      </Suspense>
+    </ChunkErrorBoundary>
     {createTab && <TripSetup initialTab={createTab} onClose={() => setCreateTab(null)} onCreate={createTrip} onImport={importTrip} />}
     <input ref={fileRef} type="file" accept="application/json,.json" hidden onChange={(e) => { const file = e.target.files?.[0]; if (file) void importJson(file); e.currentTarget.value = ''; }} />
     {!doc ? <FirstRun view={view} onReplay={() => void openRepairExample('replay')} onCreate={() => setCreateTab('blank')} onPasteTrip={() => setCreateTab('paste')} onDiscover={() => setFamilyPane('discovery')} onRepairSample={() => void openRepairExample()} onSample={loadSample} onImport={() => fileRef.current?.click()} /> : <>
       <MobileNav mobilePane={mobilePane} onTripOpen={onTripOpen} onToggleOnTrip={() => setOnTripOpen(v => !v)} onSelectPane={pane => { setOnTripOpen(false); selectMobilePane(pane); }} />
       {onTripOpen
-        ? <Suspense fallback={<p role="status" className="page-width">正在打开随行视图…</p>}><TodayView key={doc.id} doc={doc} onSetProtection={setProtection} onOpenBooking={setBookingId} onExit={() => setOnTripOpen(false)} busy={busy || routeBusy} weatherOptions={weatherChannelOptions} onOpenRepair={openRepairWithPreset} /></Suspense>
+        ? <ChunkErrorBoundary resetKey={doc.id} fallback={<LazyViewFallback title="随行视图暂未加载" actionLabel="返回工作台" onAction={() => setOnTripOpen(false)} />}>
+          <Suspense fallback={<p role="status" className="page-width">正在打开随行视图…</p>}><TodayView key={doc.id} doc={doc} onSetProtection={setProtection} onOpenBooking={setBookingId} onExit={() => setOnTripOpen(false)} busy={busy || routeBusy} weatherOptions={weatherChannelOptions} onOpenRepair={openRepairWithPreset} /></Suspense>
+        </ChunkErrorBoundary>
         : <div className={'trip-workspace page-width' + (liveIsland ? ' with-world' : '')}>
     <TripIntro doc={doc} dayIndex={dayIndex} view={view} chooseDay={chooseDay} showSide={showSide} setFamilyPane={setFamilyPane}
       busy={busy} isSynthetic={isSynthetic} validation={validation} protectedVisits={protectedVisits} unverifiedVisitCount={unverifiedVisitCount}
@@ -278,7 +288,9 @@ export default function App() {
       exportMd={exportMd} exportIcs={exportCalendar} exportJson={exportJson} openShareCard={() => setShareOpen(true)} fileRef={fileRef} />
       </div>}
 
-      {shareOpen && <Suspense fallback={null}><ShareCardDialog key={doc.id} doc={doc} initialDayId={currentDay?.id} initialStyle={view === 'island' ? 'island' : 'rail'} onClose={() => setShareOpen(false)} /></Suspense>}
+      {shareOpen && <ChunkErrorBoundary resetKey={doc.id} fallback={<Alert variant="destructive" className="toast-message"><span>分享长图模块暂未加载到本机，请联网打开一次后再试。</span><Button variant="ghost" size="sm" onClick={() => setShareOpen(false)}>关闭</Button></Alert>}>
+        <Suspense fallback={null}><ShareCardDialog key={doc.id} doc={doc} initialDayId={currentDay?.id} initialStyle={view === 'island' ? 'island' : 'rail'} onClose={() => setShareOpen(false)} /></Suspense>
+      </ChunkErrorBoundary>}
       {bookingId && <BookingDialog doc={doc} visitId={bookingId} onClose={() => setBookingId(null)} onSave={async changes => {
         await saveEdits(changes);
         flashPulse(bookingId, 'lock'); if (view === 'classic') tactileSound.play('lock'); else tactileSound.perform(view, 'lock'); setBookingId(null); setFeedback('已保存预订并锁定');

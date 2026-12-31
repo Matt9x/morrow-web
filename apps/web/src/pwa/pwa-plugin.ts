@@ -12,20 +12,35 @@ export type PwaBuildManifest = {
   precache: string[];
   precacheBytes: number;
   maxRuntimeEntries: number;
+  /** FIFO entry cap for the build-independent immutable media/font cache (`morrow-runtime-assets-v1`). */
+  maxAssetEntries: number;
 };
 
 type BundleItemLike = {
   type: string;
   fileName: string;
+  name?: string;
+  facadeModuleId?: string | null;
   source?: string | Uint8Array;
   code?: string;
   isEntry?: boolean;
   imports?: string[];
   dynamicImports?: string[];
+  viteMetadata?: { importedCss?: Iterable<string> };
 };
 
 const MAX_PRECACHE_BYTES = 6 * 1024 * 1024; // hard budget guard: never ship a multi-MB model cache at install
 const MAX_PRECACHED_FONT_BYTES = 256 * 1024; // CJK serif fonts (~1.5–2MB each) are runtime-cached on first use instead
+/** Lightweight offline-ready lazy views (~90KB JS+CSS incremental) available on first install without opening them online. */
+const OFFLINE_VIEW_NAMES = new Set(['TodayView', 'ShareCardDialog', 'Repair', 'ConflictReplay']);
+const OFFLINE_VIEW_MODULE_SUFFIXES = [
+  'on-trip/TodayView',
+  'share/ShareCardDialog',
+  'family-repair/Repair',
+  'family-repair/ConflictReplay',
+];
+/** Heavy 3D/WebGL chunks and heavy per-city kits must NEVER enter precache even via static imports of whitelisted views. */
+const FORBIDDEN_PRECACHE_CHUNK_RE = /(?:assets[\\/](?:LakeWorld|three-|island-)|(?:^|[\\/-])three(?:-|$))/i;
 const PUBLIC_ICON_FILES = [
   'favicon.svg',
   'icons/icon.svg',
@@ -52,12 +67,23 @@ function fingerprint(input: string): string {
   return h.toString(16).padStart(8, '0');
 }
 
+function isOfflineViewRoot(item: BundleItemLike): boolean {
+  if (item.type !== 'chunk' || item.isEntry) return false;
+  if (item.name && OFFLINE_VIEW_NAMES.has(item.name)) return true;
+  if (item.facadeModuleId) {
+    const normalized = item.facadeModuleId.replace(/\\/g, '/').replace(/\.(?:tsx?|jsx?)$/, '');
+    return OFFLINE_VIEW_MODULE_SUFFIXES.some(suffix => normalized.endsWith('/' + suffix));
+  }
+  return false;
+}
+
 /**
  * Pure build-time precache planner.
- * Precaches ONLY the light application shell:
- * - `index.html` + statically imported JS closure + HTML stylesheet links
+ * Precaches the light application shell plus whitelisted lightweight offline views:
+ * - `index.html` + entry static import closure + HTML stylesheet links
+ * - static import closure + `importedCss` of `TodayView`, `ShareCardDialog`, `Repair`, `ConflictReplay`
  * - small fonts (<256KB each) + brand icons
- * NEVER precaches `.glb` or `.webp` assets, lazy/dynamic chunks or 3D city kits.
+ * NEVER precaches `.glb`, `.webp`, `LakeWorld`/`three-*`/`island-*` chunks or 3D city kits.
  */
 export function createPwaBuildManifest(baseInput: string, bundle: Record<string, BundleItemLike>): PwaBuildManifest {
   const base = baseInput.endsWith('/') ? baseInput : baseInput + '/';
@@ -96,9 +122,11 @@ export function createPwaBuildManifest(baseInput: string, bundle: Record<string,
   };
 
   for (const key of htmlRefs) if (key.endsWith('.js')) enqueueJs(key);
-  for (const [key, item] of Object.entries(bundle)) if (item.type === 'chunk' && item.isEntry) enqueueJs(key);
+  for (const [key, item] of Object.entries(bundle)) {
+    if (item.type === 'chunk' && (item.isEntry || isOfflineViewRoot(item))) enqueueJs(key);
+  }
 
-  // Only follow static `imports`; deliberately never traverse `dynamicImports` (lazy dialogs, 3D cities, etc.).
+  // Only follow static `imports`; deliberately never traverse `dynamicImports` (3D cities, Discovery, etc.).
   for (let i = 0; i < queue.length; i++) {
     const chunk = bundle[queue[i]!]!;
     for (const dep of chunk.imports ?? []) enqueueJs(dep);
@@ -106,6 +134,13 @@ export function createPwaBuildManifest(baseInput: string, bundle: Record<string,
 
   const cssFiles = new Set<string>();
   for (const key of htmlRefs) if (key.endsWith('.css') && bundle[key]) cssFiles.add(key);
+  for (const key of selectedJs) {
+    const importedCss = bundle[key]!.viteMetadata?.importedCss;
+    if (!importedCss) continue;
+    for (const cssKey of importedCss) {
+      if (typeof cssKey === 'string' && cssKey.endsWith('.css') && bundle[cssKey]) cssFiles.add(cssKey);
+    }
+  }
 
   const smallFonts: string[] = [];
   for (const [key, item] of Object.entries(bundle)) {
@@ -129,6 +164,13 @@ export function createPwaBuildManifest(baseInput: string, bundle: Record<string,
     if (lower.includes('/api/') || lower === 'sw.js') {
       throw new Error(`PWA precache contains non-cacheable path: ${rel}`);
     }
+    const item = bundle[rel];
+    if (item?.type === 'chunk') {
+      const facade = (item.facadeModuleId ?? '').replace(/\\/g, '/');
+      if (FORBIDDEN_PRECACHE_CHUNK_RE.test(rel) || FORBIDDEN_PRECACHE_CHUNK_RE.test(facade) || (item.name && (item.name === 'LakeWorld' || item.name.startsWith('three')))) {
+        throw new Error(`PWA precache must never pull heavy 3D chunk into shell/offline views: ${rel}`);
+      }
+    }
   }
 
   const precacheBytes = precache.reduce((sum, rel) => sum + (bundle[rel] ? assetByteSize(bundle[rel]!) : 0), 0);
@@ -137,7 +179,7 @@ export function createPwaBuildManifest(baseInput: string, bundle: Record<string,
   }
 
   const buildId = fingerprint(`${base}\n${html}\n${precache.join('\n')}`);
-  return { buildId, base, appShell: 'index.html', precache, precacheBytes, maxRuntimeEntries: 64 };
+  return { buildId, base, appShell: 'index.html', precache, precacheBytes, maxRuntimeEntries: 64, maxAssetEntries: 96 };
 }
 
 /** Generates a self-contained, zero-dependency Service Worker script with embedded shell manifest. */
@@ -148,6 +190,7 @@ export function buildServiceWorkerScript(manifest: PwaBuildManifest): string {
     appShell: manifest.appShell,
     precache: manifest.precache,
     maxRuntimeEntries: manifest.maxRuntimeEntries,
+    maxAssetEntries: manifest.maxAssetEntries ?? 96,
   };
 
   // Emitted as plain JS (no TS syntax, no external imports, no Workbox).
@@ -156,6 +199,7 @@ export function buildServiceWorkerScript(manifest: PwaBuildManifest): string {
     `const BUILD_MANIFEST = ${JSON.stringify(swConfig)};`,
     `const PRECACHE_CACHE = ${JSON.stringify(cacheNames.precache)};`,
     `const RUNTIME_CACHE = ${JSON.stringify(cacheNames.runtime)};`,
+    `const ASSETS_CACHE = ${JSON.stringify(cacheNames.assets)};`,
     `const PRECACHE_PREFIX = ${JSON.stringify(PRECACHE_CACHE_PREFIX)};`,
     `const RUNTIME_PREFIX = ${JSON.stringify(RUNTIME_CACHE_PREFIX)};`,
     `const SKIP_WAITING_MESSAGE = ${JSON.stringify(SKIP_WAITING_MESSAGE)};`,
@@ -177,12 +221,13 @@ export function buildServiceWorkerScript(manifest: PwaBuildManifest): string {
     '});',
     '',
     'self.addEventListener("activate", (event) => {',
-    '  // Versioned cache eviction: remove only this app\'s superseded precache/runtime caches.',
+    '  // Versioned eviction: drop superseded buildId caches (and old asset-schema caches) but KEEP current ASSETS_CACHE.',
     '  event.waitUntil((async () => {',
     '    const keys = await caches.keys();',
-    '    await Promise.all(keys.filter((key) =>',
-    '      (key.indexOf(PRECACHE_PREFIX) === 0 || key.indexOf(RUNTIME_PREFIX) === 0) && key !== PRECACHE_CACHE && key !== RUNTIME_CACHE',
-    '    ).map((key) => caches.delete(key)));',
+    '    await Promise.all(keys.filter((key) => {',
+    '      if (key === PRECACHE_CACHE || key === RUNTIME_CACHE || key === ASSETS_CACHE) return false;',
+    '      return key.indexOf(PRECACHE_PREFIX) === 0 || key.indexOf(RUNTIME_PREFIX) === 0;',
+    '    }).map((key) => caches.delete(key)));',
     '    await self.clients.claim();',
     '  })());',
     '});',
@@ -198,34 +243,45 @@ export function buildServiceWorkerScript(manifest: PwaBuildManifest): string {
     '  return (await cache.match(shellUrl())) || (await cache.match(new URL("./", scopeBase()).href));',
     '}',
     '',
-    'async function trimRuntimeCache(cache) {',
-    '  const max = BUILD_MANIFEST.maxRuntimeEntries || 64;',
+    'async function trimCache(cache, maxEntries) {',
+    '  const max = maxEntries || 64;',
     '  const keys = await cache.keys();',
     '  if (keys.length <= max) return;',
     '  const excess = keys.length - max;',
     '  for (let i = 0; i < excess; i++) await cache.delete(keys[i]);',
     '}',
     '',
-    'async function handleRuntime(request) {',
-    '  const cache = await caches.open(RUNTIME_CACHE);',
+    'function canCacheResponse(response) {',
+    '  if (!response || !response.ok || response.status !== 200 || response.type === "opaque") return false;',
+    '  const headers = response.headers;',
+    '  if (headers && headers.get("set-cookie")) return false;',
+    '  const cc = headers ? (headers.get("cache-control") || "").toLowerCase() : "";',
+    '  return cc.indexOf("no-store") === -1;',
+    '}',
+    '',
+    'async function cacheFirst(request, cacheName, maxEntries) {',
+    '  const cache = await caches.open(cacheName);',
     '  const cached = await cache.match(request);',
     '  if (cached) return cached;',
     '  // Only cache complete same-origin 200 responses (Cache-First, on demand per URL/city).',
     '  const response = await fetch(request);',
-    '  if (response && response.ok && response.status === 200 && response.type !== "opaque" && !(response.headers && response.headers.get("set-cookie"))) {',
+    '  if (canCacheResponse(response)) {',
     '    try {',
     '      await cache.put(request, response.clone());',
-    '      await trimRuntimeCache(cache);',
+    '      await trimCache(cache, maxEntries);',
     '    } catch (err) { /* quota/cache write failure must never break a valid network response */ }',
     '  }',
     '  return response;',
     '}',
     '',
+    'function handleRuntime(request) { return cacheFirst(request, RUNTIME_CACHE, BUILD_MANIFEST.maxRuntimeEntries); }',
+    'function handleRuntimeAssets(request) { return cacheFirst(request, ASSETS_CACHE, BUILD_MANIFEST.maxAssetEntries); }',
+    '',
     'async function handleNavigation(request) {',
-    '  // Network-First keeps HTML fresh; precached shell is only a fallback and is never overwritten by arbitrary navigations.',
+    '  // Network-First keeps HTML fresh; pass 3xx opaqueredirect responses through; precached shell is offline/5xx fallback.',
     '  try {',
     '    const networkResponse = await fetch(request);',
-    '    if (networkResponse && networkResponse.ok) return networkResponse;',
+    '    if (networkResponse && (networkResponse.ok || networkResponse.type === "opaqueredirect")) return networkResponse;',
     '    return (await matchShell()) || networkResponse;',
     '  } catch (err) {',
     '    const shell = await matchShell();',
@@ -258,6 +314,10 @@ export function buildServiceWorkerScript(manifest: PwaBuildManifest): string {
     '    event.respondWith(handleRuntime(request));',
     '    return;',
     '  }',
+    '  if (route.strategy === "runtime-assets") {',
+    '    event.respondWith(handleRuntimeAssets(request));',
+    '    return;',
+    '  }',
     '  if (route.strategy === "navigation") {',
     '    event.respondWith(handleNavigation(request));',
     '  }',
@@ -268,7 +328,7 @@ export function buildServiceWorkerScript(manifest: PwaBuildManifest): string {
 
 /**
  * Vite build plugin emitting `sw.js` and `pwa-manifest.json` for both `/` and `/morrow-web/` builds.
- * Uses Rollup/Vite `generateBundle` only — zero extra npm dependencies.
+ * Uses Vite `writeBundle` so `index.html` is finalized — zero extra npm dependencies.
  */
 export function morrowPwaPlugin(): Plugin {
   let resolvedBase = '/';

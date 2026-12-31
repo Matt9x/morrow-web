@@ -1,16 +1,14 @@
 /* Gentle non-blocking update bar (fixed below <dialog> top layer) and offline status capsule. */
-.pwa-update-banner {
+.pwa-update-toast {
   position: fixed;
   z-index: 45;
   top: calc(10px + env(safe-area-inset-top));
   left: 50%;
   transform: translateX(-50%);
   display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 40px;
+  align-items: stretch;
   max-width: calc(100vw - 24px);
-  padding: 7px 14px;
+  overflow: hidden;
   border: 1px solid #315746;
   border-radius: 999px;
   background: #315746;
@@ -18,12 +16,46 @@
   box-shadow: 0 8px 24px rgb(24 48 34 / 24%);
   font: 600 13px/1.3 var(--font-sans, "PingFang SC", "Microsoft YaHei UI", sans-serif);
   white-space: nowrap;
+}
+.pwa-update-banner {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  min-width: 0;
+  padding: 7px 12px 7px 14px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
   cursor: pointer;
 }
-.pwa-update-banner:hover:not(:disabled) { background: #234436; }
-.pwa-update-banner:disabled { opacity: .85; cursor: default; }
+.pwa-update-banner:hover:not(:disabled),
+.pwa-update-dismiss:hover:not(:disabled) { background: #234436; }
+.pwa-update-banner:disabled,
+.pwa-update-dismiss:disabled { opacity: .8; cursor: default; }
+.pwa-update-banner:focus-visible,
+.pwa-update-dismiss:focus-visible { outline: 2px solid #f4d35e; outline-offset: -3px; }
 .pwa-update-banner svg { width: 15px; height: 15px; flex: none; stroke-width: 2; }
 .pwa-update-banner small { font-size: 11px; font-weight: 500; opacity: .82; }
+.pwa-update-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 40px;
+  min-width: 44px;
+  padding: 7px 12px;
+  border: 0;
+  border-left: 1px solid rgb(253 253 249 / 20%);
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
 
 .pwa-offline-capsule {
   position: fixed;
@@ -48,13 +80,43 @@
 }
 .pwa-offline-capsule svg { width: 14px; height: 14px; flex: none; stroke-width: 2; }
 
+/* Offline / uncached lazy chunk fallback (ChunkErrorBoundary + LazyViewFallback). */
+.lazy-view-fallback {
+  margin-block: 32px;
+  padding: 24px;
+  border: 1px solid var(--line, #d8ddd3);
+  border-radius: 14px;
+  background: var(--paper, #fbfaf5);
+  color: var(--ink, #1f2b23);
+}
+.lazy-view-fallback h2 { margin: 0 0 8px; font-size: 18px; }
+.lazy-view-fallback p { margin: 0 0 16px; font-size: 14px; line-height: 1.6; color: var(--muted, #5b675d); }
+.lazy-view-fallback-action {
+  min-height: 40px;
+  padding: 8px 16px;
+  border: 1px solid #315746;
+  border-radius: 999px;
+  background: #315746;
+  color: #fdfdf9;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.lazy-view-fallback-action:hover { background: #234436; }
+
 @media (max-width: 760px) {
-  .pwa-update-banner {
+  .pwa-update-toast {
     top: calc(8px + env(safe-area-inset-top));
-    padding: 8px 13px;
-    font-size: 12.5px;
+    font-size: 12px;
+  }
+  .pwa-update-banner {
+    min-height: 40px;
+    gap: 6px;
+    padding: 8px 10px 8px 12px;
+    font-size: 12px;
   }
   .pwa-update-banner small { display: none; }
+  .pwa-update-dismiss { min-height: 40px; min-width: 44px; padding: 8px 10px; }
   .pwa-offline-capsule {
     left: 12px;
     bottom: calc(68px + env(safe-area-inset-bottom));
