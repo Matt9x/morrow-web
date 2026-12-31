@@ -13,7 +13,7 @@
 
 ## 2. 包分层 DAG（单向依赖）
 
-箭头方向为 **依赖方向（上层调用方 → 被依赖方）**。所有边均来自各包 `package.json` 的 `workspace:*` 依赖与源码中的 `@morrow/*` 导入，仓库通过测试约束 `web-core` 不反向依赖 `planner-engine` 等上层包（见 [pool-checklist-notes.test.ts](packages/web-core/test/pool-checklist-notes.test.ts) 与 [planner-engine projection.test.ts](packages/planner-engine/test/projection.test.ts)）。
+箭头方向为 **依赖方向（上层调用方 → 被依赖方）**。下述依赖边来自各包 `package.json` 的 `workspace:*` 声明，并由 [docs-and-gate.test.mjs](services/planner-api/test/docs-and-gate.test.mjs) 中的依赖 DAG 单测强制约束：既校验各包声明的 `@morrow/*` 依赖集合与下述分层白名单完全一致、扫描各包 `src` 源码中的 `@morrow/*` 导入不得越界，又做 DFS 无环校验（保证 `web-core` 等底层包不反向依赖 `planner-engine` 等上层包）。
 
 ```mermaid
 flowchart TB
@@ -52,7 +52,6 @@ flowchart TB
   WEBAPP --> AMAP
   WEBAPP --> ENGINE
 
-  DOMAIN -.-> ZOD
   WEBCORE -.-> ZOD
   ENGINE -.-> ZOD
   ENGINE -.-> AI
@@ -176,8 +175,8 @@ sequenceDiagram
     S-->>C: 返回共享 + 本人私人字段视图
     C->>C: 打开 SyncConflictDialog，等待用户显式选择处理方式
   end
-  P->>S: 拉取 /api/sync（actorId=B）
-  S-->>P: 不含 actor A 的 privateNotes 与 booking 明细的投影
+  P->>S: GET /api/sync/trips/:id 或 GET /api/sync/trips（B 的会话 Cookie）
+  S-->>P: projectForActor 投影（不含 A 的 privateNotes；非创建者不含 booking 明细）
 ```
 
 ## 5. 事实真实性红线（绝不冒认已核）
@@ -208,14 +207,14 @@ sequenceDiagram
 - [LakeWorld.tsx](apps/web/src/island3d/LakeWorld.tsx) 内的 `scenes` 字典为六城各维护一个动态导入函数（`() => import('./kits/hangzhou')` 等）：**只请求当前城市的一个 kit 与对应的 `.glb`（单城约 2.6–3.7 MB）和海报 `.webp`**，绝不预取六城合计 18.71 MB 的模型。
 - [vite.config.ts](apps/web/vite.config.ts) 规则：
   - `three.core` 单独拆入 `three-core` chunk，`three.module` 拆入 `three-render` chunk；
-  - `packages/.../island3d/kits/*` 输出命名固定为 `assets/island-[name]-[hash].js`，城市 kit 文件名稳定便于网络追踪。
+  - `apps/web/src/island3d/kits/*` 输出命名固定为 `assets/island-[name]-[hash].js`，城市 kit 文件名稳定便于网络追踪。
   - [bundles.spec.ts](test/web-e2e/world/bundles.spec.ts) 断言「每个城市入口恰好拥有一个模型文件，且任何初始/共享 JS 均不包含 `.glb`」。
 
 ### 运行时画质降级与多层兜底
 
-1. **设备与上下文探测**：挂载时通过 `webglAvailable()` 创建临时 `webgl2` 上下文并用 `WEBGL_lose_context` 主动释放；不可用则直接进入 `'fallback'` 2D 海报模式（不初始化 Three 渲染器）。
-2. **性能监控与自动降级**（[quality.ts](apps/web/src/island3d/quality.ts)）：`Quality` 分 `'auto'`、`'compact'`、`'basic'`、`'full'`；`monitorFrameRate` 忽略后台暂停与长间隔（`seconds >= 2`），但连续 4 帧超过 `0.15s`、连续 2 帧达到 `0.5s`（软件渲染器卡死特征），或连续两个采样窗口慢帧超标时触发 `lowerQuality`（`auto → compact → basic`）。严重卡死仍无法恢复时进入 `'fallback'` 2D 模式，行程数据与 2D 标记交互完全保留。
-3. **节能与无障碍**：`IntersectionObserver` + `document.visibilitychange` 在浮岛滚出视口或标签页隐藏时暂停渲染；遵循 `prefers-reduced-motion`；内部 `RendererBoundary` 捕获 WebGL 上下文丢失并切到降级态。
+1. **帧率监控与画质降档（保留精简 3D，不自动退到 2D）**（[quality.ts](apps/web/src/island3d/quality.ts)）：`Quality` 分 `'auto'`、`'compact'`、`'basic'`、`'full'`；初始为 `'auto'`（完整材质、开阴影、`dpr=[1,1.6]`）。`monitorFrameRate` 忽略后台暂停与长间隔（`seconds >= 2`），在连续 4 帧超过 `0.15s`、连续 2 帧达到 `0.5s`，或连续两个采样窗口慢帧超标（完整档阈值 `0.046s`、economy 档 `0.07s`）时触发 `lowerQuality`：先降到 `'compact'`（`dpr=0.6`、关阴影、紧凑材质），继续卡顿则降到 `'basic'`（`dpr=0.5`、关阴影、`basicPaint` 精简材质，即界面「精简特效」档）。一旦进入 `'basic'` 或用户手动切到 `'full'`，`lowerLoad` 回调即置为 `undefined` 停止自动降档——**帧率监控的下限是 `'basic'` 精简 3D，不会因慢帧自动切换到 2D `'fallback'`**；用户可点「恢复完整画质 / 恢复自动画质」按钮（`.world-quality`）手动回升。
+2. **进入 `'fallback'` 2D 平面模式的真实触发条件**：`state` 变为 `'fallback'`（渲染 `fallback` 2D 节点并附「3D 不可用 · 平面示意」提示）只发生在四种情况：挂载时 `webglAvailable()` 探测不到 WebGL 2（不初始化 Three 渲染器）、当前城市 kit 动态导入 `scenes[city]()` 失败、渲染器触发 `webglcontextlost` 事件（`onLoss`），或内部 `RendererBoundary` 捕获渲染异常（`onFail={onLoss}`）。这四种路径均保证行程数据与 2D 标记交互完整可用。
+3. **节能与无障碍**：`IntersectionObserver` + `document.visibilitychange` 在浮岛滚出视口或标签页隐藏时暂停按需渲染（`frameloop="demand"` + 30fps 心跳 `invalidate`）；遵循 `prefers-reduced-motion`。
 4. **动态 chunk 加载失败兜底（M4 评审加固）**：[ChunkErrorBoundary](apps/web/src/components/ChunkErrorBoundary.tsx) 同时包裹 `EditionCover` 与 `EditionStage` 的 `LakeWorld`：离线且 `LakeWorld` chunk 尚未缓存时动态 `import()` 拒绝，由边界平滑渲染原有 2D `cover-image` 或 2D `illustration`（含 `.island-marker` 站点按钮与路线），**不会导致整棵 React 树卸载白屏**。
 
 ## 8. PWA 双路径缓存架构

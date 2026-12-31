@@ -1,10 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+
+/** Normalizes either Windows ('\\') or POSIX ('/') relative paths to public-archive POSIX form. */
+function toPublicRel(relPath) {
+  return relPath.replace(/\\/g, '/');
+}
 
 function stripFences(text) {
   return text.replace(/```[\s\S]*?```/g, '');
@@ -73,9 +78,14 @@ test('M5-2: ARCHITECTURE.md covers required layers, Mermaid diagrams and core bo
   assert.ok(mermaidBlocks.length >= 4, 'ARCHITECTURE.md should include package DAG, boundary dataflow and sequence/cache Mermaid diagrams');
   assert.match(content, /flowchart/);
   assert.match(content, /sequenceDiagram/);
-  for (const topic of ['离线优先', 'CAS', '绝不冒认已核', 'plannerProjection', 'publicTripDocument', 'projectForActor', '画质降级', 'morrow-runtime-assets-v1', '/morrow-web/', 'SKIP_WAITING']) {
+  for (const topic of ['离线优先', 'CAS', '绝不冒认已核', 'plannerProjection', 'publicTripDocument', 'projectForActor', '画质降档', 'morrow-runtime-assets-v1', '/morrow-web/', 'SKIP_WAITING']) {
     assert.ok(topic && content.includes(topic), `ARCHITECTURE.md missing topic: ${topic}`);
   }
+  // Doc/code consistency guards (prevent regressing to previously reviewed inaccuracies).
+  assert.ok(!content.includes('DOMAIN -.-> ZOD'), 'domain has zero dependencies and must not link to zod');
+  assert.ok(!content.includes('packages/.../island3d'), 'city kits live under apps/web/src/island3d/kits, not packages/...');
+  assert.ok(content.includes('apps/web/src/island3d/kits'), 'ARCHITECTURE.md must use correct city kit path');
+  assert.ok(!content.includes('pool-checklist-notes.test.ts') && !content.includes('projection.test.ts)'), 'do not cite non-DAG tests as dependency DAG proof');
 });
 
 test('M5-2: README.md offers bilingual overview, four scenario guides and quick-start paths', () => {
@@ -98,7 +108,7 @@ test('M5-2: every README.md / ARCHITECTURE.md relative link resolves in repo AND
   for (const docRel of ['README.md', 'ARCHITECTURE.md']) {
     const { targets } = listMarkdownLinkTargets(docRel);
     for (const target of targets) {
-      const relToRoot = relative(root, target).split(sep).join('/');
+      const relToRoot = toPublicRel(relative(root, target));
       if (target === resolve(root)) continue;
       if (!statSync(target).isFile()) continue;
       assert.ok(publicList.has(relToRoot), `link target ${relToRoot} in ${docRel} is not included in scripts/public-files.txt (would break public source bundle links)`);
@@ -109,7 +119,7 @@ test('M5-2: every README.md / ARCHITECTURE.md relative link resolves in repo AND
     const { targets } = listMarkdownLinkTargets('README.web.md');
     for (const target of targets) {
       if (!statSync(target).isFile()) continue;
-      assert.ok(publicList.has(relative(root, target).split(sep).join('')), `README.web.md link target missing from public-files.txt: ${target}`);
+      assert.ok(publicList.has(toPublicRel(relative(root, target))), `README.web.md link target missing from public-files.txt: ${target}`);
     }
   }
 });
@@ -146,4 +156,75 @@ test('M5-1: mobile 390x844 E2E suite is wired into both playwright projects and 
   function publicListHas(file) {
     return readFileSync(resolve(root, 'scripts/public-files.txt'), 'utf8').split(/\r?\n/).includes(file);
   }
+});
+
+test('path normalization toPublicRel handles Windows backslashes and POSIX slashes identically', () => {
+  assert.equal(toPublicRel('docs\\alpha\\self-host.md'), 'docs/alpha/self-host.md');
+  assert.equal(toPublicRel('packages\\web-core\\src\\index.ts'), 'packages/web-core/src/index.ts');
+  assert.equal(toPublicRel('docs/alpha/self-host.md'), 'docs/alpha/self-host.md');
+  assert.equal(toPublicRel('README.md'), 'README.md');
+});
+
+test('workspace @morrow/* dependency DAG matches exact whitelist, stays unidirectional and acyclic', () => {
+  const expectedByDir = {
+    'packages/domain': [],
+    'packages/protocol': [],
+    'packages/web-core': ['@morrow/domain'],
+    'packages/amap': ['@morrow/web-core'],
+    'packages/web-store': ['@morrow/web-core'],
+    'packages/planner-engine': ['@morrow/amap', '@morrow/web-core'],
+    'services/planner-api': ['@morrow/amap', '@morrow/domain', '@morrow/planner-engine', '@morrow/protocol', '@morrow/web-core'],
+    'apps/web': ['@morrow/amap', '@morrow/domain', '@morrow/planner-engine', '@morrow/protocol', '@morrow/web-core', '@morrow/web-store'],
+  };
+
+  const nameByDir = {};
+  const depsByName = {};
+  for (const [dir, expected] of Object.entries(expectedByDir)) {
+    const pkg = JSON.parse(readFileSync(resolve(root, dir, 'package.json'), 'utf8'));
+    assert.ok(pkg.name?.startsWith('@morrow/'), `${dir} must be a @morrow/* workspace package`);
+    nameByDir[dir] = pkg.name;
+    depsByName[pkg.name] = [...expected];
+    const declared = Object.keys({ ...pkg.dependencies, ...pkg.devDependencies, ...pkg.peerDependencies })
+      .filter(name => name.startsWith('@morrow/')).sort();
+    assert.deepEqual(declared, [...expected].sort(), `${dir} package.json @morrow/* dependencies differ from layered DAG`);
+  }
+  const knownNames = new Set(Object.keys(depsByName));
+  for (const deps of Object.values(depsByName)) {
+    for (const dep of deps) assert.ok(knownNames.has(dep), `unknown internal dependency ${dep}`);
+  }
+
+  // Source-level imports must never reference undeclared or out-of-layer @morrow/* packages.
+  const importRe = /(?:\bfrom\s*|\bimport\s*\(|\brequire\s*\(|\bimport\s+)['"](@morrow\/[a-z0-9-]+)(?:\/[^'"]*)?['"]/g;
+  for (const dir of Object.keys(expectedByDir)) {
+    const selfName = nameByDir[dir];
+    const allowed = new Set(depsByName[selfName]);
+    const stack = [resolve(root, dir, 'src')];
+    while (stack.length) {
+      const current = stack.pop();
+      if (!existsSync(current)) continue;
+      for (const entry of readdirSync(current, { withFileTypes: true })) {
+        const full = resolve(current, entry.name);
+        if (entry.isDirectory()) { stack.push(full); continue; }
+        if (!/\.(?:ts|tsx|mjs)$/.test(entry.name)) continue;
+        const text = readFileSync(full, 'utf8');
+        for (const match of text.matchAll(importRe)) {
+          assert.ok(knownNames.has(match[1]), `${dir} src imports unknown internal package ${match[1]}`);
+          assert.ok(allowed.has(match[1]), `${selfName} (${dir}) src imports ${match[1]} which is outside its allowed DAG dependencies`);
+        }
+      }
+    }
+  }
+
+  // DFS cycle check across all workspace edges (guarantees unidirectionality / no back-edges via cycles).
+  const visiting = new Set();
+  const done = new Set();
+  function visit(name) {
+    if (visiting.has(name)) throw new Error(`circular @morrow/* dependency involving ${name}`);
+    if (done.has(name)) return;
+    visiting.add(name);
+    for (const dep of depsByName[name] ?? []) visit(dep);
+    visiting.delete(name);
+    done.add(name);
+  }
+  for (const name of Object.keys(depsByName)) visit(name);
 });

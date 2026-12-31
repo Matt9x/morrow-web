@@ -34,10 +34,22 @@ async function openSample(page: Page) {
 }
 
 async function enterOnTrip(page: Page) {
-  const enter = page.getByRole('button', { name: '进入随行视图' });
-  await expect(enter).toBeVisible();
-  await enter.click();
-  await expect(page.locator('section.today-view')).toBeVisible();
+  const view = page.locator('section.today-view');
+  if (await view.isVisible().catch(() => false)) return;
+  if ((page.viewportSize()?.width ?? 1440) <= 760) {
+    // Mobile: exercise bottom MobileNav "随行" tab (not the desktop TopBar entry).
+    const nav = page.getByRole('navigation', { name: '手机视图' });
+    const onTripTab = nav.getByRole('button', { name: '随行', exact: true });
+    await expect(onTripTab).toBeVisible();
+    await onTripTab.click();
+    await expect(onTripTab).toHaveAttribute('aria-pressed', 'true');
+    await expect(nav.getByRole('button', { name: '行程', exact: true })).toHaveAttribute('aria-pressed', 'false');
+  } else {
+    const enter = page.getByRole('button', { name: '进入随行视图' });
+    await expect(enter).toBeVisible();
+    await enter.click();
+  }
+  await expect(view).toBeVisible();
 }
 
 async function readIdb(page: Page, visitId?: string) {
@@ -170,6 +182,18 @@ test('on-trip switch, preview clock, booked stop check-in/uncheck restores booki
   await page.getByRole('button', { name: '撤销上一项修改' }).click();
   await expect.poll(async () => (await readIdb(page, seeded.visitId)).protection).toEqual({ locked: true, reason: 'completed' });
   await expect(rowAfterReload.locator(`button[aria-label="取消打卡 ${title}"]`).first()).toHaveAttribute('aria-pressed', 'true');
+
+  // Mobile bottom MobileNav round-trip: 行程 exits TodayView and restores itinerary pane; 随行 re-enters via bottom nav.
+  if (testInfo.project.name === 'Mobile viewport') {
+    const nav = page.getByRole('navigation', { name: '手机视图' });
+    const itineraryTab = nav.getByRole('button', { name: '行程', exact: true });
+    await itineraryTab.click();
+    await expect(itineraryTab).toHaveAttribute('aria-pressed', 'true');
+    await expect(nav.getByRole('button', { name: '随行', exact: true })).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.locator('.trip-workspace')).toBeVisible();
+    await expect(page.locator('section.today-view')).toHaveCount(0);
+    await enterOnTrip(page); // re-enters through bottom MobileNav 随行
+  }
 
   await expectNoHorizontalOverflow(page);
 });
