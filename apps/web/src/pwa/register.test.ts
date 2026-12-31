@@ -161,4 +161,53 @@ describe('createPwaController gentle update lifecycle', () => {
     c.stop();
     expect(s.container.listenerCount()).toBe(0);
   });
+
+  it('does not treat reg.waiting during a first install (no controller and no active worker) as an update', async () => {
+    const waiting = makeWorker('installed');
+    const s = setup({ withController: false, waiting });
+    await s.controller.start();
+    expect(s.onUpdateAvailable).not.toHaveBeenCalled();
+    s.controller.stop();
+  });
+
+  it('reloads immediately without SKIP_WAITING or 2.5s stall when another tab already activated the update', async () => {
+    vi.useFakeTimers();
+    const sharedWorker = makeWorker('installed');
+    const s = setup({ withController: true, waiting: sharedWorker });
+    await s.controller.start();
+    expect(s.onUpdateAvailable).toHaveBeenCalledWith(true);
+
+    // Simulate tab A clicking refresh: the worker activates (state -> 'activated') and reg.waiting clears in tab B.
+    sharedWorker.setState('activated');
+    s.reg.waiting = null;
+
+    s.controller.applyUpdate();
+    expect(sharedWorker.postSpy).not.toHaveBeenCalledWith({ type: 'SKIP_WAITING' });
+    expect(s.reload).toHaveBeenCalledTimes(1); // immediate reload, NOT after 2.5s timer
+    vi.advanceTimersByTime(10_000);
+    expect(s.reload).toHaveBeenCalledTimes(1);
+  });
+
+  it('detaches worker statechange listeners once a worker reaches installed/redundant terminal states', async () => {
+    const s = setup({ withController: true });
+    await s.controller.start();
+    const w1 = makeWorker('installing');
+    s.reg.installing = w1;
+    s.reg.emit('updatefound');
+    expect(w1.listenerCount()).toBe(1);
+
+    s.reg.waiting = w1;
+    w1.setState('installed');
+    expect(w1.listenerCount()).toBe(0); // cleaned up immediately after install completes
+    expect(s.onUpdateAvailable).toHaveBeenCalledWith(true);
+
+    const failed = makeWorker('installing');
+    s.reg.installing = failed;
+    s.reg.emit('updatefound');
+    expect(failed.listenerCount()).toBe(1);
+    failed.setState('redundant');
+    expect(failed.listenerCount()).toBe(0);
+    expect(s.onUpdateAvailable).toHaveBeenCalledTimes(1); // failed/redundant install never prompts
+    s.controller.stop();
+  });
 });

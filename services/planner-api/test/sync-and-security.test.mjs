@@ -215,8 +215,16 @@ test('production static hosting streams files with ETag/Cache-Control and suppor
   writeFileSync(join(dir, 'assets', 'app.js'), 'console.log(1);');
   writeFileSync(join(dir, 'assets', 'model.glb'), Buffer.alloc(1024 * 1024, 7));
   writeFileSync(join(dir, 'manifest.webmanifest'), JSON.stringify({ name: '向野', start_url: './', scope: './', display: 'standalone' }));
+  writeFileSync(join(dir, 'pwa-manifest.json'), JSON.stringify({ base: '/', precache: ['index.html'] }));
   writeFileSync(join(dir, 'sw.js'), 'self.addEventListener("install", () => {});');
   const app = await createApp({ logger: false, production: true, staticRoot: dir });
+  const pwaManifestRes = await app.inject({ method: 'GET', url: '/pwa-manifest.json?fresh=1', headers: { host: 'localhost:4174' } });
+  assert.equal(pwaManifestRes.statusCode, 200);
+  assert.match(pwaManifestRes.headers['content-type'], /application\/json/);
+  assert.equal(pwaManifestRes.headers['cache-control'], 'no-cache');
+  const encodedPwaManifestRes = await app.inject({ method: 'GET', url: '/pwa-manifest%2Ejson', headers: { host: 'localhost:4174' } });
+  assert.equal(encodedPwaManifestRes.statusCode, 200);
+  assert.equal(encodedPwaManifestRes.headers['cache-control'], 'no-cache');
   const manifestRes = await app.inject({ method: 'GET', url: '/manifest.webmanifest', headers: { host: 'localhost:4174' } });
   assert.equal(manifestRes.statusCode, 200);
   assert.match(manifestRes.headers['content-type'], /application\/manifest\+json/);
@@ -235,6 +243,10 @@ test('production static hosting streams files with ETag/Cache-Control and suppor
   assert.equal(second.body.length, 0);
   const html = await app.inject({ method: 'GET', url: '/', headers: { host: 'localhost:4174' } });
   assert.equal(html.headers['cache-control'], 'no-cache');
+  const htmlWithQuery = await app.inject({ method: 'GET', url: '/?view=rail', headers: { host: 'localhost:4174' } });
+  assert.equal(htmlWithQuery.statusCode, 200);
+  assert.match(htmlWithQuery.headers['content-type'], /text\/html/);
+  assert.match(htmlWithQuery.body, /morrow/);
   const glb = await app.inject({ method: 'GET', url: '/assets/model.glb', headers: { host: 'localhost:4174' } });
   assert.equal(glb.statusCode, 200);
   assert.equal(glb.rawPayload.length, 1024 * 1024);

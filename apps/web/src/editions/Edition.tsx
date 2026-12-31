@@ -4,6 +4,7 @@ import { isLocked, tripClock, type TripDocument, type PlanProposal } from '@morr
 import { cities, cityIds, islandCity, type City } from '../island3d/cities';
 import type { ReviewTarget } from '../conversation/diff';
 import { tactileSound } from '../ui/tactile-sound';
+import { ChunkErrorBoundary } from '../components/ChunkErrorBoundary';
 
 const LakeWorld = lazy(() => import('../island3d/LakeWorld'));
 export const editions = ['rail','film','island','classic'] as const;
@@ -118,7 +119,9 @@ export function EditionCover({ view, sample, children, city, setCity }: {
 }) {
   if (view === 'classic') return children;
   if (view === 'island') return <div className="edition-cover lake-cover" data-city={city}>
-    <Suspense fallback={<span className="cover-image" />}><LakeWorld key={city} city={city} fallback={<span className="cover-image" />} /></Suspense>
+    <ChunkErrorBoundary resetKey={city} fallback={<span className="cover-image" />}>
+      <Suspense fallback={<span className="cover-image" />}><LakeWorld key={city} city={city} fallback={<span className="cover-image" />} /></Suspense>
+    </ChunkErrorBoundary>
     <div className="city-picker" role="group" aria-label="预览浮岛">
       {cityIds.map(id=><button type="button" key={id} aria-pressed={city===id}
         onClick={()=>setCity(id)}>{cities[id].city}</button>)}
@@ -226,11 +229,13 @@ export function EditionStage(props: StageProps) {
       })}
     </div>;
   return <section className={'island-stage' + (live ? ' is-live' : '')} aria-label="行程浮岛">
-    {live ? <Suspense fallback={illustration}>
-      <LakeWorld key={live} city={live} doc={doc} sound={props.sound} dayIndex={dayIndex} selected={selected} proposal={props.proposal}
-        review={props.review} onClearReview={props.onClearReview}
-        batch={page} onFocusPage={setBatch} onSelect={setSelected} onAdd={onAdd} onLandmark={props.onLandmark} fallback={illustration}/>
-    </Suspense> : illustration}
+    {live ? <ChunkErrorBoundary resetKey={live} fallback={illustration}>
+      <Suspense fallback={illustration}>
+        <LakeWorld key={live} city={live} doc={doc} sound={props.sound} dayIndex={dayIndex} selected={selected} proposal={props.proposal}
+          review={props.review} onClearReview={props.onClearReview}
+          batch={page} onFocusPage={setBatch} onSelect={setSelected} onAdd={onAdd} onLandmark={props.onLandmark} fallback={illustration}/>
+      </Suspense>
+    </ChunkErrorBoundary> : illustration}
     {(ids.length > spots.length || page > 0) && <button type="button" className="more-pins" onClick={() => setBatch((page + 1) % Math.ceil(ids.length / spots.length))}>换一组 <ArrowRight /></button>}
     {visit && <button className="island-caption" data-cursor="ticket" data-cursor-label="编辑地点" onClick={() => onEdit(visit.id)}>
       <span>{formatTime(visit.timing?.arrival)}</span><b>{visit.title}</b><Pencil />

@@ -411,6 +411,9 @@ test('PWA manifest and Service Worker scope under /morrow-web/ support offline r
     await page.reload();
     await expect(page.getByRole('heading', { level: 1 })).toHaveText('杭州行程');
     await expect(page.getByText('离线模式 · 修改已保存在本机', { exact: true })).toBeVisible();
+    // Subpath-precached TodayView also opens directly offline without prior online warm-up.
+    await page.getByRole('button', { name: '进入随行视图' }).click();
+    await expect(page.locator('#today-view-title')).toContainText('随行视图');
   } finally {
     await context.setOffline(false);
   }

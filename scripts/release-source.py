@@ -106,7 +106,7 @@ def read_public(name):
     if name == ".npmrc":
         return b"registry=https://registry.npmjs.org/\nstore-dir=.pnpm-store\nmanage-package-manager-versions=false\n"
     if name == ".gitattributes":
-        return b"* text=auto eol=lf\n*.mp4 binary\n*.blend binary\n*.glb binary\n*.webp binary\n*.woff2 binary\n"
+        return b"* text=auto eol=lf\n*.mp4 binary\n*.blend binary\n*.glb binary\n*.webp binary\n*.woff2 binary\n*.png binary\n"
     if name == ".gitignore":
         return b"node_modules/\n.pnpm-store/\n.cache/\n.data/\ndist/\ndist-demo/\noutputs/\ntest-results/\nplaywright-report/\neval-results/\n.env\n.env.*\n!.env.example\n*.log\n*.tsbuildinfo\n__pycache__/\n"
     # Internal working-tree README discusses historical modules; the public entry is maintained separately.

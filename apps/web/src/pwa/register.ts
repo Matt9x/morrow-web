@@ -100,15 +100,23 @@ export function createPwaController(options: PwaControllerOptions): PwaControlle
   const watchInstalling = (worker: SwWorkerLike | null) => {
     if (!worker || !registration) return;
     const hadActiveWorker = Boolean(options.container.controller || registration.active);
+    const cleanupListener = () => {
+      worker.removeEventListener('statechange', onStateChange);
+      const idx = cleanups.indexOf(cleanupListener);
+      if (idx !== -1) cleanups.splice(idx, 1);
+    };
     const onStateChange = () => {
-      if (stopped) return;
-      if (worker.state === 'installed' && hadActiveWorker) {
+      if (worker.state === 'installed') {
+        cleanupListener(); // detach once installed (terminal pre-activation state); avoid leaking listeners
+        if (stopped || !hadActiveWorker) return;
         waitingWorker = registration?.waiting || worker;
         options.onUpdateAvailable(true);
+        return;
       }
+      if (worker.state === 'redundant' || worker.state === 'activated') cleanupListener();
     };
     worker.addEventListener('statechange', onStateChange);
-    cleanups.push(() => worker.removeEventListener('statechange', onStateChange));
+    cleanups.push(cleanupListener);
   };
 
   const onUpdateFound = () => watchInstalling(registration?.installing ?? null);
@@ -131,7 +139,7 @@ export function createPwaController(options: PwaControllerOptions): PwaControlle
       reg.addEventListener('updatefound', onUpdateFound);
       cleanups.push(() => reg.removeEventListener('updatefound', onUpdateFound));
 
-      if (reg.waiting) {
+      if (reg.waiting && (options.container.controller || reg.active)) {
         waitingWorker = reg.waiting;
         options.onUpdateAvailable(true);
       } else if (reg.installing) {
@@ -144,16 +152,22 @@ export function createPwaController(options: PwaControllerOptions): PwaControlle
     applyUpdate() {
       if (reloadDone) return;
       const reg = registration;
-      const target = reg?.waiting || waitingWorker;
-      updateRequested = true;
+      // Another tab may have already activated this worker (state -> 'activated' and reg.waiting cleared):
+      // never post SKIP_WAITING to an activated worker or wait on the 2.5s fallback timer in that case.
+      const target = reg?.waiting || (waitingWorker && waitingWorker.state === 'installed' ? waitingWorker : null);
       if (!target) {
-        // No waiting worker left (e.g. already activated): a direct user-requested refresh is safe.
+        updateRequested = true;
         doReloadOnce();
         return;
       }
-      try { target.postMessage({ type: 'SKIP_WAITING' }); } catch { /* fall back via timer/reload below */ }
-      clearReloadTimer();
-      reloadTimer = setTimeout(doReloadOnce, fallbackReloadMs);
+      updateRequested = true;
+      try {
+        target.postMessage({ type: 'SKIP_WAITING' });
+        clearReloadTimer();
+        reloadTimer = setTimeout(doReloadOnce, fallbackReloadMs);
+      } catch {
+        doReloadOnce();
+      }
     },
 
     checkForUpdate(force = false) {

@@ -36,6 +36,8 @@ apps/web/src/booking/BookingDialog.tsx
 apps/web/src/booking/booking.css
 apps/web/src/booking/links.test.ts
 apps/web/src/booking/links.ts
+apps/web/src/components/ChunkErrorBoundary.test.tsx
+apps/web/src/components/ChunkErrorBoundary.tsx
 apps/web/src/components/brand-mark.tsx
 apps/web/src/components/native-dialog.tsx
 apps/web/src/components/paper-art.tsx
