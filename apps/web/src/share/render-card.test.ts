@@ -3,7 +3,7 @@ import { applyChanges, createSampleTrip, type PlanChange, type TripDocument } fr
 import { buildShareModel } from './share-model';
 import {
   canvasToPngBlob, drawShareCardContent, ellipsizeText, getShareCardDimensions, renderShareCard,
-  shareOrDownloadPng, wrapTextLines, SHARE_CARD_SCALE, SHARE_CARD_WIDTH,
+  shareOrDownloadPng, wrapTextLines, SHARE_CARD_MAX_PIXEL_AREA, SHARE_CARD_SCALE, SHARE_CARD_WIDTH,
 } from './render-card';
 
 type MockContext = CanvasRenderingContext2D & {
@@ -184,5 +184,50 @@ describe('render-card: offline 2x Canvas 2D rendering', () => {
       navigatorRef: { canShare: () => true, share: () => Promise.reject(abortErr) },
     })).toBe('cancelled');
     expect(download5).not.toHaveBeenCalled();
+  });
+
+  it('keeps 3-day trips at exact 2x and proportionally clamps extra-long trips under SHARE_CARD_MAX_PIXEL_AREA', async () => {
+    const regular = buildShareModel(richDoc(), { scope: 'trip', now: '2031-06-01T00:00:00Z' });
+    const regularDims = getShareCardDimensions(regular);
+    expect(regularDims.pixelWidth).toBe(2160);
+    expect(regularDims.scale).toBe(2);
+
+    const longDoc = createSampleTrip('杭州', 7, '2031-06-01T00:00:00Z');
+    const sourcePlace = longDoc.placeDetails[longDoc.core.visits[0]!.placeId]!;
+    for (const day of longDoc.core.days) {
+      while (day.visitIds.length < 6) {
+        const id = `extra-${day.id}-${day.visitIds.length}`;
+        longDoc.core.visits.push({ id, tripId: longDoc.core.trip.id, version: 1, creatorId: longDoc.core.trip.creatorId, dayId: day.id, placeId: sourcePlace.id, title: '补充景点', timing: null, minimumStayMinutes: null });
+        longDoc.visitDetails[id] = { mustVisit: false, costMinor: null, openingWindow: null, internalWalkMeters: null };
+        day.visitIds.push(id);
+      }
+    }
+    const longModel = buildShareModel(longDoc, { scope: 'trip', style: 'island', now: '2031-06-01T00:00:00Z' });
+    const longDims = getShareCardDimensions(longModel);
+    expect(longDims.width * longDims.height * 4).toBeGreaterThan(SHARE_CARD_MAX_PIXEL_AREA);
+    expect(longDims.pixelWidth * longDims.pixelHeight).toBeLessThanOrEqual(SHARE_CARD_MAX_PIXEL_AREA);
+    expect(longDims.scale).toBeLessThan(2);
+    expect(longDims.width * longDims.scale).toBeLessThanOrEqual(longDims.pixelWidth);
+    expect(longDims.height * longDims.scale).toBeLessThanOrEqual(longDims.pixelHeight);
+    expect(Math.abs((longDims.pixelWidth / longDims.pixelHeight) - (longDims.width / longDims.height))).toBeLessThan(0.01);
+
+    const mock = createMockCanvas();
+    await renderShareCard(longModel, mock.canvas);
+    expect(mock.canvas.width).toBe(longDims.pixelWidth);
+    expect(mock.canvas.height).toBe(longDims.pixelHeight);
+    expect(mock.transforms).toContainEqual([longDims.scale, 0, 0, longDims.scale, 0, 0]);
+  });
+
+  it('aborts cleanly before mutating target canvas when signal is already aborted', async () => {
+    const model = buildShareModel(richDoc(), { scope: 'day', style: 'rail', now: '2031-06-01T00:00:00Z' });
+    const mock = createMockCanvas();
+    mock.canvas.width = 123;
+    mock.canvas.height = 456;
+    const controller = new AbortController();
+    controller.abort();
+    await expect(renderShareCard(model, { canvas: mock.canvas, signal: controller.signal })).rejects.toMatchObject({ name: 'AbortError' });
+    expect(mock.canvas.width).toBe(123);
+    expect(mock.canvas.height).toBe(456);
+    expect(mock.transforms).toHaveLength(0);
   });
 });

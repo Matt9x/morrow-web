@@ -1,9 +1,10 @@
 import type { TripDocument } from '@morrow/web-core';
 import { buildShareModel, type ShareModel, type ShareScope, type ShareStyle } from './share-model';
 
-/** Fixed logical width and exact 2x output scale. */
+/** Fixed logical width, preferred 2x output scale, and safe pixel-area ceiling (< iOS Safari 16.7 MP limit). */
 export const SHARE_CARD_WIDTH = 1080;
 export const SHARE_CARD_SCALE = 2;
+export const SHARE_CARD_MAX_PIXEL_AREA = 16_000_000;
 
 export const SHARE_FONTS = {
   serif: '"Noto Serif SC", serif',
@@ -70,12 +71,20 @@ export function computeShareCardHeight(model: ShareModel): number {
 
 export type ShareCardDimensions = { width: number; height: number; pixelWidth: number; pixelHeight: number; scale: number };
 export function getShareCardDimensions(model: ShareModel): ShareCardDimensions {
+  const width = SHARE_CARD_WIDTH;
   const height = computeShareCardHeight(model);
-  return {
-    width: SHARE_CARD_WIDTH, height,
-    pixelWidth: SHARE_CARD_WIDTH * SHARE_CARD_SCALE, pixelHeight: height * SHARE_CARD_SCALE,
-    scale: SHARE_CARD_SCALE,
-  };
+  if (width * height * SHARE_CARD_SCALE * SHARE_CARD_SCALE <= SHARE_CARD_MAX_PIXEL_AREA) {
+    return {
+      width, height,
+      pixelWidth: width * SHARE_CARD_SCALE, pixelHeight: height * SHARE_CARD_SCALE,
+      scale: SHARE_CARD_SCALE,
+    };
+  }
+  const rawScale = Math.min(SHARE_CARD_SCALE, Math.sqrt(SHARE_CARD_MAX_PIXEL_AREA / (width * height)));
+  const pixelWidth = Math.max(1, Math.floor(width * rawScale));
+  const pixelHeight = Math.max(1, Math.floor(height * rawScale));
+  const scale = Math.min(pixelWidth / width, pixelHeight / height);
+  return { width, height, pixelWidth, pixelHeight, scale };
 }
 
 /** Waits for bundled @fontsource / local woff2 faces so canvas never falls back mid-draw. Zero network URLs. */
@@ -641,16 +650,24 @@ export type RenderShareCardOptions = {
   dayIndex?: number;
   now?: Date | number | string;
   canvas?: HTMLCanvasElement;
+  signal?: AbortSignal;
 };
+
+function createAbortError(): Error {
+  if (typeof DOMException !== 'undefined') return new DOMException('Render aborted', 'AbortError');
+  const err = new Error('Render aborted');
+  err.name = 'AbortError';
+  return err;
+}
 
 function isTripDocument(value: ShareModel | TripDocument): value is TripDocument {
   return 'core' in value && 'visitDetails' in value;
 }
 
 /**
- * Pure offline 2x Canvas 2D renderer. Accepts either a `TripDocument` (builds the sanitized model
- * with `style`/`scope`/`dayId`) or an already built `ShareModel`. Returns the populated canvas
- * whose backing store is `width × 2` by `height × 2`.
+ * Pure offline Canvas 2D renderer (2x when within the safe pixel-area ceiling, proportionally clamped
+ * for extra-long trips). Accepts either a `TripDocument` (builds the sanitized model with
+ * `style`/`scope`/`dayId`) or an already built `ShareModel`.
  */
 export async function renderShareCard(
   source: ShareModel | TripDocument,
@@ -659,11 +676,14 @@ export async function renderShareCard(
   const opts: RenderShareCardOptions = typeof (options as HTMLCanvasElement)?.getContext === 'function'
     ? { canvas: options as HTMLCanvasElement } : (options as RenderShareCardOptions);
 
+  if (opts.signal?.aborted) throw createAbortError();
+
   const model: ShareModel = isTripDocument(source)
     ? buildShareModel(source, { style: opts.style, scope: opts.scope, dayId: opts.dayId, dayIndex: opts.dayIndex, now: opts.now })
     : opts.style && opts.style !== source.style ? { ...source, style: opts.style } : source;
 
   await ensureShareFonts();
+  if (opts.signal?.aborted) throw createAbortError();
 
   const target = opts.canvas ?? document.createElement('canvas');
   const dims = getShareCardDimensions(model);

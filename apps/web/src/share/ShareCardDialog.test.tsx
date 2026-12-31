@@ -62,5 +62,50 @@ describe('ShareCardDialog', () => {
     });
     expect(r2).toBe('shared');
     expect(share).toHaveBeenCalledTimes(1);
+    expect(fakeCanvas.width).toBe(0);
+    expect(fakeCanvas.height).toBe(0);
+  });
+
+  it('reuses a ready preview canvas without re-rendering and falls back cleanly for invalid dayId / unsafe city names', async () => {
+    const model = buildShareModel(doc, { scope: 'day', style: 'rail', dayId: doc.core.days[0]!.id, now: '2031-06-01T00:00:00Z' });
+    const readyCanvas = { width: 2160, height: 1800 } as HTMLCanvasElement;
+    const blob = new Blob(['png'], { type: 'image/png' });
+    const render = vi.fn();
+    const toBlob = vi.fn().mockResolvedValue(blob);
+    const download = vi.fn();
+
+    await exportShareCardPng(model, 'download', { canvas: readyCanvas, render, toBlob, download });
+    expect(render).not.toHaveBeenCalled();
+    expect(toBlob).toHaveBeenCalledWith(readyCanvas);
+    expect(readyCanvas.width).toBe(2160);
+    expect(readyCanvas.height).toBe(1800);
+
+    const unsafeModel = { ...model, city: ' 杭州/西湖:*?"<>| ' };
+    expect(shareCardFilename(unsafeModel)).toBe(`杭州-西湖-${model.days[0]!.date}-票根.png`);
+
+    const fallbackHtml = renderToStaticMarkup(
+      <ShareCardDialog doc={doc} initialDayId="missing-day-id" initialStyle="rail" initialScope="day" onClose={() => undefined} />,
+    );
+    expect(fallbackHtml).toContain(`value="${doc.core.days[0]!.id}" selected=""`);
+    expect(fallbackHtml).toContain('2160 px 宽 PNG');
+  });
+
+  it('shows clamped pixel width and adaptive label for extra-long trips', () => {
+    const longDoc = createSampleTrip('杭州', 7, '2031-06-01T00:00:00Z');
+    const sourcePlace = longDoc.placeDetails[longDoc.core.visits[0]!.placeId]!;
+    for (const day of longDoc.core.days) {
+      while (day.visitIds.length < 6) {
+        const id = `extra-${day.id}-${day.visitIds.length}`;
+        longDoc.core.visits.push({ id, tripId: longDoc.core.trip.id, version: 1, creatorId: longDoc.core.trip.creatorId, dayId: day.id, placeId: sourcePlace.id, title: '补充景点', timing: null, minimumStayMinutes: null });
+        longDoc.visitDetails[id] = { mustVisit: false, costMinor: null, openingWindow: null, internalWalkMeters: null };
+        day.visitIds.push(id);
+      }
+    }
+    const html = renderToStaticMarkup(
+      <ShareCardDialog doc={longDoc} initialScope="trip" initialStyle="island" onClose={() => undefined} />,
+    );
+    expect(html).toContain('长图自适应缩放');
+    expect(html).toContain('高清自适应 PNG');
+    expect(html).not.toContain('2160 px 宽 PNG');
   });
 });
