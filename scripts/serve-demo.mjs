@@ -9,6 +9,7 @@ await stat(resolve(root, 'index.html')).catch(() => { throw new Error('先运行
 const types = {
   '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.svg': 'image/svg+xml', '.webp': 'image/webp', '.png': 'image/png', '.ico': 'image/x-icon', '.txt': 'text/plain; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8', '.json': 'application/json; charset=utf-8',
   '.glb': 'model/gltf-binary', '.woff2': 'font/woff2', '.woff': 'font/woff',
 };
 const server = createServer(async (request, response) => {
@@ -21,7 +22,7 @@ const server = createServer(async (request, response) => {
     const mime = types[extname(file)];
     if (!file.startsWith(root + sep) || !mime) { response.writeHead(404).end(); return; }
     const body = await readFile(file);
-    response.writeHead(200, { 'content-type': mime, 'content-length': body.length, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff' });
+    response.writeHead(200, { 'content-type': mime, 'content-length': body.length, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff', 'service-worker-allowed': prefix });
     response.end(request.method === 'HEAD' ? undefined : body);
   } catch { response.writeHead(404).end(); }
 });

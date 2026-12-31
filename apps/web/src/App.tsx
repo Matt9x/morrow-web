@@ -37,6 +37,7 @@ import { ItineraryPane } from './workbench/ItineraryPane';
 import { TopBar } from './workbench/TopBar';
 import { MobileNav } from './workbench/MobileNav';
 import { WeatherBannerContainer } from './on-trip/WeatherBanner';
+import { PwaStatus } from './pwa/PwaStatus';
 import { DayNav, MapRoutePane, TripIntro, WorkspaceFooter } from './workbench/WorkbenchSections';
 import { staticDemo, type Pane, type ReviewFocus } from './workbench/shared';
 import type { Occasion } from './family-repair/assess';
@@ -304,5 +305,6 @@ export default function App() {
     {error && <Alert variant="destructive" className="toast-message"><span>{error}
       {offerGateway && <Button size="sm" variant="outline" onClick={() => switchConnections(connections, true)}>改用本机网关</Button>}</span><Button variant="ghost" size="icon-sm" aria-label="关闭错误提示" onClick={() => { setError(''); setOfferGateway(false); }}><X /></Button></Alert>}
     {importError && <Alert variant="destructive" className="toast-message"><span>{importError}</span><Button variant="ghost" size="icon-sm" aria-label="关闭导入错误" onClick={() => setImportError('')}><X /></Button></Alert>}
+    <PwaStatus />
   </div>;
 }

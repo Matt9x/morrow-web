@@ -42,6 +42,11 @@ BINARY_ASSETS = {
     "scripts/island/hangzhou.blend",
     "scripts/island/shanghai.blend",
     "scripts/island/suzhou.blend",
+    "apps/web/public/icons/apple-touch-icon.png",
+    "apps/web/public/icons/icon-192.png",
+    "apps/web/public/icons/icon-512.png",
+    "apps/web/public/icons/icon-maskable-192.png",
+    "apps/web/public/icons/icon-maskable-512.png",
 }
 PRIVATE_MARKERS = (
     rb"-----BEGIN (?:OPENSSH |RSA |EC )?PRIVATE KEY-----",
@@ -120,6 +125,8 @@ def read_public(name):
         data = data.decode("utf-8-sig").replace("\r\n", "\n").encode("utf-8")
     elif name.endswith(".mp4") and data[4:8] != b"ftyp":
         raise ValueError(f"Expected an MP4 video: {name}")
+    elif name.endswith(".png") and not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError(f"Expected a PNG image: {name}")
     if any(re.search(pattern, data) for pattern in PRIVATE_MARKERS):
         raise ValueError(f"Review a possible private value in allowlisted file: {name}")
     return data
