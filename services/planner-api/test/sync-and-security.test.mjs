@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import http from 'node:http';
 import { evaluateCommand } from '@morrow/domain';
 import { AmapError } from '@morrow/amap';
 import { applyChanges, createSampleTrip, createTripDocument, restoreDocument } from '@morrow/web-core';
@@ -237,11 +238,37 @@ test('production static hosting streams files with ETag/Cache-Control and suppor
   assert.equal(swRes.statusCode, 200);
   assert.match(swRes.headers['content-type'], /javascript/);
   assert.match(swRes.headers['cache-control'], /no-cache/);
-  // PWA metadata cache headers follow the normalized request path (dot segments, duplicate slashes, encoded chars).
-  for (const url of [`/./pwa-manifest.json`, `/assets/../pwa-manifest.json`, `/%2E/pwa-manifest%2Ejson`, `/${encodeURIComponent('sw')}.js`]) {
+  // PWA metadata cache headers follow the resolved static file (dot segments, duplicate slashes, encoded chars).
+  for (const url of [
+    '/./pwa-manifest.json', '/assets/../pwa-manifest.json', '//pwa-manifest.json', '//sw.js',
+    '/%2E/pwa-manifest%2Ejson', '/%73w.js', '/sw%2Ejs',
+  ]) {
     const normalized = await app.inject({ method: 'GET', url, headers: { host: 'localhost:4174' } });
     assert.equal(normalized.statusCode, 200, `${url} should resolve to static metadata`);
-    assert.equal(normalized.headers['cache-control'], 'no-cache', `${url} must keep normalized PWA metadata uncached`);
+    assert.equal(normalized.headers['cache-control'], 'no-cache', `${url} must keep PWA metadata uncached`);
+  }
+  // Paths that escape the static root must stay rejected (404), never clamped back onto an in-root file.
+  // app.inject normalizes dot segments client-side, so send raw request-targets over loopback TCP instead.
+  const address = await app.listen({ port: 0, host: '127.0.0.1' });
+  const port = Number(new URL(address).port);
+  const rawGet = (path) => new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path, method: 'GET', headers: { host: 'localhost:4174' } }, res => {
+      res.resume(); res.on('end', () => resolve({ statusCode: res.statusCode }));
+    });
+    req.on('error', reject); req.end();
+  });
+  for (const path of ['/../../index.html', '/assets/../../sw.js', '/%2e%2e/%2e%2e/index.html', '/assets/..%2f..%2fsw.js', '/..\\..\\index.html']) {
+    const escaped = await rawGet(path);
+    assert.equal(escaped.statusCode, 404, `${path} must be rejected as out-of-root traversal`);
+  }
+  if (process.platform === 'win32' || process.platform === 'darwin') {
+    // Case-insensitive filesystems still hit the files; cache policy must come from the canonical relative path.
+    for (const [url, expected] of [['/SW.JS', 'no-cache'], ['/PWA-MANIFEST.JSON', 'no-cache'], ['/ASSETS/APP.JS', /immutable/]]) {
+      const cased = await app.inject({ method: 'GET', url, headers: { host: 'localhost:4174' } });
+      assert.equal(cased.statusCode, 200, `${url} should resolve on a case-insensitive filesystem`);
+      if (expected instanceof RegExp) assert.match(cased.headers['cache-control'], expected, `${url} must keep canonical cache policy`);
+      else assert.equal(cased.headers['cache-control'], expected, `${url} must keep canonical cache policy`);
+    }
   }
   const licensesRes = await app.inject({ method: 'GET', url: '/third-party-licenses.txt', headers: { host: 'localhost:4174' } });
   assert.equal(licensesRes.statusCode, 200);
