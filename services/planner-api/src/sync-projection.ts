@@ -33,32 +33,79 @@ export function canEdit(stored: StoredTrip, actorId: string = stored.actorId): b
   return member?.role === 'owner' || member?.role === 'editor';
 }
 
-/** Mirrors resolveCallerActor membership rules for read-style resource checks. */
-function canAccessTripDocument(stored: StoredTrip, session: Session): boolean {
-  const isActiveMember = stored.document.core.trip.members.some(m => m.actorId === session.actorId && m.active);
-  return isActiveMember || session.actorId === defaultSessionActorId(session.ownerScope);
+export type ResourceAccess = 'read' | 'write';
+export type TripLookupIndex = Map<string, StoredTrip>;
+
+/** Single-pass request-scoped index keyed by stored tripId, document.id and core.trip.id. */
+export function buildTripLookupIndex(trips: Iterable<StoredTrip>): TripLookupIndex {
+  const index: TripLookupIndex = new Map();
+  for (const trip of trips) {
+    index.set(trip.tripId, trip);
+    index.set(trip.document.id, trip);
+    index.set(trip.document.core.trip.id, trip);
+  }
+  return index;
 }
 
-function findResourceTrip(ownerScope: string, tripOrDocId: string | null | undefined, storage: PlannerStorage): StoredTrip | undefined {
+/** Mirrors resolveCallerActor membership rules: active member keeps its actorId; unbound default-scope session acts as creator. */
+function resolveTripActor(stored: StoredTrip, session: Session): string | null {
+  const isActiveMember = stored.document.core.trip.members.some(m => m.actorId === session.actorId && m.active);
+  if (isActiveMember) return session.actorId;
+  if (session.actorId === defaultSessionActorId(session.ownerScope)) return stored.document.core.trip.creatorId;
+  return null;
+}
+
+/** Mirrors resolveCallerActor membership rules for read-style resource checks. */
+function canAccessTripDocument(stored: StoredTrip, session: Session): boolean {
+  return resolveTripActor(stored, session) !== null;
+}
+
+/** Write access follows canEdit: only active owners/editors (or the unbound default-scope session acting as creator). */
+function canWriteTripDocument(stored: StoredTrip, session: Session): boolean {
+  const actorId = resolveTripActor(stored, session);
+  return actorId !== null && canEdit(stored, actorId);
+}
+
+function findResourceTrip(ownerScope: string, tripOrDocId: string | null | undefined, storage: PlannerStorage, tripIndex?: TripLookupIndex): StoredTrip | undefined {
   if (!tripOrDocId) return undefined;
+  if (tripIndex) return tripIndex.get(tripOrDocId);
   const direct = storage.getTrip(ownerScope, tripOrDocId);
   if (direct) return direct;
   return storage.listTrips(ownerScope).find(item => item.document.id === tripOrDocId || item.document.core.trip.id === tripOrDocId);
 }
 
-/** Trip-bound conversations are readable/writable by active trip members; otherwise fall back to recorded session actorId. */
-export function canAccessConversation(ownerScope: string, conversationId: string, session: Session, storage: PlannerStorage): boolean {
-  const trip = findResourceTrip(ownerScope, conversationId, storage);
-  if (trip) return canAccessTripDocument(trip, session);
+/**
+ * Trip-bound conversations: read allows any active member; write (PUT / plan-run persistence) requires canEdit.
+ * Non-trip conversation namespaces fall back to the session actorId that first recorded them.
+ */
+export function canAccessConversation(
+  ownerScope: string, conversationId: string, session: Session, storage: PlannerStorage,
+  access: ResourceAccess = 'read', tripIndex?: TripLookupIndex,
+): boolean {
+  const trip = findResourceTrip(ownerScope, conversationId, storage, tripIndex);
+  if (trip) return access === 'write' ? canWriteTripDocument(trip, session) : canAccessTripDocument(trip, session);
   const conversation = storage.getConversation(ownerScope, conversationId);
   if (!conversation) return true; // New conversation namespace with no prior messages; nothing to disclose or overwrite.
   if (conversation.actorId) return conversation.actorId === session.actorId;
   return session.actorId === defaultSessionActorId(session.ownerScope);
 }
 
+/** Existing stored trip access check; unknown ids pass so new local trips can still be planned. */
+export function canAccessTripResource(
+  ownerScope: string, tripOrDocId: string | null | undefined, session: Session, storage: PlannerStorage,
+  access: ResourceAccess = 'read', tripIndex?: TripLookupIndex,
+): boolean {
+  const trip = findResourceTrip(ownerScope, tripOrDocId, storage, tripIndex);
+  if (!trip) return true;
+  return access === 'write' ? canWriteTripDocument(trip, session) : canAccessTripDocument(trip, session);
+}
+
 /** Trace visibility follows the owning trip's membership when known, else the session actorId that produced it. */
-export function canAccessAgentRun(ownerScope: string, run: Pick<StoredAgentRun, 'tripId' | 'actorId'>, session: Session, storage: PlannerStorage): boolean {
-  const trip = findResourceTrip(ownerScope, run.tripId, storage);
+export function canAccessAgentRun(
+  ownerScope: string, run: Pick<StoredAgentRun, 'tripId' | 'actorId'>, session: Session, storage: PlannerStorage,
+  tripIndex?: TripLookupIndex,
+): boolean {
+  const trip = findResourceTrip(ownerScope, run.tripId, storage, tripIndex);
   if (trip) return canAccessTripDocument(trip, session);
   if (run.actorId) return run.actorId === session.actorId;
   return session.actorId === defaultSessionActorId(session.ownerScope);

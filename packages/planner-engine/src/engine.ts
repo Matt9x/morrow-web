@@ -183,7 +183,10 @@ export async function runPlanner(input: PlannerInput, options: PlannerOptions, f
         if (!place) throw new CandidateInputError('PLACE_NOT_RETRIEVED', { placeId: change.placeId });
         const day = change.kind === 'addVisit'
           ? input.document.core.days.find(d => d.id === change.dayId)
-          : (() => { const v = input.document.core.visits.find(v => v.id === change.visitId); return v ? input.document.core.days.find(d => d.id === v.dayId) : undefined; })();
+          : (() => {
+              const v = input.document.core.visits.find(v => v.id === change.visitId);
+              return v ? input.document.core.days.find(d => d.id === (movedTargetDayByVisit.get(change.visitId) ?? v.dayId)) : undefined;
+            })();
         if (!day) throw new CandidateInputError(change.kind === 'addVisit' ? 'DAY_NOT_FOUND' : 'VISIT_NOT_FOUND',
           change.kind === 'addVisit' ? { dayId: change.dayId } : { visitId: change.visitId });
         const derived = derivePlaceFacts(place);

@@ -145,6 +145,39 @@ describe('repairContext trip-wide budget aggregation', () => {
     driveDoc.dayDetails[day1!.id]!.legs[0] = leg('a1', vB.placeId, day1!.date, { mode: 'drive', walk: null, fare: 3_000 });
     for (const entry of repairContext(driveDoc, changes, [])) expect(entry.quantitative.estimatedTotalCostMinor).toBeNull();
   });
+
+  it('marks trip-wide cost unknown when any day is missing anchors, complete legs or contiguous legSlots', () => {
+    const { doc, day1 } = twoDayTrip();
+    const vA = doc.core.visits.find(v => v.dayId === doc.core.days[0]!.id)!;
+    const changes: PlanChange[] = [{ kind: 'updateVisit', visitId: vA.id, title: '首日调整' }];
+    const failures = [{ code: 'ROUTE_MISSING', severity: 'UNKNOWN' as const, message: '路线缺失', entityId: day1.id }];
+    // Baseline sanity: complete 2-day routes give a known total for both affected days.
+    expect(repairContext(doc, changes, failures)).toHaveLength(2);
+    for (const entry of repairContext(doc, changes, failures)) expect(entry.quantitative.estimatedTotalCostMinor).toBe(100_000);
+
+    const missingLegs = structuredClone(doc);
+    missingLegs.dayDetails[day1.id]!.legs = missingLegs.dayDetails[day1.id]!.legs.slice(0, 1); // needs visits.length + 1 = 2 legs
+    const missingLegResults = repairContext(missingLegs, changes, failures);
+    expect(missingLegResults).toHaveLength(2);
+    for (const entry of missingLegResults) {
+      expect(entry.quantitative.estimatedTotalCostMinor).toBeNull();
+      expect(entry.quantitative.budgetOverByMinor).toBeNull();
+    }
+
+    const missingAnchor = structuredClone(doc);
+    missingAnchor.dayDetails[day1.id]!.endAnchor = null;
+    for (const entry of repairContext(missingAnchor, changes, failures)) {
+      expect(entry.quantitative.estimatedTotalCostMinor).toBeNull();
+      expect(entry.quantitative.budgetOverByMinor).toBeNull();
+    }
+
+    const badSlots = structuredClone(doc);
+    badSlots.dayDetails[day1.id]!.legSlots = [0, 2];
+    for (const entry of repairContext(badSlots, changes, failures)) {
+      expect(entry.quantitative.estimatedTotalCostMinor).toBeNull();
+      expect(entry.quantitative.budgetOverByMinor).toBeNull();
+    }
+  });
 });
 
 describe('runPlanner same-batch moveVisit + updateVisit timing date', () => {
@@ -194,6 +227,35 @@ describe('runPlanner same-batch moveVisit + updateVisit timing date', () => {
       expect(Date.parse(update!.timing!.arrival)).toBe(Date.parse(localInstant(day1.date, '14:00', tz)!));
       expect(Date.parse(update!.timing!.depart)).toBe(Date.parse(localInstant(day1.date, '15:30', tz)!));
       expect(day1.date).not.toBe(day0.date);
+    });
+  }
+
+  for (const order of ['move-first', 'replace-first'] as const) {
+    it(`resolves replaceVisit HH:MM on the moved target date (${order})`, async () => {
+      const { doc, day0, day1 } = twoDayTrip();
+      const movableVisit = doc.core.visits.find(v => v.dayId === day0.id)!;
+      const moveChange = { kind: 'moveVisit', visitId: movableVisit.id, targetDayId: day1.id, atIndex: 0 };
+      const replaceChange = { kind: 'replaceVisit', visitId: movableVisit.id, placeId: movableVisit.placeId, title: '替换后的展馆',
+        timing: { arrival: '10:15', depart: '11:45' }, minimumStayMinutes: null };
+      const rawChanges = order === 'move-first' ? [moveChange, replaceChange] : [replaceChange, moveChange];
+      const result = await runPlanner({
+        document: doc, prompt: '把第一天的展馆移到第二天并替换时间', mode: 'adjust',
+        places: new Map(doc.core.places.map(p => [p.id, doc.placeDetails[p.id] ?? poi(p.id, p.name)])), routes: new Map(), signal: new AbortController().signal,
+        searchPlaces: async () => [],
+        estimateRoutes: async (from, to, mode, date, _signal, departureTime) => [
+          { ...leg(from.id, to.id, date, { mode: mode === 'drive' ? 'drive' : 'transit', walk: 20, fare: 200, minutes: 15 }), ...(mode === 'transit' ? { departureTime: departureTime ?? '09:00' } : {}) },
+        ],
+      }, {
+        apiKey: 'k', baseURL: 'https://model.invalid/v1', modelId: 'fixture-model', fetch: modelFetch(rawChanges), maxRetries: 0, now: () => nowMs,
+      }, factKey);
+
+      const replace = result.proposal.changes.find(c => c.kind === 'replaceVisit' && c.visitId === movableVisit.id);
+      const move = result.proposal.changes.find(c => c.kind === 'moveVisit' && c.visitId === movableVisit.id);
+      expect(move).toMatchObject({ targetDayId: day1.id });
+      expect(replace?.kind).toBe('replaceVisit');
+      if (replace?.kind !== 'replaceVisit') return;
+      expect(Date.parse(replace.timing!.arrival)).toBe(Date.parse(localInstant(day1.date, '10:15', tz)!));
+      expect(Date.parse(replace.timing!.depart)).toBe(Date.parse(localInstant(day1.date, '11:45', tz)!));
     });
   }
 });

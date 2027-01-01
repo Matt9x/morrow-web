@@ -81,7 +81,7 @@ export function suggestLocalAlternatives(doc: TripDocument, targetId: string, oc
   const target = doc.core.visits.find(v => v.id === targetId);
   if (!target) return [];
   const meta = doc.visitDetails[targetId];
-  if (occasion !== 'add' && (isLocked(meta?.protection) || meta?.mustVisit)) return [];
+  if (occasion !== 'add' && (isLocked(meta?.protection) || isHardMustVisit(doc, target))) return [];
   if (occasion === 'fatigue') return [{ id: 'local-direct', name: '略过这项活动，直接前往下一站',
     action: 'remove', place: null, arrival: '', depart: '', indoor: null, internalWalk: null,
     inbound: emptyJourney(), outbound: emptyJourney(), simulated: false }];
@@ -121,7 +121,7 @@ export function assessRepair(doc: TripDocument, request: RepairRequest, option: 
   const note = (code: string, severity: 'FAIL' | 'UNKNOWN', message: string) => findings.push({ code, severity, message, entityId: target.id });
   const notes: string[] = [];
   const oldMeta = doc.visitDetails[target.id];
-  if (option.action !== 'insert' && (isLocked(oldMeta?.protection) || oldMeta?.mustVisit || doc.request.mustVisit.includes(doc.core.places.find(item => item.id === target.placeId)?.name ?? '')))
+  if (option.action !== 'insert' && (isLocked(oldMeta?.protection) || isHardMustVisit(doc, target)))
     note('PROTECTED_VISIT', 'FAIL', '这项活动已完成、已锁定或列为必去，不能替换或移除。');
   if (request.occasion === 'add' && option.action !== 'insert' && !option.alternateExhibit) note('ADD_NOT_MET', 'FAIL', '未安排新增地点或可接受的替代展览。');
   if (request.occasion === 'rain' && option.action !== 'replace') note('INDOOR_ACTIVITY_MISSING', 'FAIL', option.action === 'remove'

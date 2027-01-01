@@ -15,7 +15,7 @@ import { runAgnesPlanner, type PlannerInput, type PlannerResult, type PlannerStr
 import type { PlannerStorage } from '../storage.ts';
 import type { MapTransports } from './map-proxy.ts';
 import type { Dependencies } from '../config.ts';
-import { canAccessAgentRun } from '../sync-projection.ts';
+import { buildTripLookupIndex, canAccessAgentRun, canAccessConversation, canAccessTripResource } from '../sync-projection.ts';
 
 type RunOutcome = 'proposal_ready' | 'needs_input' | 'conflict' | 'incomplete' | 'cancelled';
 
@@ -94,6 +94,13 @@ export function registerPlanRunRoutes(app: ReturnType<typeof Fastify>, opts: Pla
     const parsedDoc = parsedBody.success ? TripDocumentSchema.safeParse(parsedBody.data.document) : null;
     if (!parsedBody.success || !parsedDoc?.success) return errorReply(reply, 400, 'INVALID_PLAN_REQUEST', 'The planning request is invalid.');
     const { prompt, mode } = parsedBody.data;
+    const conversationId = parsedBody.data.conversationId ?? parsedDoc.data.id;
+    // Runs read a stored conversation as model history, persist turns into it, and attach traces to document.id:
+    // require write access to both before any streaming/SSE hijack so non-members or viewers cannot read or tamper.
+    if (!canAccessConversation(auth.session.ownerScope, conversationId, auth.session, storage, 'write'))
+      return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Not authorized to modify this conversation.');
+    if (!canAccessTripResource(auth.session.ownerScope, parsedDoc.data.id, auth.session, storage, 'write'))
+      return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Not authorized to run planning for this trip.');
     if (!live || !cfg.modelApiKey || !cfg.modelBaseUrl || !modelConfigured || !cfg.amapWebKey || !mapConfigured) return errorReply(reply, 503, 'MODEL_UNAVAILABLE', 'Live planning is not enabled.');
 
     if ([...runs.values()].filter((run) => run.owner === auth.id).length >= 1) return errorReply(reply, 429, 'RUN_LIMIT', 'This session already has an active planning run.');
@@ -102,7 +109,6 @@ export function registerPlanRunRoutes(app: ReturnType<typeof Fastify>, opts: Pla
     prewarmDocumentFacts(parsedDoc.data as TripDocument, auth.session.places, auth.session.routes, factKey);
     persistSession(auth.session);
 
-    const conversationId = parsedBody.data.conversationId ?? parsedDoc.data.id;
     const storedConversation = storage.getConversation(auth.session.ownerScope, conversationId);
     const effectiveHistory: ConversationMessage[] = parsedBody.data.history?.length
       ? parsedBody.data.history.slice(-16)
@@ -429,10 +435,20 @@ export function registerPlanRunRoutes(app: ReturnType<typeof Fastify>, opts: Pla
   });
   app.get('/api/agent-runs', async (req: any, reply: any) => {
     const auth = authorize(req, reply, false); if (!auth) return;
-    const runs = storage.listAgentRuns(auth.session.ownerScope, 200)
-      .filter(run => canAccessAgentRun(auth.session.ownerScope, run, auth.session, storage))
-      .slice(0, 20)
-      .map(({ runId, ownerScope, tripId, startedAt, durationMs, outcome }) => ({ runId, ownerScope, tripId, startedAt, durationMs, outcome }));
+    // Load trips once per request to avoid per-run full-table JSON.parse scans (N+1) and page through runs
+    // so runs hidden by membership checks never push the caller's older visible runs out of the 20-item result.
+    const tripIndex = buildTripLookupIndex(storage.listTrips(auth.session.ownerScope));
+    const visible: ReturnType<PlannerStorage['listAgentRuns']> = [];
+    const pageSize = 200;
+    for (let offset = 0; visible.length < 20; offset += pageSize) {
+      const page = storage.listAgentRuns(auth.session.ownerScope, pageSize, offset);
+      for (const run of page) {
+        if (canAccessAgentRun(auth.session.ownerScope, run, auth.session, storage, tripIndex)) visible.push(run);
+        if (visible.length >= 20) break;
+      }
+      if (page.length < pageSize) break;
+    }
+    const runs = visible.map(({ runId, ownerScope, tripId, startedAt, durationMs, outcome }) => ({ runId, ownerScope, tripId, startedAt, durationMs, outcome }));
     return { runs };
   });
 }

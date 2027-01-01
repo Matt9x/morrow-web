@@ -167,7 +167,7 @@ export function registerSyncRoutes(app: ReturnType<typeof Fastify>, opts: SyncRo
   app.put('/api/sync/conversations/:id', async (req: any, reply: any) => {
     const auth = authorize(req, reply); if (!auth) return;
     const conversationId = String(req.params.id);
-    if (!canAccessConversation(auth.session.ownerScope, conversationId, auth.session, storage))
+    if (!canAccessConversation(auth.session.ownerScope, conversationId, auth.session, storage, 'write'))
       return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Not authorized to modify this trip conversation.');
     const parsed = z.array(conversationMessageSchema).max(80).safeParse(req.body?.messages);
     if (!parsed.success) return errorReply(reply, 400, 'INVALID_MESSAGES', 'Invalid conversation messages.');

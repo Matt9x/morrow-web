@@ -170,8 +170,8 @@ export class PlannerStorage {
       actorId: row.actor_id === null || row.actor_id === undefined ? null : String(row.actor_id) };
   }
 
-  listAgentRuns(ownerScope: string, limit = 20): Array<Omit<StoredAgentRun, 'trace'>> {
-    const rows = this.db.prepare('SELECT run_id, owner_scope, trip_id, started_at, duration_ms, outcome, actor_id FROM agent_runs WHERE owner_scope = ? ORDER BY started_at DESC LIMIT ?').all(ownerScope, limit) as Array<Record<string, unknown>>;
+  listAgentRuns(ownerScope: string, limit = 20, offset = 0): Array<Omit<StoredAgentRun, 'trace'>> {
+    const rows = this.db.prepare('SELECT run_id, owner_scope, trip_id, started_at, duration_ms, outcome, actor_id FROM agent_runs WHERE owner_scope = ? ORDER BY started_at DESC LIMIT ? OFFSET ?').all(ownerScope, limit, offset) as Array<Record<string, unknown>>;
     return rows.map(row => ({ runId: String(row.run_id), ownerScope: String(row.owner_scope), tripId: row.trip_id === null ? null : String(row.trip_id),
       startedAt: String(row.started_at), durationMs: Number(row.duration_ms), outcome: String(row.outcome),
       actorId: row.actor_id === null || row.actor_id === undefined ? null : String(row.actor_id) }));

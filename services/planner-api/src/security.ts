@@ -48,7 +48,7 @@ export function isPrivateAddress(address: string): boolean {
     return octets[0] === 10 || (octets[0] === 172 && octets[1]! >= 16 && octets[1]! <= 31) ||
       (octets[0] === 192 && octets[1] === 168) || (octets[0] === 169 && octets[1] === 254);
   }
-  return isIP(clean) === 6 && (clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd'));
+  return isIP(clean) === 6 && (clean.startsWith('fe80:') || /^f[cd][0-9a-f]{2}:/.test(clean));
 }
 export const defaultSessionActorId = (ownerScope: string) => `actor_${digest(ownerScope).slice(0, 20)}`;
 export const ACTOR_ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
@@ -64,7 +64,7 @@ export function isPrivateLanHost(host: string) {
     const octets = hostname.split('.').map(Number);
     return octets[0] === 10 || octets[0] === 127 || (octets[0] === 172 && octets[1]! >= 16 && octets[1]! <= 31) || (octets[0] === 192 && octets[1] === 168) || (octets[0] === 169 && octets[1] === 254);
   }
-  return isIP(hostname) === 6 && (hostname === '::1' || hostname.startsWith('fe80:') || hostname.startsWith('fc') || hostname.startsWith('fd'));
+  return isIP(hostname) === 6 && (hostname === '::1' || hostname.startsWith('fe80:') || /^f[cd][0-9a-f]{2}:/.test(hostname));
 }
 export function defaultHostAllowed(host: string, cfg: ApiConfig) {
   if (cfg.allowedHosts?.length) return cfg.allowedHosts.some((item) => item.toLowerCase() === host.toLowerCase());

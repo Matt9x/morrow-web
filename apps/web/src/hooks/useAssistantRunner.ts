@@ -301,7 +301,7 @@ export function useAssistantRunner(opts: AssistantOptions) {
       setProposal(null); setAlternatives([]); setTempUnlocks([]);
       scheduleSyncPushRef.current(saved);
       if (view !== 'classic') tactileSound.perform(view, 'confirm', dayIndex);
-      updateTurn({ status: '已应用' });
+      updateTurn({ status: '已应用' }, doc.id);
       const checked = validatePlan(saved); setFeedback(checked.status === 'FEASIBLE' ? '建议已应用' : '已应用，留有待核');
     } catch (e) { setError(errText(e)); }
   };

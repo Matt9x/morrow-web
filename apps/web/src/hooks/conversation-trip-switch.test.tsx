@@ -251,7 +251,7 @@ describe('P0 cross-trip conversation isolation during fast Trip A -> Trip B swit
     }
   }
 
-  function mountPair(tripA: TripDocument, tripB: TripDocument) {
+  function mountPair(tripA: TripDocument, tripB: TripDocument, overrides: { store?: unknown; proposal?: unknown } = {}) {
     let activeDoc: TripDocument | null = tripA;
     const currentTrip: { current: TripDocument | null } = { current: tripA };
     const sharedRefs = {
@@ -264,10 +264,10 @@ describe('P0 cross-trip conversation isolation during fast Trip A -> Trip B swit
     const connections = readConnections();
     const harness = createHookHarness(() => {
       const runner = useAssistantRunner({
-        doc: activeDoc, currentDay: activeDoc?.core.days[0], dayIndex: 0, loadState: 'ready', store: null,
+        doc: activeDoc, currentDay: activeDoc?.core.days[0], dayIndex: 0, loadState: 'ready', store: (overrides.store ?? null) as never,
         persist: async (next) => next, currentTrip, connections, routeBusy: false, view: 'classic',
         clearReview: noop, ...sharedRefs,
-        busy: false, setBusy: noop, proposal: null, setProposal: noop, tempUnlocks: [], setTempUnlocks: noop,
+        busy: false, setBusy: noop, proposal: (overrides.proposal ?? null) as never, setProposal: noop, tempUnlocks: [], setTempUnlocks: noop,
         trace: [], setTrace: noop, setDoc: noop, setTrips: noop, setLastOp: noop, setDayId: noop,
         setRightView: noop, setMobilePane: noop, setError: noop, setFeedback: noop,
         setBookingId: noop, setPlaces: noop, setSearchText: noop, setManualPlace: noop, setFamilyPane: noop,
@@ -383,7 +383,7 @@ describe('P0 cross-trip conversation isolation during fast Trip A -> Trip B swit
     await vi.advanceTimersByTimeAsync(250); harness.flush();
     switchTo(tripB);
     expect(runner().turnsDocId.current).toBe(tripB.id);
-    expect(turnText(runner().turns)).not.toContain('A北京');
+    expect(turnText(runner().turns)).not.toContain('A苏州');
 
     // Now let all previously scheduled/in-flight GET responses try to arrive (non-aborted ones).
     server.flushGetsFor();
@@ -417,5 +417,41 @@ describe('P0 cross-trip conversation isolation during fast Trip A -> Trip B swit
     localWrites.length = 0;
     await settle(harness, 3000);
     expect(localWrites).toEqual([]);
+  });
+
+  it('does not apply a pending applyPlanProposal status update to the newly selected trip', async () => {
+    const tripA = createSampleTrip('杭州', 1);
+    tripA.revision = 3;
+    const tripB = createSampleTrip('上海', 1);
+    saveLocalTurns(tripA.id, [{ question: 'A待应用提问', reply: 'A已有回复', detail: '' }]);
+    saveLocalTurns(tripB.id, [{ question: 'B独立提问', reply: 'B独立回复', detail: '' }]);
+    let resolveApply!: (doc: TripDocument) => void;
+    const applyPromise = new Promise<TripDocument>(resolve => { resolveApply = resolve; });
+    const storeMock = { applyProposal: vi.fn(() => applyPromise) };
+    const nowIso = new Date().toISOString();
+    const proposal = {
+      id: 'proposal-trip-a', baseRevision: tripA.revision, createdAt: nowIso, expiresAt: new Date(Date.parse(nowIso) + 900_000).toISOString(),
+      summary: '调整首站标题', changes: [{ kind: 'updateVisit', visitId: tripA.core.visits[0]!.id, title: '调整后的首站标题' }],
+      sources: [], validation: { status: 'FEASIBLE', findings: [] },
+    };
+    vi.stubGlobal('fetch', createRemoteConversationServer().fetchMock);
+
+    const { harness, switchTo, runner } = mountPair(tripA, tripB, { store: storeMock, proposal });
+    harness.mount();
+    await settle(harness, 100);
+    const pending = runner().applyPlanProposal();
+    await vi.advanceTimersByTimeAsync(0);
+    switchTo(tripB);
+    resolveApply({ ...tripA, revision: 4 });
+    await pending;
+    await settle(harness, 1500);
+
+    expect(storeMock.applyProposal).toHaveBeenCalledTimes(1);
+    expect(runner().turnsDocId.current).toBe(tripB.id);
+    expect(turnText(runner().turns)).toContain('B独立提问');
+    expect(runner().turns.some(t => t.status === '已应用')).toBe(false);
+    const storedB = JSON.parse(storageMap.get(`morrow.turns.${tripB.id}`) ?? '[]') as Turn[];
+    expect(storedB.some(t => t.status === '已应用')).toBe(false);
+    harness.unmount();
   });
 });

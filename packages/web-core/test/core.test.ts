@@ -393,6 +393,51 @@ describe('P0 validation and mutation regressions', () => {
     expect(validation.status).toBe('CONFLICT');
   });
 
+  it('still reports BUDGET_EXCEEDED as CONFLICT when the known cost lower bound exceeds budget with unknown walk, drive legs or missing routes', () => {
+    const mkLeg = (from: string, to: string, overrides: Record<string, unknown> = {}) => ({
+      provenance: 'AMAP' as const, estimated: false, retrievedAt: '2027-04-20T00:00:00.000Z', expiresAt: '2027-05-20T00:00:00.000Z',
+      applicableDate: d0, fromPlaceId: from, toPlaceId: to, mode: 'transit' as const, departureTime: '09:00',
+      distanceMeters: 1000, durationMinutes: 10, walkingMeters: 0, transfers: 0, fareMinor: 500, ...overrides,
+    });
+    const run = (opts: { internalWalk: number | null; routes: 'transit' | 'drive' | 'missing'; budget?: number }) => {
+      const doc = mkTrip({ dayCount: 1, people: 2, hotelCostMinor: 60_000, totalBudgetMinor: opts.budget ?? 100_000 });
+      const day0 = doc.core.days[0]!;
+      const p = mkPlace('budget-lb-p', '收费展馆');
+      const changes: Parameters<typeof applyChanges>[1] = [
+        { kind: 'setAnchor', dayId: day0.id, anchor: mkPlace('lb-a', '起点'), endAnchor: mkPlace('lb-z', '终点') },
+        { kind: 'addVisit', dayId: day0.id, place: p, title: p.name, timing: { arrival: t(d0, '10:00'), depart: t(d0, '11:00') },
+          minimumStayMinutes: 30, costMinor: 30_000, internalWalkMeters: opts.internalWalk, openingWindow: { start: '09:00', end: '18:00' } },
+      ];
+      if (opts.routes === 'transit') changes.push({ kind: 'replaceDayRoutes', dayId: day0.id, legs: [mkLeg('lb-a', p.id), mkLeg(p.id, 'lb-z')] });
+      if (opts.routes === 'drive') changes.push({ kind: 'replaceDayRoutes', dayId: day0.id, legs: [
+        mkLeg('lb-a', p.id, { mode: 'drive', departureTime: undefined, walkingMeters: null, transfers: null }),
+        mkLeg(p.id, 'lb-z', { mode: 'drive', departureTime: undefined, walkingMeters: null, transfers: null }),
+      ] });
+      const built = applyChanges(doc, changes, now);
+      if (!built.ok) throw new Error(`applyChanges failed: ${built.code} ${JSON.stringify(built.findings)}`);
+      return validatePlan(built.document, now);
+    };
+
+    // Known lower bound: hotel 60,000 + ticket 30,000*2 = 120,000 > budget 100,000 in every unknown-cost scenario.
+    for (const scenario of [
+      { internalWalk: null, routes: 'transit' as const },
+      { internalWalk: 0, routes: 'drive' as const },
+      { internalWalk: null, routes: 'missing' as const },
+    ]) {
+      const validation = run(scenario);
+      expect(validation.findings.filter(f => f.code === 'BUDGET_EXCEEDED'), JSON.stringify(scenario)).toHaveLength(1);
+      expect(validation.status, JSON.stringify(scenario)).toBe('CONFLICT');
+    }
+
+    // Budget far above the known lower bound stays DRAFT (UNKNOWN only), never a false BUDGET_EXCEEDED.
+    for (const scenario of [{ internalWalk: null, routes: 'transit' as const }, { internalWalk: null, routes: 'missing' as const }]) {
+      const validation = run({ ...scenario, budget: 10_000_000 });
+      expect(validation.findings.filter(f => f.code === 'BUDGET_EXCEEDED')).toHaveLength(0);
+      expect(validation.findings.some(f => f.code === 'BUDGET_UNKNOWN')).toBe(true);
+      expect(validation.status).toBe('DRAFT');
+    }
+  });
+
   it('revives tombstoned places in addVisit and replaceVisit after Undo and fixes same-day moveVisit index without atIndex', () => {
     const base = mkTrip({ dayCount: 1 });
     const dayId = base.core.days[0]!.id;

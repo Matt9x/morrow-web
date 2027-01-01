@@ -87,7 +87,12 @@ export function repairContext(document: TripDocument, changes: PlanChange[], fai
   // never one day's transport fare mixed into multi-day hotel and ticket totals.
   let tripFareMinor = 0; let tripFareKnown = true;
   for (const d of candidate.core.days) {
-    for (const leg of candidate.dayDetails[d.id]?.legs ?? []) {
+    const details = candidate.dayDetails[d.id];
+    // Missing anchors, incomplete legs or non-contiguous legSlots mean some segment fares are simply absent from the sum.
+    const routesComplete = Boolean(details?.anchor && details.endAnchor) &&
+      details!.legs.length === d.visitIds.length + 1 && !details!.legSlots?.some((slot, i) => slot !== i);
+    if (!details || !routesComplete) { tripFareKnown = false; continue; }
+    for (const leg of details.legs) {
       // Tolls per vehicle are never multiplied by passenger count or treated as full driving fare.
       if (leg.mode === 'drive') { tripFareKnown = false; continue; }
       if (leg.fareMinor === null || (leg.provenance === 'AMAP' && candidate.core.trip.currency !== DEFAULT_CURRENCY && leg.fareMinor > 0)) tripFareKnown = false;

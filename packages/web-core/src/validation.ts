@@ -183,7 +183,9 @@ export function validatePlan(docInput: TripDocument, now = new Date().toISOStrin
       addFinding(findings, 'EVENT_OVERLAP', 'FAIL', '计划事件时间发生重叠。', event.visitId);
     if (end !== undefined && end > maxEventEnd) maxEventEnd = end;
   }
-  if (doc.request.totalBudgetMinor !== null && budgetKnown && total > doc.request.totalBudgetMinor) addFinding(findings, 'BUDGET_EXCEEDED', 'FAIL', '路线与住宿的总费用超过预算。');
+  // Every accumulated cost term is a known non-negative lower bound (drive tolls and foreign AMap fares are excluded),
+  // so an over-budget lower bound is definitive even when some cost components remain unknown.
+  if (doc.request.totalBudgetMinor !== null && total > doc.request.totalBudgetMinor) addFinding(findings, 'BUDGET_EXCEEDED', 'FAIL', '路线与住宿的总费用超过预算。');
   if (doc.request.totalBudgetMinor !== null && !budgetKnown) addFinding(findings, 'BUDGET_UNKNOWN', 'UNKNOWN', '费用资料不完整，无法确认预算。');
   const status = findings.some((f) => f.severity === 'FAIL') ? 'CONFLICT' : findings.some((f) => f.severity === 'UNKNOWN') ? 'DRAFT' : 'FEASIBLE';
   return { status, findings };
