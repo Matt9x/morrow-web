@@ -287,12 +287,12 @@ flowchart LR
 | `MORROW_DEMO_PORT` | `pnpm web:demo`（`scripts/serve-demo.mjs`）仅监听 `127.0.0.1` 的静态演示端口，默认 `4189`；`scripts/bench-island.mjs` 会临时以 `4195` 启动同一服务。 |
 | `MORROW_EVAL_OUT` | `pnpm web:eval:agent` 报告输出目录，默认 `eval-results`；命令行 `--out <dir>` 优先于该变量。 |
 
-HTTP 接口总览（除 `GET /api/health`、`GET /api/client-config`、`GET /api/session` 外均要求有效会话 Cookie；写操作还校验同源 `Origin`、JSON `Content-Type` 与 `X-CSRF-Token`）：
+HTTP 接口总览（`GET /api/health`、`GET /api/client-config`、`GET /api/session` 与用于创建会话的 `POST /api/session` 不要求既有会话 Cookie，其余接口均要求有效会话 Cookie；所有非 GET 请求校验同源 `Origin`，写操作还校验 `X-CSRF-Token`，但 `POST /api/session` 不需要 `X-CSRF-Token`；`/api/*` 写请求要求 `Content-Type: application/json`，`/api/plan-runs/*`（如无请求体的 `DELETE /api/plan-runs/:id`）除外）：
 
 | 接口 | 作用 |
 |---|---|
 | `GET /api/health`、`GET /api/client-config` | 健康/在线配置原因；客户端配置返回 `{ amapJsKey, amapServiceHost: '/_AMapService' }`（未启用 live 时 `amapJsKey` 为 `null`）。 |
-| `GET /api/session`、`POST /api/session` | `GET` 为只读会话探测（`Cache-Control: no-store`，不返回 401、不累计失败次数；有效 Cookie 返回 `authenticated/csrfToken/actorId/localRequest`，否则返回 `authenticated:false/requiresCode/localRequest`）；`POST` 校验 `code` 与可选 `actorId` 后下发 HttpOnly Cookie 与 `csrfToken`，错误按 IP 限流并返回 `429 SESSION_CODE_RATE_LIMIT`。 |
+| `GET /api/session`、`POST /api/session` | `GET` 为只读会话探测（`Cache-Control: no-store`，不返回 401、不累计失败次数；有效 Cookie 返回 `authenticated/csrfToken/actorId/localRequest`，否则返回 `authenticated:false/requiresCode/localRequest`）；`POST` 创建会话：校验 `code` 与可选 `actorId` 后下发 HttpOnly Cookie 与 `csrfToken`，不需要既有会话 Cookie 与 `X-CSRF-Token`（仍校验同源 `Origin` 与 JSON `Content-Type`），错误按 IP 固定窗口限流并返回 `429 SESSION_CODE_RATE_LIMIT`。 |
 | `POST /api/places/search`、`POST /api/routes/estimate` | 高德地点搜索（最多返回 10 条并写入会话候选）与路线估计（`walk`/`transit`/`drive`，支持 `date` 与可选 `departureTime`，最多返回 3 条；可传 `document` 预热事实缓存，未知/无坐标地点返回 400）。 |
 | `GET /api/weather` | 高德天气查询（`Cache-Control: no-store`）；未启用/缺 Key 时仍返回 200 `{ available:false, code, reason }`，不伪造天气。 |
 | `POST /api/plan-runs`、`DELETE /api/plan-runs/:id` | 创建规划运行并以 SSE 推送事件；`DELETE` 仅允许运行发起会话取消，成功中止控制器并返回 `204`，否则 `404 RUN_NOT_FOUND`。 |

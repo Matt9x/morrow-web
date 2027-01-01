@@ -36,6 +36,7 @@
 仓库的 `Dockerfile` 与 `compose.yaml` 支持直接 `docker compose up --build`：
 
 - 端口默认只发布到宿主机 `127.0.0.1:4174:4174`。容器内服务监听 `0.0.0.0:4174` 是容器网卡需要，宿主机只暴露回环。
+- 命名卷 `morrow-data` 挂载到容器 `/app/.data`，持久化默认路径 `/app/.data/morrow.sqlite`（会话、同步行程、对话历史与运行追踪）；重建容器后数据仍在，除非显式 `docker compose down -v` 或把 `MORROW_DB_PATH` 指向别处。
 - 容器收到的 TCP 来源 IP 是 Docker 网桥网关（如 `172.17.0.1`）而非 `127.0.0.1`。`compose.yaml` 显式设置 `ALLOW_LAN: 'false'`（覆盖 `.env` 中可能的 `ALLOW_LAN=true`）和 `TRUST_CONTAINER_PROXY: 'true'`：仅当请求同时带有回环 `Host`（`127.0.0.1`/`localhost`/`[::1]`）、来源为 RFC1918 私网网桥地址且服务端未开启 LAN 模式时，才视为本机免口令会话。`TRUST_CONTAINER_PROXY` 在裸机/`web:start` 默认是 `false`，且在 `ALLOW_LAN=true` 时绝不豁免 `INSTANCE_CODE`。
 
 可选运维与同步配置：
@@ -62,7 +63,7 @@
 
 1. 网关显式设置 `ALLOW_LAN=true` 与足够强度的 `INSTANCE_CODE`（`pnpm web:start` 在 `ALLOW_LAN=true` 且缺少 `INSTANCE_CODE` 时直接拒绝启动，避免裸奔）。
 2. `pnpm web:start` 以 `NODE_ENV=production` 运行，会话 Cookie 带有 `HttpOnly; SameSite=Strict; Secure`。**浏览器在普通 HTTP 局域网 IP（如 `http://192.168.x.x`）下不会回传 `Secure` Cookie**，因此局域网访问必须经由 HTTPS 访问（本机回环 `http://localhost` / `http://127.0.0.1` 由浏览器视为可信上下文，免口令自动登录）。
-3. 后端会话保护仍然生效：非回环来源必须校验 `INSTANCE_CODE`；连续输错会按 IP 触发限流（HTTP `429 SESSION_CODE_RATE_LIMIT`，默认窗口 600 秒、上限 8 次，可用 `SESSION_ATTEMPT_LIMIT` / `SESSION_ATTEMPT_WINDOW_MS` 调整）；所有非 GET 请求校验同源 `Origin` 与 `X-CSRF-Token`。
+3. 后端会话保护仍然生效：非回环来源必须校验 `INSTANCE_CODE`；连续输错会按 IP 触发限流（HTTP `429 SESSION_CODE_RATE_LIMIT`，默认窗口 600 秒、上限 8 次，可用 `SESSION_ATTEMPT_LIMIT` / `SESSION_ATTEMPT_WINDOW_MS` 调整）；所有非 GET 请求校验同源 `Origin`，除创建会话的 `POST /api/session` 外，写操作还校验 `X-CSRF-Token`。
 
 ### 推荐拓扑：本机回环监听 + 宿主机 HTTPS 反向代理
 
@@ -127,16 +128,16 @@ travel.example.com {
 
 ## 跨端同步与追踪接口
 
-以下接口均走现有会话 Cookie（写操作另需 `X-CSRF-Token` 与同源 Origin；`GET /api/health`、`GET /api/client-config` 与只读的 `GET /api/session` 除外）：
+以下接口除 `GET /api/health`、`GET /api/client-config`、`GET /api/session` 与创建会话的 `POST /api/session` 外均要求有效会话 Cookie（写操作另需 `X-CSRF-Token` 与同源 `Origin`，`POST /api/session` 不需要既有 Cookie 与 `X-CSRF-Token`，但仍校验同源 `Origin` 与 JSON `Content-Type`；`/api/plan-runs/*` 豁免 JSON `Content-Type` 要求）：
 
 - `GET /api/health`：返回 `ready`、`serverAvailable`、`liveEnabled`、`quotaConfirmed`、`modelConfigured`、`mapConfigured`、`model` 与未就绪原因 `reasons`。
 - `GET /api/client-config`：返回 `{ amapJsKey, amapServiceHost: '/_AMapService' }`，未启用在线地图（`LIVE_ENABLED` / `EXISTING_QUOTA_CONFIRMED` 未同时为 true）时 `amapJsKey` 固定为 `null`，不会把服务端 `AMAP_WEB_KEY` 下发浏览器。
 - `GET /api/session`：只读会话探测（`Cache-Control: no-store`），有效 Cookie 返回 `{ authenticated: true, csrfToken, actorId, localRequest }`；未登录或过期返回 `{ authenticated: false, requiresCode, localRequest }`，不返回 401、不递增失败计数。
-- `POST /api/session`：校验 `code`（非回环来源在 `ALLOW_LAN=true` 时必须匹配 `INSTANCE_CODE`）与可选 `actorId`（1–80 位字母数字/`-`/`_`），成功设置 HttpOnly 会话 Cookie 并返回 `{ csrfToken, actorId }`；错误口令按 IP 滚动窗口限流，超限返回 `429 SESSION_CODE_RATE_LIMIT`。
+- `POST /api/session`：校验 `code`（非回环来源在 `ALLOW_LAN=true` 时必须匹配 `INSTANCE_CODE`）与可选 `actorId`（1–80 位字母数字/`-`/`_`），成功设置 HttpOnly 会话 Cookie 并返回 `{ csrfToken, actorId }`；错误口令按 IP 固定窗口限流（窗口自首次失败起计时，到期后重新计数；默认 600 秒内最多 8 次，可用 `SESSION_ATTEMPT_LIMIT` / `SESSION_ATTEMPT_WINDOW_MS` 调整），超限返回 `429 SESSION_CODE_RATE_LIMIT`。
 - `POST /api/places/search`：鉴权 + CSRF + JSON，请求体 `{ city, query }`，需 `LIVE_ENABLED` 与 `EXISTING_QUOTA_CONFIRMED` 且配置 `AMAP_WEB_KEY`（否则 `503 MAP_UNAVAILABLE`）；命中会话 24h 缓存或经 `cachedMapCall` / `withMapSlot` 调高德，最多返回 10 条候选并写入会话候选表供路线估计引用。
 - `POST /api/routes/estimate`：鉴权 + CSRF + JSON，请求体 `{ from: { id }, to: { id }, mode: 'walk' | 'transit' | 'drive', date, departureTime?, document? }`（`departureTime` 为 `HH:MM`）；可传 `document` 预热事实缓存，地点必须来自当前会话候选或预热结果，否则 `400 UNKNOWN_PLACE` / `PLACE_DATA_INCOMPLETE`；最多返回 3 条路线并写入会话路线缓存。
 - `GET /api/weather?city=...`：只读会话鉴权（不要求 CSRF），响应 `Cache-Control: no-store`；未启用或缺少 `AMAP_WEB_KEY` 时仍返回 `200 { available: false, code, reason }`，不会伪造天气或抛 5xx。
-- `POST /api/plan-runs`、`DELETE /api/plan-runs/:id`：创建规划运行（请求体包含 `document`、`prompt`、`mode`，可选 `conversationId` 与 `history`）并返回 SSE；`DELETE /api/plan-runs/:id` 仅允许该运行所属会话调用，成功中止运行（原因 `user-cancelled`）并返回 `204`，否则返回 `404 RUN_NOT_FOUND`。
+- `POST /api/plan-runs`、`DELETE /api/plan-runs/:id`：创建规划运行（请求体包含 `document`、`prompt`、`mode`，可选 `conversationId` 与 `history`）并返回 SSE；`DELETE /api/plan-runs/:id` 无请求体、豁免 JSON `Content-Type` 要求，仅允许该运行所属会话调用，成功中止运行（原因 `user-cancelled`）并返回 `204`，否则返回 `404 RUN_NOT_FOUND`。
 - `GET /api/sync/trips`、`GET /api/sync/trips/:id`：拉取当前同步作用域的行程。返回视图按 `@morrow/domain` 投影隔离：不包含其他成员的 `privateNotes`、`actorPreferences`、`privateChecklistItems`；非创建者看不到 `visitDetails.booking`。
 - `PUT /api/sync/trips/:id`：带 `expectedRevision`（及可选 `expectedPlanningVersion`）的 CAS 乐观锁写入。除创建者保护外，非 owner 的 `editor` 不得修改 `ownerId`、`members`、`membershipVersion` 或 `core.trip.id`（违规则 `403 NOT_AUTHORIZED`）。服务端合并时只更新调用者本人的私人字段，其他成员的私人备注与票据备注不会被覆盖；版本不匹配返回 `409 STALE_REVISION` 与 `currentRevision`。
 - `POST /api/sync/trips/:id/commands`：直接调用 `@morrow/domain` 的 `evaluateCommand` 执行命令，落实角色权限、`expectedPlanningVersion` / 实体版本 / 成员版本 CAS、`opId` 幂等回放与操作账本。
