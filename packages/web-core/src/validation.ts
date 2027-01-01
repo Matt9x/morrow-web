@@ -240,6 +240,8 @@ export function protectedAnchorFindings(doc: TripDocument, changes: readonly Pla
     const anchor = lockedById.get(change.visitId);
     if (!anchor) continue;
     if (change.kind === 'updateVisit') {
+      // Erasing private metadata alone never changes the protected activity or its lock.
+      if (change.booking === null && Object.keys(change).every(key => ['kind', 'visitId', 'booking'].includes(key))) continue;
       const bookingEdit = change.booking !== undefined || change.costMinor !== undefined;
       const explicitReanchor = change.protection !== undefined && (!bookingEdit || isLocked(change.protection)) &&
         Object.keys(change).every((key) => REANCHOR_KEYS.includes(key));

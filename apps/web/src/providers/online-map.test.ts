@@ -88,6 +88,12 @@ describe('online map adapter (direct AMap and gateway proxy reuse)', () => {
     const timeoutAdapter = createOnlineMapAdapter({ mode: 'gateway' }, { fetchImpl: hangingFetch, timeoutMs: 30, retryBaseDelayMs: 1, origin: 'http://127.0.0.1:4174' });
     await expect(timeoutAdapter.searchPlaces('上海', '上海站', new AbortController().signal)).rejects.toThrow('超时');
 
+    // A proxy timeout is still a timeout even if the browser's own deadline hasn't elapsed.
+    const upstreamTimeout = createOnlineMapAdapter({ mode: 'gateway' }, {
+      fetchImpl: async () => new Response(null, { status: 504 }), retryBaseDelayMs: 1,
+    });
+    await expect(upstreamTimeout.searchPlaces('上海', '上海站', new AbortController().signal)).rejects.toThrow('超时');
+
     // HTTP 429 from gateway proxy -> friendly rate limit message after bounded retries.
     const limitedFetch = vi.fn(async () => new Response(JSON.stringify({ error: { code: 'MAP_RATE_LIMIT' } }), { status: 429, headers: { 'Content-Type': 'application/json' } })) as unknown as typeof fetch;
     const limitedAdapter = createOnlineMapAdapter({ mode: 'gateway' }, { fetchImpl: limitedFetch, retryBaseDelayMs: 1, timeoutMs: 2000, origin: 'http://127.0.0.1:4174' });

@@ -1,10 +1,6 @@
-/** Card payloads a planning stream can emit.
- *
- *  Deliberately small: six kinds cover the R1/R2 manual loop. The competitor
- *  protocols carry twenty-plus kinds because they also model ticketing, taxis and
- *  order settlement, none of which Morrow needs yet. Adding kinds later is cheap
- *  because the numeric ids are segmented; removing them is not, which is why this
- *  starts narrow. */
+/** Stable wire contract. The current gateway emits plan/choices, but a replay
+ *  or another client may still carry text, place, question or loading cards.
+ *  Never reassign a numeric ID, even for a kind the UI does not render. */
 export type TextCard = { kind: 'text'; body: string };
 
 export type PlanCard = { kind: 'plan'; proposalId: string; days: PlanCardDay[];
@@ -21,6 +17,11 @@ export type PlaceCard = { kind: 'place'; placeId: string; name: string;
 export type QuestionCard = { kind: 'question'; prompt: string; options: string[] };
 
 export type ChoicesCard = { kind: 'choices'; prompt: string; options: string[]; multi: boolean };
+
+/** The persisted reply and subsequent model history must use exactly the same numbering. */
+export function formatClarification(prompt: string, options: readonly string[]): string {
+  return [prompt, options.map((option, index) => `${index + 1}. ${option}`).join('；')].filter(Boolean).join('\n');
+}
 
 export type LoadingCard = { kind: 'loading'; message: string };
 

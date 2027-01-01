@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createTripDocument, applyChanges, applyProposal } from '@morrow/web-core';
-import { runAgnesPlanner } from '../src/planner.ts';
+import { runGatewayPlanner } from '../src/planner.ts';
 import { factKey } from '../src/route-query.ts';
 import { createApp, loadConfig, runMapRequestCap } from '../src/app.ts';
 import { StreamValidator } from '@morrow/protocol';
@@ -82,7 +82,7 @@ async function runRepair(outcome) {
     routes:new Map(legs.map(r=>[factKey(r),r])), signal:signal.signal, searchPlaces: async()=>[],
     estimateRoutes:async(from,to,_mode,_day,_signal,time)=>{ queries.push(time);return outcome==='missing'&&time==='15:15'?[]:[route(from.id,to.id,time,time==='15:50'?30:outcome==='second-conflict'?80:25)]; },
     onStatus: (status,message)=>{stages.push({status,message});if(outcome==='cancel'&&status==='first_proposal_rejected')signal.abort(new Error('cancel fixture'));} };
-  const result = await runAgnesPlanner(input,{...config,maxSteps:{adjust:6},repairSteps:3,fetch});
+  const result = await runGatewayPlanner(input,{...config,maxSteps:{adjust:6},repairSteps:3,fetch});
   assert.deepEqual(doc,original);
   return {result, doc, stages, turns,queries};
 }
@@ -160,7 +160,7 @@ test('map spending is shared across rejection and repair within the same run',as
   const {doc}=makeTrip();
   let calls=0;
   const cap = runMapRequestCap('adjust');
-  const app=await createApp({logger:false,liveEnabled:true,quotaConfirmed:true,modelApiKey:'fixture',amapWebKey:'fixture',mapSessionLimit:cap+10},{
+  const app=await createApp({logger:false,liveEnabled:true,quotaConfirmed:true,modelApiKey:config.apiKey,modelBaseUrl:config.baseURL,amapWebKey:'fixture',mapSessionLimit:cap+10},{
     searchPlaces:async()=>{ calls++; return []; },
     runPlanner:async input=>{
       for(let i=0;i<cap-1;i++) await input.searchPlaces('苏州','原方案地点'+i,input.signal);
@@ -183,7 +183,7 @@ test('adjustment timeout stays at 90 seconds across the repair boundary',async t
   const {doc}=makeTrip();
   let report, started;
   const entered = new Promise(resolve=>{started=resolve;});
-  const app=await createApp({logger:false,liveEnabled:true,quotaConfirmed:true,modelApiKey:'fixture',amapWebKey:'fixture'},{
+  const app=await createApp({logger:false,liveEnabled:true,quotaConfirmed:true,modelApiKey:config.apiKey,modelBaseUrl:config.baseURL,amapWebKey:'fixture'},{
     runPlanner:async input=>{
       report=input.onStatus;
       started();

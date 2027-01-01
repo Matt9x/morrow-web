@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { Aperture, ArrowDown, ArrowLeft, ArrowRight, ArrowUpRight, Blocks, CalendarDays, Compass, Focus, Layers, Lock, MapPinned, MessageCircle, Pencil, Plus, Route, SlidersHorizontal, Ticket, TrainFront, X } from 'lucide-react';
+import { Aperture, ArrowDown, ArrowLeft, ArrowRight, ArrowUpRight, Blocks, Compass, Focus, Layers, Lock, MapPinned, MessageCircle, Pencil, Plus, Route, SlidersHorizontal, Ticket, TrainFront, X } from 'lucide-react';
 import { isLocked, tripClock, type TripDocument, type PlanProposal } from '@morrow/web-core';
 import { cities, cityIds, islandCity, type City } from '../island3d/cities';
 import type { ReviewTarget } from '../conversation/diff';

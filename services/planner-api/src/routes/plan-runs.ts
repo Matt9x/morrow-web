@@ -2,7 +2,7 @@ import type Fastify from 'fastify';
 import { randomBytes } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { STAGE_ORDER, StreamValidator, stageRank, type ChoicesCard, type PlanCard, type PlanningStage, type SourceItem, type StreamEvent } from '@morrow/protocol';
+import { STAGE_ORDER, StreamValidator, formatClarification, stageRank, type ChoicesCard, type PlanCard, type PlanningStage, type SourceItem, type StreamEvent } from '@morrow/protocol';
 import { applyChanges, TripDocumentSchema, type PlaceCandidate, type PlanProposal, type RouteFact, type TripDocument, type ValidationResult } from '@morrow/web-core';
 import { z } from 'zod';
 import type { WeatherSummary } from '@morrow/amap';
@@ -11,7 +11,7 @@ import { factKey, queryKey, transitDeparture } from '../route-query.ts';
 import { placeTtlMs, routeTtlMs, runMapRequestCap, type ApiConfig } from '../config.ts';
 import { boundedSet, conversationMessageSchema, errorReply, withTimeout, type Session } from '../security.ts';
 import { classifyPlannerError, logError } from '../errors.ts';
-import { runAgnesPlanner, type PlannerInput, type PlannerResult, type PlannerStream } from '../planner.ts';
+import { runGatewayPlanner, type PlannerInput, type PlannerResult, type PlannerStream } from '../planner.ts';
 import type { PlannerStorage } from '../storage.ts';
 import type { MapTransports } from './map-proxy.ts';
 import type { Dependencies } from '../config.ts';
@@ -37,6 +37,30 @@ return { status, findings: (validation?.findings ?? []).map(finding => ({
 })) };
 }
 
+function proposalSources(plans: PlanProposal[]): SourceItem[] {
+  const sources = new Map<string, SourceItem>();
+  // Preserve route priority under the stream's 50-source cap.
+  for (const plan of plans) for (const route of plan.sources ?? []) {
+    const id = factKey(route);
+    sources.set(id, {
+      id, kind: route.provenance === 'AMAP' ? 'AMAP_ROUTE' : 'USER_DECLARED',
+      description: `${route.fromPlaceId} → ${route.toPlaceId}（${route.mode}${route.durationMinutes != null ? `，${route.durationMinutes} 分钟` : ''}）`,
+      retrievedAt: route.retrievedAt, expiresAt: route.expiresAt,
+    });
+  }
+  // Only cite POIs actually used in a candidate, never the whole session cache.
+  const citePlace = (place?: PlaceCandidate | null) => {
+    if (place?.provenance !== 'AMAP' || place.estimated) return;
+    const id = `poi:${place.id}`;
+    sources.set(id, { id, kind: 'AMAP_POI', description: place.name, retrievedAt: place.retrievedAt, expiresAt: place.expiresAt });
+  };
+  for (const plan of plans) for (const change of plan.changes) {
+    if ('place' in change) citePlace(change.place);
+    if (change.kind === 'setAnchor') { citePlace(change.anchor); citePlace(change.endAnchor); }
+  }
+  return [...sources.values()].slice(0, 50);
+}
+
 function buildPlanCard(baseDoc: TripDocument, proposal: PlanProposal, nowIso: string): PlanCard {
 const applied = proposal.changes.length ? applyChanges(baseDoc, proposal.changes, nowIso) : null;
 const doc = applied?.ok ? applied.document : baseDoc;
@@ -51,14 +75,14 @@ return {
 };
 }
 
-function persistConversationTurn(storage: PlannerStorage, ownerScope: string, conversationId: string, prompt: string, assistantText: string, now: number, actorId?: string): void {
+function persistConversationTurn(storage: PlannerStorage, ownerScope: string, conversationId: string, prompt: string, assistantText: string, now: number, actorId?: string): number | undefined {
   try {
     const existing = storage.getConversation(ownerScope, conversationId);
     const next = [...(existing?.messages ?? [])];
-    next.push({ role: 'user', content: prompt.slice(0, 4000) });
-    next.push({ role: 'assistant', content: (assistantText || '已完成本轮处理。').slice(0, 4000) });
+    next.push({ role: 'user', content: prompt.trim().slice(0, 4000) });
+    next.push({ role: 'assistant', content: (assistantText.trim() || '已完成本轮处理。').slice(0, 4000) });
     const bounded: ConversationMessage[] = next.slice(-40);
-    storage.putConversation(ownerScope, conversationId, bounded, now, undefined, actorId);
+    return storage.putConversation(ownerScope, conversationId, bounded, now, undefined, actorId)?.version;
   } catch { /* Conversation persistence is best-effort; never block a valid preview. */ }
 }
 
@@ -66,6 +90,7 @@ const planBodySchema = z.object({
   document: z.unknown(),
   prompt: z.string().min(1).max(8000),
   mode: z.enum(['generate', 'adjust']),
+  dayIndex: z.number().int().nonnegative().optional(),
   conversationId: z.string().min(1).max(120).regex(/^[A-Za-z0-9_-]+$/).optional(),
   history: z.array(conversationMessageSchema).max(20).optional(),
 });
@@ -93,7 +118,10 @@ export function registerPlanRunRoutes(app: ReturnType<typeof Fastify>, opts: Pla
     const parsedBody = planBodySchema.safeParse(req.body);
     const parsedDoc = parsedBody.success ? TripDocumentSchema.safeParse(parsedBody.data.document) : null;
     if (!parsedBody.success || !parsedDoc?.success) return errorReply(reply, 400, 'INVALID_PLAN_REQUEST', 'The planning request is invalid.');
-    const { prompt, mode } = parsedBody.data;
+    const { prompt, mode, dayIndex } = parsedBody.data;
+    // Day context belongs in the model input only, not in the synchronized user message.
+    const day = dayIndex === undefined ? undefined : parsedDoc.data.core.days[dayIndex];
+    const modelPrompt = dayIndex !== undefined && day ? `当前查看第 ${dayIndex + 1} 天（${day.date}）。${prompt}` : prompt;
     const conversationId = parsedBody.data.conversationId ?? parsedDoc.data.id;
     // Runs read a stored conversation as model history, persist turns into it, and attach traces to document.id:
     // require write access to both before any streaming/SSE hijack so non-members or viewers cannot read or tamper.
@@ -219,13 +247,13 @@ export function registerPlanRunRoutes(app: ReturnType<typeof Fastify>, opts: Pla
 
       const timeout = mode === 'adjust' ? 90 : 180;
       const runPlannerFn = deps.runPlanner ?? ((input: PlannerInput, stream?: PlannerStream) =>
-        runAgnesPlanner(input, { apiKey: cfg.modelApiKey!, baseURL: cfg.modelBaseUrl!, modelId: cfg.modelId, maxRetries: cfg.modelMaxRetries ?? 2 }, stream));
+        runGatewayPlanner(input, { apiKey: cfg.modelApiKey!, baseURL: cfg.modelBaseUrl!, modelId: cfg.modelId, maxRetries: cfg.modelMaxRetries ?? 2 }, stream));
       let mapRequests = 0;
       const cap = runMapRequestCap(mode);
       const count = () => { mapRequests++; if (mapRequests > cap) throw new Error('REQUEST_CAP'); };
 
       const plannerInput: PlannerInput = {
-        document: parsedDoc.data as TripDocument, prompt, mode, places: auth.session.places, routes: auth.session.routes, signal: controller.signal,
+        document: parsedDoc.data as TripDocument, prompt: modelPrompt, mode, places: auth.session.places, routes: auth.session.routes, signal: controller.signal,
         history: effectiveHistory,
         onStatus: (status, message) => {
           statusEvents.push({ status, message, at: new Date().toISOString() });
@@ -350,13 +378,7 @@ export function registerPlanRunRoutes(app: ReturnType<typeof Fastify>, opts: Pla
 
       if (primary) {
         const proposalWithValidation = { ...primary.proposal, validation: primary.validation };
-        const sourceMap = new Map<string, RouteFact>();
-        for (const item of [primary, ...alternatives]) for (const s of item.proposal.sources ?? []) sourceMap.set(factKey(s), s);
-        const sourceItems: SourceItem[] = [...sourceMap.values()].slice(0, 50).map(source => ({
-          id: factKey(source), kind: source.provenance === 'AMAP' ? 'AMAP_ROUTE' : source.provenance === 'USER' ? 'USER_DECLARED' : 'USER_DECLARED',
-          description: `${source.fromPlaceId} → ${source.toPlaceId}（${source.mode}${source.durationMinutes != null ? `，${source.durationMinutes} 分钟` : ''}）`,
-          retrievedAt: source.retrievedAt, expiresAt: source.expiresAt,
-        }));
+        const sourceItems = proposalSources([primary.proposal, ...alternatives.map(alt => alt.proposal)]);
         if (sourceItems.length) emit({ type: 'sources', items: sourceItems, runId });
         emitCard(buildPlanCard(parsedDoc.data as TripDocument, proposalWithValidation, new Date().toISOString()),
           { proposal: proposalWithValidation, validation: primary.validation, role: 'primary' });
@@ -371,26 +393,24 @@ export function registerPlanRunRoutes(app: ReturnType<typeof Fastify>, opts: Pla
         outcome = 'proposal_ready';
         const summaryMessage = (typeof (result as PlannerResult).reply === 'string' && (result as PlannerResult).reply.trim())
           ? (result as PlannerResult).reply.trim() : proposalWithValidation.summary;
-        persistConversationTurn(storage, auth.session.ownerScope, conversationId, prompt, summaryMessage, now(), auth.session.actorId);
-        emitTerminal({ type: 'done', reason: 'completed', runId, outcome: 'proposal_ready' });
+        const conversationVersion = persistConversationTurn(storage, auth.session.ownerScope, conversationId, prompt, summaryMessage, now(), auth.session.actorId);
+        emitTerminal({ type: 'done', reason: 'completed', runId, outcome: 'proposal_ready', message: summaryMessage, conversationVersion });
       } else {
         emit({ type: 'validation', result: toProtocolValidation(validation), details: validation, runId });
         const findings = Array.isArray(validation?.findings) ? validation.findings : [];
         const needsInput = rawClarifications.length > 0 || findings.some((finding) => finding.code === 'USER_CHOICE_REQUIRED');
         const nextStatus: RunOutcome = validation?.status === 'CONFLICT' ? 'conflict' : needsInput ? 'needs_input' : 'incomplete';
-        const relevant = findings.map((finding) => finding.message).filter((message): message is string => Boolean(message));
-        const clarificationText = rawClarifications.map(c => `${c.question}（选项：${c.choices.join('、')}）`).join('；');
-        const combined = [...new Set([clarificationText, relevant.join('；')].filter(Boolean))].join('；');
+        const prompts = new Set(rawClarifications.map(c => c.question));
+        const relevant = findings.map(finding => finding.message).filter((message): message is string => typeof message === 'string' && !!message && !prompts.has(message));
+        const clarificationText = rawClarifications.map(c => formatClarification(c.question, c.choices));
+        const combined = [...new Set([...clarificationText, ...relevant])].join('；');
         const message = combined || (needsInput ? '需要你先确认后再继续。' : '暂时没有可预览的有效变更，请补充信息后重试。');
         const doneMessage = nextStatus === 'conflict' && !message.includes('保留原行程') ? `${message}。可以保留原行程，或选择另一个活动再比较。` : message;
         outcome = nextStatus;
-        const assistantText = rawClarifications.length
-          ? doneMessage + '\n' + rawClarifications.map(c => c.choices.map((choice, i) => `${i + 1}. ${choice}`).join('；')).join('\n')
-          : doneMessage;
-        persistConversationTurn(storage, auth.session.ownerScope, conversationId, prompt, assistantText, now(), auth.session.actorId);
+        const conversationVersion = persistConversationTurn(storage, auth.session.ownerScope, conversationId, prompt, doneMessage, now(), auth.session.actorId);
         const tokens = toTokenUsage(result.usage);
         if (tokens) emit({ type: 'usage', usage: tokens, runId });
-        emitTerminal({ type: 'done', reason: 'completed', runId, outcome: nextStatus, message: doneMessage });
+        emitTerminal({ type: 'done', reason: 'completed', runId, outcome: nextStatus, message: doneMessage, conversationVersion });
       }
     } catch (error) {
       const abortReason = controller.signal.reason instanceof Error ? controller.signal.reason.message : '';

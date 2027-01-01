@@ -53,7 +53,7 @@ const changeSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('updateVisit'), visitId: nonempty, title: nonempty.optional(), protection: protection.nullable().optional(), bufferBeforeMinutes: bufferMinutes.optional(), timing: z.object({ arrival: z.string(), depart: z.string() }).nullable().optional(),
     minimumStayMinutes: z.number().int().nonnegative().nullable().optional(), costMinor: money.optional(), mustVisit: z.boolean().optional(),
     internalWalkMeters: z.number().int().nonnegative().nullable().optional(), openingWindow: z.object({ start: z.string(), end: z.string() }).nullable().optional(),
-    booking: VisitDetailsSchema.shape.booking }).strict(),
+    booking: VisitDetailsSchema.shape.booking.nullable() }).strict(),
   z.object({ kind: z.literal('removeVisit'), visitId: nonempty }).strict(),
   z.object({ kind: z.literal('moveVisit'), visitId: nonempty, targetDayId: nonempty, atIndex: z.number().int().nonnegative().optional() }).strict(),
   z.object({ kind: z.literal('setConstraints'), request: TripRequestSchema.partial() }).strict(),

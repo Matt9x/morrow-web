@@ -38,13 +38,25 @@ export function usePlaceRoutes(opts: PlaceRoutesOptions) {
   } = opts;
 
   const [searching, setSearching] = useState(false);
+  // Each ref owns the corresponding busy flag. An older finally block may never release a newer request.
+  const latestFeedback = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    setSearching(false);
+    setPlaces([]);
+    return () => { searchController.current?.abort(); searchController.current = null; };
+  }, [doc?.id, currentDay?.id, searchController, setPlaces]);
+  useLayoutEffect(() => {
+    setRouteBusy(false);
+    return () => { routeController.current?.abort(); routeController.current = null; };
+  }, [doc?.id, doc?.revision, currentDay?.id, routeController, setRouteBusy]);
 
   const searchPlaces = async (event: FormEvent) => {
     event.preventDefault();
     if (!canSearch || !doc || !searchText.trim()) return;
     searchController.current?.abort();
     const controller = new AbortController();
-    searchController.current = controller;
+    searchController.current = latestFeedback.current = controller;
+    const active = () => searchController.current === controller && !controller.signal.aborted && currentTrip.current?.id === doc.id;
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
     setError(''); setPlaces([]); setSearching(true); setFeedback('');
     try {
@@ -53,13 +65,16 @@ export function usePlaceRoutes(opts: PlaceRoutesOptions) {
         ? await searchAmap(connections.amapKey, city, query, signal)
         : (await (await gatewayRequest('places/search', csrfToken, { city, query }, signal)).json()).places;
       signal.throwIfAborted();
+      if (!active()) return;
       setPlaces(results);
-      if (!results.length) setError('没有找到地点，请换个名称。');
+      if (!results.length && latestFeedback.current === controller) setError('没有找到地点，请换个名称。');
     } catch (e) {
-      if (controller.signal.aborted) return;
+      if (!active() || latestFeedback.current !== controller) return;
       setOfferGateway(e instanceof NetworkError && gatewayMap);
       setError(signal.aborted ? '地点搜索超时，请稍后重试。' : errText(e));
-    } finally { if (searchController.current === controller) setSearching(false); }
+    } finally {
+      if (searchController.current === controller) { searchController.current = null; setSearching(false); }
+    }
   };
 
   const addPlace = (place: PlaceCandidate) => {
@@ -95,10 +110,13 @@ export function usePlaceRoutes(opts: PlaceRoutesOptions) {
       return visit ? toCandidate(visit.placeId) : null;
     }), details.endAnchor];
     if (stops.some((stop) => !stop || !stop.coordinate)) { setError('这一天有地点尚无可用坐标，请先从搜索结果中设置出发、返回和行程地点。'); return; }
+    routeController.current?.abort();
     const controller = new AbortController();
-    routeController.current = controller;
+    routeController.current = latestFeedback.current = controller;
+    const active = () => routeController.current === controller && !controller.signal.aborted &&
+      currentTrip.current?.id === doc.id && currentTrip.current.revision === doc.revision;
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
-    setRouteBusy(true); setError(''); setFeedback('正在按需查询当日路线…');
+    setRouteBusy(true); setError(''); setFeedback('');
     try {
       const now = Date.now();
       const legs = await Promise.all(stops.slice(1).map(async (to, index) => {
@@ -115,17 +133,26 @@ export function usePlaceRoutes(opts: PlaceRoutesOptions) {
         return route;
       }));
       signal.throwIfAborted();
+      if (!active()) return;
+      if (!store) throw new Error('本地行程存储尚未就绪。');
       const operationId = opId();
-      const saved = await store!.apply(doc.id, [{ kind: 'replaceDayRoutes', dayId: currentDay.id, legs }], { expectedRevision: doc.revision, opId: operationId, actorId: effectiveActorForDoc(doc) });
-      currentTrip.current = saved; setDoc(saved); setTrips(await store!.list()); setLastOp(operationId); setProposal(null); setFeedback('路线已更新');
+      const saved = await store.apply(doc.id, [{ kind: 'replaceDayRoutes', dayId: currentDay.id, legs }], { expectedRevision: doc.revision, opId: operationId, actorId: effectiveActorForDoc(doc) });
+      // IndexedDB may finish after navigation. Never select the old trip or replace a newer in-memory list.
+      if (!active()) return;
+      currentTrip.current = saved; setDoc(saved);
+      setTrips(items => items.map(item => item.id === saved.id && item.revision < saved.revision ? saved : item));
+      setLastOp(operationId); setProposal(null);
+      if (latestFeedback.current === controller) setFeedback('路线已更新');
       scheduleSyncPush(saved);
     } catch (e) {
-      if (controller.signal.aborted) return;
-      setOfferGateway(e instanceof NetworkError && gatewayMap);
-      setError(signal.aborted ? '路线查询超时，请稍后重试。' : errText(e)); setFeedback('路线未更新');
+      if (active() && latestFeedback.current === controller) {
+        setOfferGateway(e instanceof NetworkError && gatewayMap);
+        setError(signal.aborted ? '路线查询超时，请稍后重试。' : errText(e)); setFeedback('路线未更新');
+      }
       controller.abort();
+    } finally {
+      if (routeController.current === controller) { routeController.current = null; setRouteBusy(false); }
     }
-    finally { setRouteBusy(false); }
   };
 
   const addManualPlace = () => {
@@ -144,7 +171,8 @@ export function usePlaceRoutes(opts: PlaceRoutesOptions) {
 
   const switchConnections = (config: Connections, gateway = false) => {
     if (abortRef.current) cancelPlan();
-    searchController.current?.abort(); routeController.current?.abort();
+    searchController.current?.abort(); searchController.current = null; setSearching(false);
+    routeController.current?.abort(); routeController.current = null; setRouteBusy(false);
     setConnections(config); setUseGateway(gateway); setOfferGateway(false);
     setPlaces([]); setError(''); setProposal(null);
   };

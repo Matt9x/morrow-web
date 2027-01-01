@@ -30,7 +30,7 @@ export function boundedSet<K, V>(map: Map<K, V>, key: K, value: V, max: number) 
   while (map.size > max) map.delete(map.keys().next().value!);
 }
 export function sessionCookie(value: string, production: boolean) {
-  return `${SESSION_COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${Math.floor(sessionTtlMs / 1000)}${production ? '; Secure' : ''}`;
+  return `${SESSION_COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${value ? Math.floor(sessionTtlMs / 1000) : 0}${production ? '; Secure' : ''}`;
 }
 export function parseCookies(header = ''): Record<string, string> {
   const result: Record<string, string> = {};
@@ -123,6 +123,8 @@ export function createSessionSecurity(opts: { app: ReturnType<typeof Fastify>; c
 
   function persistSession(session: Session) {
     dirtySessions.delete(session);
+    // A debounced flush or an in-flight map/planner response can arrive after logout.
+    if (sessions.get(session.id) !== session || session.expiresAt <= now()) return;
     try {
       storage.saveSession({
         id: session.id, csrf: session.csrf, ownerScope: session.ownerScope, actorId: session.actorId,
@@ -158,9 +160,9 @@ export function createSessionSecurity(opts: { app: ReturnType<typeof Fastify>; c
 
   function loadSessionById(id: string): Session | undefined {
     const cached = sessions.get(id);
-    if (cached) return cached;
+    if (cached) return cached.expiresAt > now() ? cached : undefined;
     const stored = storage.loadSession(id);
-    if (!stored || stored.expiresAt < now()) { if (stored) storage.deleteSession(id); return undefined; }
+    if (!stored || stored.expiresAt <= now()) { if (stored) storage.deleteSession(id); return undefined; }
     const session: Session = {
       id: stored.id, csrf: stored.csrf, ownerScope: stored.ownerScope, actorId: stored.actorId,
       createdAt: stored.createdAt, expiresAt: stored.expiresAt,
@@ -175,7 +177,7 @@ export function createSessionSecurity(opts: { app: ReturnType<typeof Fastify>; c
     const raw = parseCookies(String(req.headers.cookie ?? ''))[SESSION_COOKIE];
     if (!raw) { errorReply(reply, 401, 'SESSION_REQUIRED', 'Open a local session first.'); return null; }
     const id = digest(raw); const session = loadSessionById(id);
-    if (!session || session.expiresAt < now()) { sessions.delete(id); storage.deleteSession(id); errorReply(reply, 401, 'SESSION_EXPIRED', 'The session expired.'); return null; }
+    if (!session || session.expiresAt <= now()) { sessions.delete(id); storage.deleteSession(id); errorReply(reply, 401, 'SESSION_EXPIRED', 'The session expired.'); return null; }
     if (requireCsrf) {
       const token = String(req.headers['x-csrf-token'] ?? '');
       if (!token || !safeEqual(token, session.csrf)) { errorReply(reply, 403, 'CSRF_INVALID', 'Refresh the session token and retry.'); return null; }

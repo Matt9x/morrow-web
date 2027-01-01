@@ -6,9 +6,9 @@ import { observeReveal } from '@/ui/scroll-stage';
 import { EditionCover, type Edition } from '../editions/Edition';
 import { islandCity, type City } from '../island3d/cities';
 
-export function FirstRun({ view, onCreate, onPasteTrip, onSample, onImport, onDiscover, onRepairSample, onReplay }: {
+export function FirstRun({ view, onCreate, onPasteTrip, onSample, onImport, onDiscover, onReplay }: {
   view: Edition; onCreate: () => void; onPasteTrip: () => void; onSample: (city: City) => void; onImport: () => void;
-  onDiscover: () => void; onRepairSample: () => void; onReplay: () => void;
+  onDiscover: () => void; onReplay: () => void;
 }) {
   const root = useRef<HTMLElement>(null);
   const [island,setIsland] = useState<City>(()=>islandCity(new URL(location.href).searchParams.get('city') ?? '') ?? 'hangzhou');

@@ -1,6 +1,6 @@
 import type Fastify from 'fastify';
 import {
-  AmapError, estimateRoutes as amapEstimateRoutes, getPlaceDetail as amapGetPlaceDetail, getWeather as amapGetWeather,
+  AmapError, createAmapPacer, estimateRoutes as amapEstimateRoutes, getPlaceDetail as amapGetPlaceDetail, getWeather as amapGetWeather,
   resolveCityCode as amapResolveCityCode, searchPlacesAround as amapSearchAround, searchPlacesText as amapSearchText,
   type AmapClientConfig, type RouteMode,
 } from '@morrow/amap';
@@ -11,17 +11,6 @@ import { placeTtlMs, routeTtlMs, weatherTtlMs, SESSION_COOKIE, type ApiConfig, t
 import { boundedSet, digest, errorReply, parseCookies, disconnectSignal, withTimeout, type Session } from '../security.ts';
 import { errorCodeOf, logError, redactSecrets } from '../errors.ts';
 
-function sleepMs(ms: number, signal: AbortSignal): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) { reject(signal.reason ?? new Error('ABORTED')); return; }
-    const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
-    timer.unref?.();
-    const onAbort = () => { clearTimeout(timer); reject(signal.reason ?? new Error('ABORTED')); };
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
 export function createMapTransports(opts: { cfg: ApiConfig; config: ApiConfig; deps: Dependencies; now: () => number; live: boolean }) {
   const { cfg, config, deps, now, live } = opts;
 
@@ -30,20 +19,7 @@ export function createMapTransports(opts: { cfg: ApiConfig; config: ApiConfig; d
   // Cross-request QPS pacing (monotonic clock, independent of injectable business clock `now`).
   const explicitQps = config.mapQps ?? (process.env.AMAP_QPS ? Number(process.env.AMAP_QPS) : undefined);
   const qps = explicitQps !== undefined && Number.isFinite(explicitQps) && explicitQps > 0 ? explicitQps : (cfg.mapQps ?? 3);
-  const minHttpIntervalMs = explicitQps !== undefined ? 1000 / qps : deps.mapFetch ? 0 : 1000 / qps;
-  let rateChain: Promise<void> = Promise.resolve();
-  let nextHttpStart = 0;
-  const beforeMapHttpRequest = (signal: AbortSignal): Promise<void> => {
-    if (minHttpIntervalMs <= 0) return Promise.resolve();
-    const scheduled = rateChain.then(async () => {
-      const current = performance.now();
-      const wait = Math.max(0, nextHttpStart - current);
-      if (wait > 0) await sleepMs(wait, signal);
-      nextHttpStart = Math.max(nextHttpStart, performance.now()) + minHttpIntervalMs;
-    });
-    rateChain = scheduled.catch(() => undefined);
-    return scheduled;
-  };
+  const beforeMapHttpRequest = createAmapPacer(explicitQps === undefined && deps.mapFetch ? 0 : qps);
 
   const amapClient = (): AmapClientConfig => ({
     key: cfg.amapWebKey ?? '', securityCode: cfg.amapSecurityCode, fetchImpl: mapFetch, now,

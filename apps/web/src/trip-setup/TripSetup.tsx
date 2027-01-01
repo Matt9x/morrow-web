@@ -141,7 +141,6 @@ export default function TripSetup({ initialTab = 'blank', onClose, onCreate, onI
   const items = parsed?.days.flatMap((day) => day.items) ?? [];
   const itemById = new Map(items.map((item) => [item.id, item]));
   const isLockedItem = (item: ItineraryItem): boolean => lockOverrides[item.id] ?? Boolean(item.suggestedProtection?.locked);
-  const lockedCount = items.filter(isLockedItem).length;
   const selectedCount = items.filter((item) => selected.has(item.id)).length;
 
   const toggleSelected = (id: string) => {

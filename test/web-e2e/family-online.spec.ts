@@ -1,3 +1,4 @@
+import { mockPlannerSync } from './planner-fixture';
 import { applyChanges, createTripDocument, localInstant, type TripDocument } from '../../packages/web-core/src/index.ts';
 import { expect, test, type Page } from '@playwright/test';
 
@@ -120,10 +121,11 @@ test('BYOK AMap powers Discovery door-to-door and Repair nearby/legs without fab
     ready: true, serverAvailable: true, modelConfigured: true, mapConfigured: true, liveEnabled: true, quotaConfirmed: true, model: 'fixture-model', reasons: [],
   } }));
   await page.route('**/api/client-config', route => route.fulfill({ json: { amapJsKey: null, amapServiceHost: '/_AMapService' } }));
+  await mockPlannerSync(page);
   await page.route('**/api/session', route => route.fulfill({ json: { csrfToken: 'fam-online-csrf', actorId: 'actor_fam' } }));
   await page.route('**/api/plan-runs', route => {
     planBodies.push(route.request().postData() ?? '');
-    return route.fulfill({ contentType: 'text/event-stream', body: 'data: ' + JSON.stringify({ type: 'done', status: 'incomplete', message: '已收到全家重排请求，需要确认首选城市。' }) + '\n\n' });
+    return route.fulfill({ contentType: 'text/event-stream', body: 'data: ' + JSON.stringify({ type: 'done', reason: 'completed', outcome: 'incomplete', message: '已收到全家重排请求，需要确认首选城市。' }) + '\n\n' });
   });
 
   // Configure browser-direct AMap key via ConnectionDrawer (zero secrets in repo; fixture key only in test route).
@@ -213,10 +215,11 @@ test('Discovery unknown city measure fills only door-to-door and mobile Agent ha
     ready: true, serverAvailable: true, modelConfigured: true, mapConfigured: true, liveEnabled: true, quotaConfirmed: true, model: 'fixture-model', reasons: [],
   } }));
   await page.route('**/api/client-config', route => route.fulfill({ json: { amapJsKey: null, amapServiceHost: '/_AMapService' } }));
+  await mockPlannerSync(page);
   await page.route('**/api/session', route => route.fulfill({ json: { csrfToken: 'mob-csrf', actorId: 'actor_mob' } }));
   await page.route('**/api/plan-runs', route => {
     planBodies.push(route.request().postData() ?? '');
-    return route.fulfill({ contentType: 'text/event-stream', body: 'data: ' + JSON.stringify({ type: 'done', status: 'incomplete', message: '已收到全家对比请求，正在整理。' }) + '\n\n' });
+    return route.fulfill({ contentType: 'text/event-stream', body: 'data: ' + JSON.stringify({ type: 'done', reason: 'completed', outcome: 'incomplete', message: '已收到全家对比请求，正在整理。' }) + '\n\n' });
   });
 
   await page.goto('/');

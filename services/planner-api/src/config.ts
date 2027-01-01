@@ -1,8 +1,7 @@
 import type { RouteMode, WeatherSummary } from '@morrow/amap';
 import type { PlaceCandidate, RouteFact } from '@morrow/web-core';
-import type { PlannerInput, PlannerResult, PlannerStream } from '@morrow/planner-engine';
+import { DEFAULT_MODEL_ID, type PlannerInput, type PlannerResult, type PlannerStream } from '@morrow/planner-engine';
 
-export const MODEL_ID = 'agnes-3.0-flash';
 export const SESSION_COOKIE = 'morrow_session';
 export const sessionTtlMs = 12 * 60 * 60 * 1000;
 export const placeTtlMs = 24 * 60 * 60 * 1000;
@@ -34,8 +33,13 @@ export type Dependencies = {
 };
 
 export function loadConfig(overrides: ApiConfig = {}, env: NodeJS.ProcessEnv = process.env): ApiConfig {
-  // Keep endpoint and key together: switching providers must never forward the previous provider's credential.
-  const genericModel = Boolean(env.MORROW_MODEL_BASE_URL || env.MORROW_MODEL_API_KEY);
+  // Never inherit a credential when just the endpoint (or the converse) is overridden.
+  // Only a legacy key may opt into its historical host without an explicit URL.
+  const model = overrides.modelBaseUrl !== undefined || overrides.modelApiKey !== undefined
+    ? overrides
+    : env.MORROW_MODEL_BASE_URL || env.MORROW_MODEL_API_KEY
+      ? { modelBaseUrl: env.MORROW_MODEL_BASE_URL, modelApiKey: env.MORROW_MODEL_API_KEY }
+      : { modelBaseUrl: env.AGNES_BASE_URL || (env.AGNES_API_KEY ? 'https://apihub.agnes-ai.com/v1' : undefined), modelApiKey: env.AGNES_API_KEY };
   const numberOr = (raw: string | undefined, fallback: number) => {
     if (raw === undefined || raw === '') return fallback;
     const n = Number(raw);
@@ -44,9 +48,8 @@ export function loadConfig(overrides: ApiConfig = {}, env: NodeJS.ProcessEnv = p
   return {
     liveEnabled: env.LIVE_ENABLED === 'true',
     quotaConfirmed: env.EXISTING_QUOTA_CONFIRMED === 'true',
-    modelApiKey: genericModel ? env.MORROW_MODEL_API_KEY : env.AGNES_API_KEY,
-    modelId: env.MORROW_MODEL_ID || MODEL_ID,
-    modelBaseUrl: genericModel ? env.MORROW_MODEL_BASE_URL : env.AGNES_BASE_URL || 'https://apihub.agnes-ai.com/v1',
+    modelApiKey: model.modelApiKey,
+    modelBaseUrl: model.modelBaseUrl,
     amapWebKey: env.AMAP_WEB_KEY,
     amapJsKey: env.AMAP_JS_KEY,
     amapSecurityCode: env.AMAP_SECURITY_CODE,
@@ -71,6 +74,7 @@ export function loadConfig(overrides: ApiConfig = {}, env: NodeJS.ProcessEnv = p
     modelOutputPricePerMillion: env.MODEL_OUTPUT_PRICE_PER_MILLION ? numberOr(env.MODEL_OUTPUT_PRICE_PER_MILLION, 0) : undefined,
     modelCostCurrency: env.MODEL_COST_CURRENCY,
     ...overrides,
+    modelId: overrides.modelId?.trim() || env.MORROW_MODEL_ID?.trim() || DEFAULT_MODEL_ID,
   };
 }
 function parseMapSessionLimit(value?: string) {

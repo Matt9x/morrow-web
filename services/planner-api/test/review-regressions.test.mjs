@@ -10,7 +10,7 @@ import { validateStream } from '@morrow/protocol';
 import { applyChanges, createSampleTrip, createTripDocument } from '@morrow/web-core';
 import { createApp } from '../src/app.ts';
 import { mergePrivateFields } from '../src/sync-projection.ts';
-import { runAgnesPlanner } from '../src/planner.ts';
+import { runGatewayPlanner } from '../src/planner.ts';
 import { computeRemainingWalk, createSemaphore, parseUserPlaceFacts } from '@morrow/planner-engine';
 import { createFrozenSandbox, replacementFactsBrief } from '../evals/sandbox.ts';
 
@@ -582,7 +582,7 @@ test('completeRoutes prioritizes explicit routeKeys mode over retained/cached tr
     if (mode === 'drive') for (const r of out) driveKeyList.push(r);
     return out;
   };
-  // factKey used by runAgnesPlanner: compute via hash same as route-query
+  // factKey used by runGatewayPlanner: compute via hash same as route-query
   const { factKey } = await import('../src/route-query.ts');
 
   const model = scriptedModel([
@@ -597,7 +597,7 @@ test('completeRoutes prioritizes explicit routeKeys mode over retained/cached tr
       ], routeSourceKeys: [],
     }]] },
   ]);
-  const result = await runAgnesPlanner({ document: doc, prompt: '改成打车', mode: 'adjust',
+  const result = await runGatewayPlanner({ document: doc, prompt: '改成打车', mode: 'adjust',
     places: new Map(), routes: new Map(), signal: new AbortController().signal,
     searchPlaces: async () => [], estimateRoutes: wrappedTransport,
   }, { apiKey: 'k', baseURL: 'https://m.invalid/v1', modelId: 'm', fetch: model.fetch });
@@ -612,7 +612,7 @@ test('completeRoutes prioritizes explicit routeKeys mode over retained/cached tr
     { calls: [['get_route', { fromPlaceId: 'P', toPlaceId: 'Z', mode: 'drive', date, departureTime: '13:00' }]] },
     { calls: [['submit_plan', { summary: '只改标题', changes: [{ kind: 'updateVisit', visitId: doc.core.visits[0].id, title: '展馆改名' }], routeSourceKeys: [] }]] },
   ]);
-  const resultB = await runAgnesPlanner({ document: doc, prompt: '返程打车', mode: 'adjust',
+  const resultB = await runGatewayPlanner({ document: doc, prompt: '返程打车', mode: 'adjust',
     places: new Map(), routes: new Map(), signal: new AbortController().signal,
     searchPlaces: async () => [], estimateRoutes: routesTransport,
   }, { apiKey: 'k', baseURL: 'https://m.invalid/v1', modelId: 'm', fetch: modelB.fetch });
@@ -628,7 +628,7 @@ test('completeRoutes never stamps missing applicableDate/departureTime onto cach
   const model = scriptedModel([
     { calls: [['submit_plan', { summary: '改标题', changes: [{ kind: 'updateVisit', visitId: doc.core.visits[0].id, title: '新标题' }], routeSourceKeys: [] }]] },
   ]);
-  const result = await runAgnesPlanner({ document: doc, prompt: 'x', mode: 'adjust',
+  const result = await runGatewayPlanner({ document: doc, prompt: 'x', mode: 'adjust',
     places: new Map(), routes: new Map([[JSON.stringify(fakeUndated), fakeUndated]]), signal: new AbortController().signal,
     searchPlaces: async () => [], estimateRoutes: async (from, to, mode, day, _s, time) => [mkLeg(from.id, to.id, mode, time ?? '09:00', 20)],
   }, { apiKey: 'k', baseURL: 'https://m.invalid/v1', modelId: 'm', fetch: model.fetch });
@@ -671,7 +671,7 @@ test('streamText with finishReason length/other after a repairable first proposa
       { id: 'c2', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [{ index: 0, delta: {}, finish_reason: 'length' }], usage: { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 } },
     ]);
   };
-  const result = await runAgnesPlanner({ document: doc, prompt: '调整离开时间', mode: 'adjust',
+  const result = await runGatewayPlanner({ document: doc, prompt: '调整离开时间', mode: 'adjust',
     places: new Map(), routes: new Map(), signal: new AbortController().signal, searchPlaces: async () => [],
     estimateRoutes: async (from, to, mode, day, _s, time) => [mkLeg(from.id, to.id, mode, time ?? '09:00', 20)] },
   { apiKey: 'k', baseURL: 'https://m.invalid/v1', modelId: 'm', fetch },

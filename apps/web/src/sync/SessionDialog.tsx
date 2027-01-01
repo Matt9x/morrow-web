@@ -32,7 +32,7 @@ export function SessionDialog({ initialActorId = '', busy, error, requiresCode =
     onSubmit(code, actorId.trim());
   };
 
-  return <NativeDialog labelledBy="session-login-title" className="compact-dialog session-dialog" onClose={onClose}>
+  return <NativeDialog labelledBy="session-login-title" className="compact-dialog session-dialog" onClose={onClose} busy={busy}>
     <header>
       <div>
         <span className="sync-kicker">LAN SESSION</span>

@@ -84,6 +84,7 @@ export function canAccessConversation(
 ): boolean {
   const trip = findResourceTrip(ownerScope, conversationId, storage, tripIndex);
   if (trip) return access === 'write' ? canWriteTripDocument(trip, session) : canAccessTripDocument(trip, session);
+  if (storage.isTripDeleted(ownerScope, conversationId)) return false;
   const conversation = storage.getConversation(ownerScope, conversationId);
   if (!conversation) return true; // New conversation namespace with no prior messages; nothing to disclose or overwrite.
   if (conversation.actorId) return conversation.actorId === session.actorId;
@@ -96,7 +97,7 @@ export function canAccessTripResource(
   access: ResourceAccess = 'read', tripIndex?: TripLookupIndex,
 ): boolean {
   const trip = findResourceTrip(ownerScope, tripOrDocId, storage, tripIndex);
-  if (!trip) return true;
+  if (!trip) return !tripOrDocId || !storage.isTripDeleted(ownerScope, tripOrDocId);
   return access === 'write' ? canWriteTripDocument(trip, session) : canAccessTripDocument(trip, session);
 }
 

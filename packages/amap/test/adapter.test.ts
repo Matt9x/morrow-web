@@ -88,6 +88,17 @@ describe('shared AMap adapter', () => {
     });
   });
 
+  it('exposes the real HTTP status for rejected, malformed and logical error responses', async () => {
+    for (const [status, body, code] of [
+      [504, 'gateway timeout', 'MAP_UPSTREAM'], [429, '{}', 'MAP_RATE_LIMITED'], [401, '{}', 'MAP_AUTH_FAILED'],
+      [200, 'invalid JSON', 'MAP_BAD_RESPONSE'], [200, '{"status":"0","infocode":"10003"}', 'MAP_QUOTA_EXCEEDED'],
+    ] as const) {
+      const cfg = client(async () => new Response(body, { status }), { maxRetries: 0 });
+      await expect(searchPlacesText(cfg, { city: '杭州', query: '西湖', signal: new AbortController().signal }))
+        .rejects.toMatchObject({ code, httpStatus: status, upstreamStatus: status });
+    }
+  });
+
   it('does not invent cost, opening hours or venue-internal walk when POI metadata lacks them', () => {
     const bare: PlaceCandidate = { ...base, id: 'x', name: '无名茶馆', coordinate: null, address: null, adcode: null };
     const facts = derivePlaceFacts(bare);

@@ -1,9 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createSampleTrip, type TripDocument } from '@morrow/web-core';
-import { readConnections } from '../connections/config';
+import { createSampleTrip, exportBackup, type PlanProposal, type TripDocument } from '@morrow/web-core';
+import { readConnections, type Connections } from '../connections/config';
+import { conversationMessagesHash, readConversationSyncMeta, turnsToSyncMessages } from '../providers/sync';
+import { planInBrowser } from '../providers/browser';
 import { saveLocalTurns } from '../workbench/shared';
 import type { Turn } from '../conversation/Conversation';
 import { useAssistantRunner } from './useAssistantRunner';
+import { useTripWorkspace } from './useTripWorkspace';
+import { IDBFactory } from 'fake-indexeddb';
 import { useLanSync } from './useLanSync';
 
 type HookMethods = {
@@ -14,6 +18,8 @@ type HookMethods = {
   useMemo: (...args: any[]) => any;
   useCallback: (...args: any[]) => any;
 };
+
+vi.mock('../providers/browser', () => ({ planInBrowser: vi.fn() }));
 
 const reactHooks = vi.hoisted(() => ({ current: null as HookMethods | null }));
 
@@ -251,7 +257,7 @@ describe('P0 cross-trip conversation isolation during fast Trip A -> Trip B swit
     }
   }
 
-  function mountPair(tripA: TripDocument, tripB: TripDocument, overrides: { store?: unknown; proposal?: unknown } = {}) {
+  function mountPair(tripA: TripDocument, tripB: TripDocument, overrides: { store?: unknown; proposal?: unknown; gateway?: boolean; connections?: Connections } = {}) {
     let activeDoc: TripDocument | null = tripA;
     const currentTrip: { current: TripDocument | null } = { current: tripA };
     const sharedRefs = {
@@ -259,9 +265,9 @@ describe('P0 cross-trip conversation isolation during fast Trip A -> Trip B swit
       searchController: { current: null as AbortController | null },
       routeController: { current: null as AbortController | null },
       csrfTokenRef: { current: '' }, sessionReadyRef: { current: false }, sessionActorIdRef: { current: '' },
-      gatewayModelRef: { current: false }, scheduleSyncPushRef: { current: noop as (doc: TripDocument) => void },
+      gatewayModelRef: { current: overrides.gateway ?? false }, scheduleSyncPushRef: { current: noop as (doc: TripDocument) => void },
     };
-    const connections = readConnections();
+    const connections = overrides.connections ?? readConnections();
     const harness = createHookHarness(() => {
       const runner = useAssistantRunner({
         doc: activeDoc, currentDay: activeDoc?.core.days[0], dayIndex: 0, loadState: 'ready', store: (overrides.store ?? null) as never,
@@ -290,6 +296,66 @@ describe('P0 cross-trip conversation isolation during fast Trip A -> Trip B swit
     };
     return { harness, switchTo, runner: () => harness.latest as RunnerReturn };
   }
+
+  it('reuses the exact gateway clarification as history and skips a stale duplicate conversation PUT after acknowledgement', async () => {
+    const trip = createSampleTrip('杭州', 1);
+    const server = createRemoteConversationServer();
+    const questions: Array<{ prompt: string; dayIndex: number; history?: unknown[] }> = [];
+    const reply = '选择节奏？\n1. 轻松；2. 紧凑';
+    vi.stubGlobal('matchMedia', () => ({ matches: false }));
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input !== '/api/plan-runs') return server.fetchMock(input, init);
+      questions.push(JSON.parse(String(init?.body)));
+      const events = [
+        { type: 'card', index: 0, card: { kind: 'choices', prompt: '选择节奏？', options: ['轻松', '紧凑'], multi: false } },
+        { type: 'done', reason: 'completed', outcome: 'needs_input', message: reply, conversationVersion: questions.length },
+      ];
+      return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''));
+    });
+    const { harness, runner } = mountPair(trip, createSampleTrip('上海', 1), { gateway: true });
+    harness.mount();
+    await settle(harness, 100);
+    await runner().runPlan('调整行程');
+    harness.flush();
+    await settle(harness);
+    const firstTurn = [{ role: 'user' as const, content: '调整行程' }, { role: 'assistant' as const, content: reply }];
+    expect(questions[0]).toMatchObject({ prompt: '调整行程', dayIndex: 0 });
+    expect(turnsToSyncMessages(runner().turns)).toEqual(firstTurn);
+    expect(readConversationSyncMeta(trip.id)).toEqual({ version: 1, hash: conversationMessagesHash(firstTurn) });
+    expect(server.puts).toEqual([]);
+    await runner().runPlan('轻松');
+    expect(questions[1]?.history).toEqual(firstTurn);
+    harness.unmount();
+  });
+
+  it('bounds each history message and displays a tool-only direct reply immediately even without a gateway', async () => {
+    const trip = createSampleTrip('杭州', 1);
+    saveLocalTurns(trip.id, [{ question: '问'.repeat(5100), reply: '答'.repeat(5300), detail: '' }]);
+    vi.stubGlobal('matchMedia', () => ({ matches: false }));
+    vi.stubGlobal('fetch', createRemoteConversationServer().fetchMock);
+    const validation = { status: 'DRAFT' as const, findings: [] };
+    vi.mocked(planInBrowser).mockResolvedValueOnce({
+      proposal: { id: 'sample', baseRevision: 0, createdAt: '2030-01-01T00:00:00Z', expiresAt: '2030-01-01T00:10:00Z',
+        summary: '无变更', changes: [], sources: [], validation },
+      validation, alternatives: [], reply: '', clarifications: [{ question: '去哪里？', choices: ['公园', '博物馆'], multi: false }],
+      statusEvents: [{ status: 'repair_finished', message: '待确认', at: '2030-01-01T00:00:00Z' }],
+    });
+    const { harness, runner } = mountPair(trip, createSampleTrip('上海', 1), {
+      connections: { baseURL: 'https://model.invalid/v1', model: 'test', apiKey: 'test', amapKey: '' },
+    });
+    harness.mount();
+    await settle(harness, 100);
+    const request = runner().runPlan('调整行程');
+    await vi.advanceTimersByTimeAsync(0);
+    harness.flush();
+    expect(vi.mocked(planInBrowser).mock.calls.at(-1)?.[6]?.history).toEqual([
+      { role: 'user', content: '问'.repeat(4000) }, { role: 'assistant', content: '答'.repeat(4000) },
+    ]);
+    expect(runner().turns.at(-1)?.reply).toBe('去哪里？\n1. 公园；2. 博物馆');
+    expect(runner().localTraceRuns.at(-1)?.statusEvents?.[0]?.message).toBe('待确认');
+    await request;
+    harness.unmount();
+  });
 
   it('keeps turns, turnsDocId and turnsRef on Trip B immediately on switch and never writes Trip A turns to Trip B locally or remotely', async () => {
     const tripA = createSampleTrip('杭州', 1);
@@ -453,5 +519,106 @@ describe('P0 cross-trip conversation isolation during fast Trip A -> Trip B swit
     const storedB = JSON.parse(storageMap.get(`morrow.turns.${tripB.id}`) ?? '[]') as Turn[];
     expect(storedB.some(t => t.status === '已应用')).toBe(false);
     harness.unmount();
+  });
+});
+
+
+describe('workspace lifecycle and sync queue', () => {
+  afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+  it('reads the CSRF token at dispatch, refreshes on rotation and requests login after expiry', async () => {
+    const events = new EventTarget();
+    vi.stubGlobal('window', events);
+    const currentTrip = { current: createSampleTrip('上海', 1) };
+    currentTrip.current.core.trip.members.push({ actorId: 'alice', role: 'editor', active: true });
+    const csrfTokenRef = { current: 'old' }, sessionReadyRef = { current: true }, sessionActorIdRef = { current: 'alice' };
+    let token = 'old';
+    const headers: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === '/api/session') return Response.json(token ? { authenticated: true, actorId: 'alice', csrfToken: token }
+        : { authenticated: false, requiresCode: true });
+      if (init?.method === 'PUT') {
+        headers.push(new Headers(init.headers).get('X-CSRF-Token')!);
+        return Response.json({ document: currentTrip.current, revision: 1 });
+      }
+      return Response.json({});
+    }));
+    const opts: Parameters<typeof useLanSync>[0] = {
+      store: null, doc: currentTrip.current, currentTrip, turns: [], setTurns: noop, turnsRef: { current: [] },
+      turnsDocId: { current: undefined }, busy: false, csrfTokenRef, sessionReadyRef, sessionActorIdRef,
+      setDoc: noop, setTrips: noop, setLastOp: noop, setDayId: noop, setProposal: noop,
+      setSettingsOpen: noop, setMenuOpen: noop, setFeedback: noop,
+    };
+    const harness = createHookHarness(() => useLanSync(opts));
+    const sync = () => harness.latest as ReturnType<typeof useLanSync>;
+    harness.mount();
+    try {
+      await vi.waitFor(() => { harness.flush(); expect(sync().sessionReady).toBe(true); });
+      const queued = sync().scheduleSyncPush(currentTrip.current);
+      csrfTokenRef.current = 'new';
+      await queued;
+      expect(headers).toEqual(['new']);
+      token = 'rotated'; events.dispatchEvent(new Event('morrow:session-invalid'));
+      await vi.waitFor(() => { harness.flush(); expect(sync().csrfToken).toBe('rotated'); });
+      expect(csrfTokenRef.current).toBe('rotated');
+      token = ''; events.dispatchEvent(new Event('morrow:session-invalid'));
+      await vi.waitFor(() => { harness.flush(); expect(sync().sessionDialogOpen).toBe(true); });
+      expect(sessionReadyRef.current).toBe(false); expect(csrfTokenRef.current).toBe('');
+    } finally { harness.unmount(); }
+  });
+
+  it('serializes protection, form and collection writes and restores the latest undo after reopening', async () => {
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    vi.stubGlobal('location', { href: 'http://localhost/' });
+    vi.stubGlobal('window', Object.assign(new EventTarget(), { setTimeout, clearTimeout }));
+    const pushes: TripDocument[] = [];
+    const feedback = vi.fn();
+    const currentTrip: { current: TripDocument | null } = { current: null };
+    const opts: Parameters<typeof useTripWorkspace>[0] = {
+      view: 'classic', dayId: '', setDayId: noop, setCreateTab: noop, setFamilyPane: noop, setMenuOpen: noop,
+      setFocusedStop: noop, setError: noop, setFeedback: feedback, setImportError: noop, abortRef: { current: null },
+      currentTrip, sessionReadyRef: { current: true }, sessionActorIdRef: { current: 'alice' }, boundActorRef: { current: 'alice' },
+      busy: false, setProposal: noop, setTrace: noop, setTempUnlocks: noop, scheduleSyncPushRef: { current: doc => { pushes.push(doc); } },
+    };
+    const harness = createHookHarness(() => useTripWorkspace(opts));
+    const workspace = () => harness.latest as ReturnType<typeof useTripWorkspace>;
+    harness.mount();
+    try {
+      await vi.waitFor(() => { harness.flush(); expect(workspace().loadState).toBe('ready'); });
+      const first = await workspace().persist(createSampleTrip('杭州', 1), null);
+      harness.flush();
+      expect(first.core.trip.creatorId).toBe('alice'); expect(pushes).toHaveLength(1);
+      const visitId = first.core.visits[0]!.id;
+      opts.boundActorRef.current = 'not-a-member';
+      await expect(workspace().saveEdits([{ kind: 'upsertPrivateNote', body: 'wrong identity' }])).rejects.toThrow('不是行程成员');
+      opts.boundActorRef.current = 'alice';
+      const writes = await Promise.all([
+        workspace().setProtection(visitId, true, 'manual'),
+        workspace().saveEdits([{ kind: 'upsertPrivateNote', body: 'only mine' }]),
+        workspace().edit([{ kind: 'upsertChecklistItem', scope: 'private', category: '物品', label: '帽子' }]),
+      ]);
+      harness.flush();
+      expect(writes).toEqual([true, undefined, true]);
+      expect(pushes.map(d => d.revision)).toEqual([0, 1, 2, 3]);
+      expect(workspace().doc!.core.privateNotes[0]?.body).toBe('only mine');
+      expect(workspace().doc!.visitDetails[visitId]?.protection?.locked).toBe(true);
+      const last = workspace().lastOp;
+      expect(last).toBeTruthy();
+      harness.unmount();
+      const reopened = createHookHarness(() => useTripWorkspace(opts));
+      try {
+        reopened.mount();
+        await vi.waitFor(() => { reopened.flush(); expect((reopened.latest as ReturnType<typeof useTripWorkspace>).lastOp).toBe(last); });
+        const restored = reopened.latest as ReturnType<typeof useTripWorkspace>;
+        vi.spyOn(restored.store!, 'applyProposal').mockResolvedValueOnce(restored.doc!);
+        await restored.confirmRepair({} as PlanProposal);
+        expect(feedback).toHaveBeenLastCalledWith('改程成功');
+        const backup = new File([exportBackup(restored.doc!)], 'trip.json', { type: 'application/json' });
+        await restored.importJson(backup);
+        expect(pushes.at(-1)?.id).not.toBe(first.id);
+        expect(pushes.at(-1)?.core.trip.creatorId).toBe('alice');
+        expect(pushes).toHaveLength(6);
+      } finally { reopened.unmount(); }
+    } finally { harness.unmount(); }
   });
 });

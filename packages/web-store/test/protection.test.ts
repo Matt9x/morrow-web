@@ -51,6 +51,7 @@ describe('local protection transactions', () => {
     store.close();
 
     const reopened = await openTripStore();
+    expect(await reopened.lastUndoableOp(original.id)).toBe('lock-1');
     expect((await reopened.get(original.id))!.visitDetails[visitId]!.protection).toEqual({ locked: true, reason: 'booking' });
     const unlocked = await reopened.setProtection(original.id, { kind: 'SET_STOP_PROTECTION', visitId, locked: false }, { opId: 'unlock-1' });
     expect(unlocked.visitDetails[visitId]!.protection).toBeUndefined();
@@ -145,6 +146,7 @@ it('a one-off exception applies and keeps the lock in a single undoable transact
   await expect(store.applyProposal(saved.id, update, { opId: 'without-permission' })).rejects.toThrow('PROPOSAL_REJECTED');
   const changed = await store.applyProposal(saved.id, update, { opId: 'confirm', unlockOnce: [visitId] });
   expect(changed.revision).toBe(locked.revision + 1);
+  expect(await store.lastUndoableOp(saved.id)).toBe('confirm');
   expect(changed.visitDetails[visitId]!.protection).toEqual(locked.visitDetails[visitId]!.protection);
   expect(changed.core.visits[0]!.title).toBe('更名后的展馆');
   const restored = await store.undo(saved.id, 'undo-confirm');

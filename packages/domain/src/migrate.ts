@@ -67,9 +67,3 @@ export function migrateSnapshotV1ToV2(value: unknown): TripSnapshot {
   };
   return migrated as TripSnapshot;
 }
-
-/** Downgrade is intentionally unsupported: dropping v2-only collections would
- *  silently discard user data. */
-export function migrateSnapshotV2ToV1(): never {
-  throw new SnapshotMigrationError('downgrade from schemaVersion 2 to 1 is not supported');
-}

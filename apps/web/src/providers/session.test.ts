@@ -171,3 +171,15 @@ describe('checkSession (GET /api/session read-only probe)', () => {
     expect(result).toEqual({ authenticated: false, requiresCode: false, localRequest: false });
   });
 });
+
+
+it('logout is a credentialed CSRF-protected DELETE without an instance code', async () => {
+  const { endSession } = await import('./session');
+  const fetchMock = vi.fn().mockResolvedValueOnce(Response.json({ authenticated: false }))
+    .mockResolvedValueOnce(new Response(null, { status: 401 }));
+  vi.stubGlobal('fetch', fetchMock);
+  await endSession('current'); await endSession('expired');
+  expect(fetchMock.mock.calls[0]).toEqual(['/api/session', {
+    method: 'DELETE', credentials: 'same-origin', redirect: 'error', headers: { 'X-CSRF-Token': 'current' },
+  }]);
+});

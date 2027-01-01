@@ -43,6 +43,7 @@ export type BrowserTraceRecord = {
   model: string;
   prompt: string;
   toolCalls: unknown[];
+  statusEvents?: Array<{ status: string; message: string; at: string }>;
   usage?: unknown;
   outcome?: string;
 };
@@ -248,7 +249,7 @@ export function normalizeAgentRunTrace(input: unknown, fallback: Partial<Normali
 export function normalizeBrowserRunTrace(record: BrowserTraceRecord, extraSecrets?: readonly string[]): NormalizedRunTrace {
   return normalizeAgentRunTrace({
     runId: record.runId, startedAt: record.startedAt, durationMs: record.durationMs, outcome: record.outcome ?? 'proposal_ready',
-    model: record.model, prompt: record.prompt, toolCalls: record.toolCalls, usage: record.usage, estimatedCost: null,
+    model: record.model, prompt: record.prompt, toolCalls: record.toolCalls, statusEvents: record.statusEvents, usage: record.usage, estimatedCost: null,
   }, { runId: record.runId, durationMs: record.durationMs, startedAt: record.startedAt, model: record.model, prompt: record.prompt }, extraSecrets);
 }
 

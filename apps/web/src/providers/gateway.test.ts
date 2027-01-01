@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createSampleTrip, type PlanProposal } from '@morrow/web-core';
 import type { StreamEvent } from '@morrow/protocol';
-import { planViaGateway } from './gateway.ts';
+import { gatewayRequest, planViaGateway } from './gateway.ts';
 
 function streamResponse(frames: string[]): Response {
   const encoder = new TextEncoder();
@@ -20,19 +20,34 @@ function streamResponse(frames: string[]): Response {
 
 function dataFrame(event: unknown): string { return `data: ${JSON.stringify(event)}\n\n`; }
 
-function makeProposal(id: string, placeId: string, summary: string): PlanProposal {
-  return {
-    id, baseRevision: 0, createdAt: '2030-01-01T00:00:00.000Z', expiresAt: '2030-01-01T00:15:00.000Z', summary,
-    changes: [{ kind: 'addVisit', dayId: 'day-placeholder', placeId: undefined as never, title: summary,
-      place: { id: placeId, name: summary, coordinate: null, address: null, adcode: null, provenance: 'USER', retrievedAt: null, expiresAt: null, applicableDate: null, estimated: true },
-      timing: null, minimumStayMinutes: null, costMinor: null } as never],
-    sources: [], validation: { status: 'DRAFT', findings: [] },
-  };
-}
-
 afterEach(() => vi.unstubAllGlobals());
 
 describe('gateway canonical protocol client', () => {
+  it.each([[401, 'SESSION_EXPIRED'], [403, 'CSRF_INVALID']] as const)('requests a session probe on HTTP %d without replaying a POST', async (status, code) => {
+    const dispatchEvent = vi.fn();
+    const send = vi.fn(async () => Response.json({ error: { code } }, { status }));
+    vi.stubGlobal('window', { dispatchEvent });
+    vi.stubGlobal('fetch', send);
+    await expect(gatewayRequest('plan-runs', 'old', {}, new AbortController().signal)).rejects.toThrow('重新登录');
+    expect(dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'morrow:session-invalid' }));
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps trip access denial separate from expired credentials', async () => {
+    const dispatchEvent = vi.fn();
+    vi.stubGlobal('window', { dispatchEvent });
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: { code: 'NOT_AUTHORIZED' } }, { status: 403 })));
+    await expect(gatewayRequest('plan-runs', 'valid', {}, new AbortController().signal)).rejects.toThrow('权限');
+    expect(dispatchEvent).not.toHaveBeenCalled();
+  });
+
+  it('rejects legacy frames rather than accepting a mixed-version preview', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => streamResponse([dataFrame({ type: 'started' }), dataFrame({ type: 'done', reason: 'completed' })])));
+    const noop = () => undefined;
+    await expect(planViaGateway(createSampleTrip('杭州', 1), 'valid', 'x', new AbortController().signal,
+      { onRun: noop, onStatus: noop, onTrace: noop, onPreview: noop })).rejects.toThrow(/unknown event type/);
+  });
+
   it('streams tokens and usage and returns a clickable ChoicesCard without emitting a proposal', async () => {
     const doc = createSampleTrip('杭州', 1);
     const frames = [
@@ -45,7 +60,7 @@ describe('gateway canonical protocol client', () => {
       dataFrame({ type: 'card', index: 0, card: { kind: 'choices', prompt: '选择节奏？', options: ['轻松', '紧凑'], multi: false }, runId: 'r1' }),
       dataFrame({ type: 'token', text: '一下', runId: 'r1' }),
       dataFrame({ type: 'usage', usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 }, runId: 'r1' }),
-      dataFrame({ type: 'done', reason: 'completed', outcome: 'needs_input', runId: 'r1', message: '选择节奏？' }),
+      dataFrame({ type: 'done', reason: 'completed', outcome: 'needs_input', runId: 'r1', message: '选择节奏？\n1. 轻松；2. 紧凑', conversationVersion: 2 }),
     ];
     const fetchMock = vi.fn(async () => streamResponse(frames));
     vi.stubGlobal('fetch', fetchMock);
@@ -58,8 +73,30 @@ describe('gateway canonical protocol client', () => {
     expect(usages).toEqual([{ promptTokens: 10, completionTokens: 5, totalTokens: 15 }]);
     expect(result.proposal).toBeUndefined();
     expect(result.clarification).toEqual({ kind: 'choices', prompt: '选择节奏？', options: ['轻松', '紧凑'], multi: false });
-    expect(result.reply).toContain('选择节奏');
+    expect(result.reply).toBe('选择节奏？\n1. 轻松；2. 紧凑');
+    expect(result.conversationVersion).toBe(2);
     expect(statuses.length).toBeGreaterThan(0);
+  });
+
+  it('forwards each sources frame, preserving evidence order, and bounds long history entries', async () => {
+    const doc = createSampleTrip('杭州', 1);
+    const evidence = ['A', 'B'].map(id => ({ id, kind: 'AMAP_ROUTE', description: `路线 ${id}`, retrievedAt: null, expiresAt: null }));
+    const frames = [
+      ...evidence.map(item => dataFrame({ type: 'sources', items: [item] })),
+      dataFrame({ type: 'done', reason: 'completed', outcome: 'incomplete' }),
+    ];
+    const send = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => streamResponse(frames));
+    vi.stubGlobal('fetch', send);
+    const noop = () => undefined;
+    const onSources = vi.fn();
+    const result = await planViaGateway(doc, 'csrf', '继续', new AbortController().signal,
+      { onRun: noop, onStatus: noop, onTrace: noop, onPreview: noop, onSources },
+      { dayIndex: 0, history: [{ role: 'user', content: '问'.repeat(4001) }, { role: 'assistant', content: '答'.repeat(4200) }] });
+    expect(result.sources).toEqual(evidence);
+    expect(onSources.mock.calls).toEqual([[[evidence[0]]], [[evidence[1]]]]);
+    expect(JSON.parse(String(send.mock.calls[0]![1]?.body))).toMatchObject({ dayIndex: 0, prompt: '继续', history: [
+      { role: 'user', content: '问'.repeat(4000) }, { role: 'assistant', content: '答'.repeat(4000) },
+    ] });
   });
 
   it('collects PlanCard primary + alternatives, forwards history and strips private fields', async () => {
