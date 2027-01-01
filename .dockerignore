@@ -2,6 +2,7 @@
 **/.pnpm-store
 **/.cache
 **/dist
+**/dist-demo
 .git
 .agents
 work
@@ -10,8 +11,11 @@ reference
 .env
 .env.*
 !.env.example
+.data
+**/*.sqlite*
 **/*.db
 **/*.keystore
 **/*.jks
+eval-results
 test-results
 playwright-report

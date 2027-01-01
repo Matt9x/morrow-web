@@ -97,12 +97,6 @@ def public_names():
 
 
 def read_public(name):
-    # The downloadable sample is generated without enumerating or opening local configuration.
-    if name == ".env.example":
-        return ("# Optional server-side configuration for a self-hosted instance.\n"
-                "LIVE_ENABLED=false\nEXISTING_QUOTA_CONFIRMED=false\n"
-                "MORROW_MODEL_ID=agnes-3.0-flash\nMORROW_MODEL_BASE_URL=\nMORROW_MODEL_API_KEY=\n"
-                "AMAP_WEB_KEY=\nAMAP_JS_KEY=\nAMAP_SECURITY_CODE=\n").encode()
     if name == ".npmrc":
         return b"registry=https://registry.npmjs.org/\nstore-dir=.pnpm-store\nmanage-package-manager-versions=false\n"
     if name == ".gitattributes":

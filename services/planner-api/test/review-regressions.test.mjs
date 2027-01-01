@@ -175,6 +175,28 @@ test('Dockerfile copies every workspace package before pnpm install and public-f
   assert.equal(result.status, 0, result.stderr);
 });
 
+test('release-source.py packages the full repository .env.example verbatim (no legacy hardcoded override)', () => {
+  const script = resolve(root, 'scripts/release-source.py');
+  const probe = [
+    'import importlib.util, sys',
+    'spec = importlib.util.spec_from_file_location("release_source", sys.argv[1])',
+    'mod = importlib.util.module_from_spec(spec)',
+    'spec.loader.exec_module(mod)',
+    'sys.stdout.buffer.write(mod.read_public(".env.example"))',
+  ].join('; ');
+  let result = null;
+  for (const [cmd, prefix] of [['python', []], ['python3', []], ['py', ['-3']]]) {
+    const r = spawnSync(cmd, [...prefix, '-c', probe, script], { encoding: 'buffer', maxBuffer: 4 * 1024 * 1024 });
+    if (r.error?.code === 'ENOENT') continue;
+    result = r; break;
+  }
+  assert.ok(result, 'Python 3 available to run release-source.py read_public');
+  assert.equal(result.status, 0, result.stderr?.toString('utf8'));
+  const rootEnv = readFileSync(resolve(root, '.env.example'), 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  assert.equal(result.stdout.toString('utf8'), rootEnv, 'packaged .env.example must match the repository root .env.example');
+  assert.ok(rootEnv.trimEnd().split('\n').length > 8, 'repository .env.example must stay the full template, not the legacy 8-line override');
+});
+
 test('compose bridge-gateway peer IP with localhost Host can create session when TRUST_CONTAINER_PROXY=true, without weakening LAN', async () => {
   // Inside compose: ALLOW_LAN=false, TRUST_CONTAINER_PROXY=true; container sees docker gateway IP.
   const dockerApp = await createApp({ logger: false, trustContainerProxy: true, allowLan: false });

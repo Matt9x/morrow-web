@@ -1,7 +1,7 @@
 import Fastify from 'fastify';
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
-import { extname, resolve, sep } from 'node:path';
+import { extname, relative, resolve, sep } from 'node:path';
 import type { StreamEvent } from '@morrow/protocol';
 import { allLiveConfigured, loadConfig, maxBodyBytes, type ApiConfig, type Dependencies } from './config.ts';
 import { createSessionSecurity, defaultHostAllowed, errorReply, requestOriginAllowed } from './security.ts';
@@ -85,9 +85,12 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
       if (req.url.startsWith('/api/') || req.url.startsWith('/_AMapService/')) return errorReply(reply, 404, 'NOT_FOUND', 'Not found.');
       let requested: string;
       try {
-        requested = decodeURIComponent(String(req.url ?? '').split('?')[0] || '/');
+        requested = decodeURIComponent(String(req.url ?? '').split('?')[0] || '/').replace(/\\/g, '/');
+        if (!requested.startsWith('/')) requested = `/${requested}`;
         if (requested.endsWith('/')) requested = `${requested}index.html`; // '/' and '/?view=rail' -> '/index.html'
       } catch { return errorReply(reply, 400, 'BAD_PATH', 'Invalid path.'); }
+      // Resolve the decoded request path as-is (no posix.normalize) so '..' segments escaping the static root
+      // are rejected with 404 instead of being clamped back onto /index.html or /sw.js.
       const target = resolve(root, `.${requested}`);
       if (!target.startsWith(`${root}${sep}`) && target !== resolve(root, 'index.html')) return errorReply(reply, 404, 'NOT_FOUND', 'Not found.');
       try {
@@ -95,15 +98,20 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
         const file = info.isFile() ? target : resolve(root, 'index.html');
         const fileInfo = info.isFile() ? info : await stat(file);
         const etag = `W/"${fileInfo.size.toString(16)}-${Math.trunc(fileInfo.mtimeMs).toString(16)}"`;
-        const isHtml = extname(file) === '.html';
-        const isPwaMetadata = ['/sw.js', '/manifest.webmanifest', '/pwa-manifest.json'].includes(requested);
-        const cacheControl = isHtml || isPwaMetadata ? 'no-cache' : requested.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'public, max-age=86400';
+        // Derive the canonical path from the resolved file so dot segments, duplicate slashes, encoded characters
+        // and case variants (on case-insensitive filesystems) all get the same cache policy.
+        const rel = `/${relative(root, file).replace(/\\/g, '/')}`;
+        const relLower = rel.toLowerCase();
+        const ext = extname(file).toLowerCase();
+        const isHtml = ext === '.html';
+        const isPwaMetadata = ['/sw.js', '/manifest.webmanifest', '/pwa-manifest.json'].includes(relLower);
+        const cacheControl = isHtml || isPwaMetadata ? 'no-cache' : relLower.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'public, max-age=86400';
         reply.header('ETag', etag).header('Cache-Control', cacheControl);
         if (req.headers['if-none-match'] && String(req.headers['if-none-match']).split(',').map(s => s.trim()).includes(etag)) {
           return reply.code(304).send();
         }
-        const types: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.webmanifest': 'application/manifest+json; charset=utf-8', '.json': 'application/json; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.glb': 'model/gltf-binary', '.webp': 'image/webp', '.woff2': 'font/woff2', '.woff': 'font/woff' };
-        reply.type(types[extname(file)] ?? 'application/octet-stream');
+        const types: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.txt': 'text/plain; charset=utf-8', '.webmanifest': 'application/manifest+json; charset=utf-8', '.json': 'application/json; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.glb': 'model/gltf-binary', '.webp': 'image/webp', '.woff2': 'font/woff2', '.woff': 'font/woff' };
+        reply.type(types[ext] ?? 'application/octet-stream');
         reply.header('Content-Length', String(fileInfo.size));
         return reply.send(createReadStream(file));
       } catch { return errorReply(reply, 404, 'NOT_FOUND', 'Not found.'); }
