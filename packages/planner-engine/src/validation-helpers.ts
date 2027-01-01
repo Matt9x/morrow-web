@@ -1,4 +1,4 @@
-import { applyChanges, isLocked, localInstant, protectedAnchorFindings, readProtection, routeLegAt, tripClock } from '@morrow/web-core';
+import { applyChanges, DEFAULT_CURRENCY, isLocked, localInstant, protectedAnchorFindings, readProtection, routeLegAt, tripClock } from '@morrow/web-core';
 import type { PlanChange, RouteFact, TripDocument, ValidationFinding, ValidationResult } from '@morrow/web-core';
 
 export class CandidateInputError extends Error {
@@ -83,6 +83,29 @@ export function repairContext(document: TripDocument, changes: PlanChange[], fai
   const timeZone = document.core.trip.timeZone;
   const clock = (value: string | number) => tripClock(typeof value === 'number' ? new Date(value).toISOString() : value, timeZone);
   const minuteDiff = (a: string, b: string) => (Date.parse(b) - Date.parse(a)) / 60_000;
+  // Budget is a trip-wide constraint: combine hotel + all visits + transport fares across ALL days once,
+  // never one day's transport fare mixed into multi-day hotel and ticket totals.
+  let tripFareMinor = 0; let tripFareKnown = true;
+  for (const d of candidate.core.days) {
+    const details = candidate.dayDetails[d.id];
+    // Missing anchors, incomplete legs or non-contiguous legSlots mean some segment fares are simply absent from the sum.
+    const routesComplete = Boolean(details?.anchor && details.endAnchor) &&
+      details!.legs.length === d.visitIds.length + 1 && !details!.legSlots?.some((slot, i) => slot !== i);
+    if (!details || !routesComplete) { tripFareKnown = false; continue; }
+    for (const leg of details.legs) {
+      // Tolls per vehicle are never multiplied by passenger count or treated as full driving fare.
+      if (leg.mode === 'drive') { tripFareKnown = false; continue; }
+      if (leg.fareMinor === null || (leg.provenance === 'AMAP' && candidate.core.trip.currency !== DEFAULT_CURRENCY && leg.fareMinor > 0)) tripFareKnown = false;
+      else tripFareMinor += leg.fareMinor;
+    }
+  }
+  let totalCostMinor = candidate.request.hotelCostMinor ?? 0;
+  let costKnown = candidate.request.hotelCostMinor !== null && tripFareKnown;
+  for (const v of candidate.core.visits) {
+    const c = candidate.visitDetails[v.id]?.costMinor;
+    if (c == null) costKnown = false; else totalCostMinor += c * candidate.request.people;
+  }
+  totalCostMinor += tripFareMinor * candidate.request.people;
   const dayResults = candidate.core.days.filter(day => involvedDays.has(day.id) || affected.has(day.id) || day.visitIds.some(v => affected.has(v))).map(day => {
     const details = candidate.dayDetails[day.id];
     const visits = day.visitIds.map(id => candidate.core.visits.find(v => v.id === id)!).filter(Boolean);
@@ -102,24 +125,14 @@ export function repairContext(document: TripDocument, changes: PlanChange[], fai
         bufferMinutes: buffer, ready: clock(ready), scheduled: clock(Date.parse(v.timing.arrival)),
         lateByMinutes: Math.max(0, Math.round((ready - Date.parse(v.timing.arrival)) / 60_000)) };
     });
-    let walkMeters = 0; let transfers = 0; let fareMinor = 0; let metricsComplete = true; let driveFareUnknown = false;
+    let walkMeters = 0; let transfers = 0; let metricsComplete = true;
     for (const leg of details?.legs ?? []) {
       if (leg.walkingMeters === null && leg.mode !== 'drive') metricsComplete = false; else walkMeters += leg.walkingMeters ?? 0;
       if (leg.transfers === null && leg.mode !== 'drive') metricsComplete = false; else transfers += leg.transfers ?? 0;
-      // Tolls per vehicle are never multiplied by passenger count or treated as full driving fare.
-      if (leg.mode === 'drive') { driveFareUnknown = true; continue; }
-      if (leg.fareMinor === null) metricsComplete = false; else fareMinor += leg.fareMinor;
+      if (leg.fareMinor === null && leg.mode !== 'drive') metricsComplete = false;
     }
     const internalWalkKnown = visits.every(v => candidate.visitDetails[v.id]?.internalWalkMeters != null);
     for (const v of visits) walkMeters += candidate.visitDetails[v.id]?.internalWalkMeters ?? 0;
-    let totalCostMinor = (candidate.request.hotelCostMinor ?? 0);
-    let costKnown = candidate.request.hotelCostMinor !== null;
-    for (const v of candidate.core.visits) {
-      const c = candidate.visitDetails[v.id]?.costMinor;
-      if (c == null) costKnown = false; else totalCostMinor += c * candidate.request.people;
-    }
-    totalCostMinor += fareMinor * candidate.request.people;
-    if (driveFareUnknown) costKnown = false;
 
     const finalVisit = visits.at(-1);
     const returnLeg = routeLegAt(details, visits.length);
@@ -173,14 +186,19 @@ export function repairContext(document: TripDocument, changes: PlanChange[], fai
 export function computeRemainingWalk(candidateDoc: TripDocument, baseDoc: TripDocument, changes: readonly PlanChange[]): Record<string, number | null> {
   const result: Record<string, number | null> = {};
   const indicesByDay = new Map<string, number>();
+  const simulatedLengths = new Map<string, number>();
+  const baseLength = (dayId: string) => baseDoc.core.days.find(d => d.id === dayId)?.visitIds.length ?? 0;
   const baseIndexOf = (visitId: string) => {
     for (const day of baseDoc.core.days) { const idx = day.visitIds.indexOf(visitId); if (idx >= 0) return { dayId: day.id, idx }; }
     return undefined;
   };
   for (const change of changes) {
     if (change.kind === 'addVisit') {
-      const idx = change.atIndex ?? Number.MAX_SAFE_INTEGER;
-      indicesByDay.set(change.dayId, Math.min(indicesByDay.get(change.dayId) ?? Number.MAX_SAFE_INTEGER, idx));
+      const currentLength = simulatedLengths.get(change.dayId) ?? baseLength(change.dayId);
+      // Omitted atIndex appends to the end of the current day list: its insertion index is currentLength, not MAX_SAFE_INTEGER.
+      const insertionIndex = change.atIndex !== undefined ? Math.min(change.atIndex, currentLength) : currentLength;
+      simulatedLengths.set(change.dayId, currentLength + 1);
+      indicesByDay.set(change.dayId, Math.min(indicesByDay.get(change.dayId) ?? Number.MAX_SAFE_INTEGER, insertionIndex));
     } else if ('visitId' in change && typeof change.visitId === 'string') {
       const found = baseIndexOf(change.visitId);
       if (found) indicesByDay.set(found.dayId, Math.min(indicesByDay.get(found.dayId) ?? Number.MAX_SAFE_INTEGER, found.idx));
@@ -192,12 +210,16 @@ export function computeRemainingWalk(candidateDoc: TripDocument, baseDoc: TripDo
     const details = candidateDoc.dayDetails[dayId];
     if (!day || !details) { result[dayId] = null; continue; }
     let total = 0; let known = true;
-    for (let s = startIndex; s <= day.visitIds.length; s++) {
+    const start = Math.min(startIndex, day.visitIds.length);
+    for (let s = start; s <= day.visitIds.length; s++) {
       const leg = routeLegAt(details, s);
-      if (!leg || leg.walkingMeters == null) { known = false; break; }
-      total += leg.walkingMeters;
+      if (!leg) { known = false; break; }
+      // Driving legs may omit walkingMeters: only explicit non-drive walking is required to be known.
+      const legWalk = leg.mode === 'drive' ? leg.walkingMeters ?? 0 : leg.walkingMeters;
+      if (legWalk == null) { known = false; break; }
+      total += legWalk;
     }
-    if (known) for (const visitId of day.visitIds.slice(startIndex)) {
+    if (known) for (const visitId of day.visitIds.slice(start)) {
       const internal = candidateDoc.visitDetails[visitId]?.internalWalkMeters;
       if (internal == null) { known = false; break; }
       total += internal;

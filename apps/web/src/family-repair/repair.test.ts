@@ -107,5 +107,24 @@ describe('局部改程', () => {
     doc.facts=[{...trace, expiresAt:null}];
     expect(assessRepair(doc,request,direct!,now).walking).toBeNull();
   });
+  it('request.mustVisit names consistently block local alternatives and replacement assessment (trimmed match)', () => {
+    const { doc, targetId, request, options } = household('rain');
+    const targetVisit = doc.core.visits.find(v => v.id === targetId)!;
+    const placeName = doc.core.places.find(p => p.id === targetVisit.placeId)!.name;
+    expect(doc.visitDetails[targetId]!.mustVisit).toBe(false);
+    doc.request.mustVisit = [`  ${placeName}  `];
+
+    // suggestLocalAlternatives must reuse isHardMustVisit, not only visitDetails.mustVisit.
+    expect(suggestLocalAlternatives(doc, targetId, 'rain')).toEqual([]);
+    // assessRepair must flag PROTECTED_VISIT for a request.mustVisit target even when visitDetails.mustVisit is false.
+    const review = assessRepair(doc, request, options[0]!);
+    expect(review.eligible).toBe(false);
+    expect(review.proposal.validation.findings.map(f => f.code)).toContain('PROTECTED_VISIT');
+
+    // Explicit insert action is still allowed next to a must-visit target without PROTECTED_VISIT.
+    const addOption = sampleOptions(doc, targetId, 'add')[0]!;
+    const insertReview = assessRepair(doc, { ...request, occasion: 'add' }, { ...addOption, action: 'insert' });
+    expect(insertReview.proposal.validation.findings.map(f => f.code)).not.toContain('PROTECTED_VISIT');
+  });
 });
 

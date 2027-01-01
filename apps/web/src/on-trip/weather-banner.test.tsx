@@ -5,8 +5,9 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { isLocked } from '@morrow/web-core';
 import { applyChanges, createSampleTrip } from '@morrow/web-core';
 import {
-  buildContainerWeatherOptions, nonFetchWeatherView, resolveScopeLoading, resolveScopeWeatherView,
-  WeatherBanner, WeatherBannerContainer, rainRepairRequestFor, selectRainTargetForDay, type DayRainTarget,
+  browserOfflineNow, buildContainerWeatherOptions, nonFetchWeatherView, resolveScopeLoading, resolveScopeWeatherView,
+  subscribeBrowserOffline, useBrowserOffline, WeatherBanner, WeatherBannerContainer,
+  rainRepairRequestFor, selectRainTargetForDay, type DayRainTarget,
 } from './WeatherBanner';
 import { resolveInitialRepairSelection } from '../family-repair/assess';
 import TodayView from './TodayView';
@@ -287,4 +288,93 @@ describe('M2-2 rain repair target selection and container offline safety', () =>
   function dayStr() {
     return '2027-01-01';
   }
+});
+
+describe('P0 workbench WeatherBanner offline state and valid copy', () => {
+  it('initializes offline state from !navigator.onLine and subscribes/unsubscribes online & offline events', () => {
+    vi.stubGlobal('navigator', { onLine: false });
+    expect(browserOfflineNow()).toBe(true);
+    function Probe() {
+      const offline = useBrowserOffline();
+      return <span data-probe="offline">{String(offline)}</span>;
+    }
+    // SSR first render (before effects) must already reflect !navigator.onLine.
+    expect(renderToStaticMarkup(<Probe />)).toBe('<span data-probe="offline">true</span>');
+
+    vi.stubGlobal('navigator', { onLine: true });
+    expect(browserOfflineNow()).toBe(false);
+    expect(renderToStaticMarkup(<Probe />)).toBe('<span data-probe="offline">false</span>');
+
+    const target = new EventTarget();
+    const seen: boolean[] = [];
+    const unsubscribe = subscribeBrowserOffline(offline => seen.push(offline), target);
+    target.dispatchEvent(new Event('offline'));
+    expect(seen).toEqual([true]);
+    target.dispatchEvent(new Event('online'));
+    expect(seen).toEqual([true, false]);
+    unsubscribe();
+    target.dispatchEvent(new Event('offline'));
+    expect(seen).toEqual([true, false]);
+
+    // Default window binding path also works.
+    const fakeWindow = new EventTarget();
+    vi.stubGlobal('window', fakeWindow);
+    const windowSeen: boolean[] = [];
+    const stop = subscribeBrowserOffline(offline => windowSeen.push(offline));
+    fakeWindow.dispatchEvent(new Event('offline'));
+    expect(windowSeen).toEqual([true]);
+    stop();
+    fakeWindow.dispatchEvent(new Event('online'));
+    expect(windowSeen).toEqual([true]);
+  });
+
+  it('workbench banner never references TodayView-only 「现场下雨换室内」 copy while TodayView keeps its real hint', () => {
+    const demoView: WeatherDayView = { kind: 'offline', code: 'STATIC_DEMO', reason: '静态示例模式不请求在线天气。' };
+
+    const workbenchDemoNoShortcut = renderToStaticMarkup(
+      <WeatherBanner view={demoView} timeZone="Asia/Shanghai" target={target} variant="workbench" showManualShortcut={false} onOpenRainRepair={noop} />,
+    );
+    expect(workbenchDemoNoShortcut).toContain('示例演示说明');
+    expect(workbenchDemoNoShortcut).not.toContain('现场下雨换室内');
+    expect(workbenchDemoNoShortcut).not.toContain('<button');
+
+    const workbenchDemoWithShortcut = renderToStaticMarkup(
+      <WeatherBanner view={demoView} timeZone="Asia/Shanghai" target={target} variant="workbench" showManualShortcut onOpenRainRepair={noop} />,
+    );
+    expect(workbenchDemoWithShortcut).toContain('现场变天 / 下雨了 → 快速换室内');
+    expect(workbenchDemoWithShortcut).not.toContain('现场下雨换室内');
+
+    const todayDemo = renderToStaticMarkup(
+      <WeatherBanner view={demoView} timeZone="Asia/Shanghai" target={target} variant="today" showManualShortcut={false} onOpenRainRepair={noop} />,
+    );
+    expect(todayDemo).toContain('现场下雨换室内');
+  });
+
+  it('workbench WeatherBannerContainer renders offline view and manual shortcut synchronously with zero network fetches', () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const doc = createSampleTrip('杭州', 1);
+    const date = doc.core.days[0]!.date;
+
+    // Mirrors App.tsx workbench props when navigator.onLine === false.
+    const offlineHtml = renderToStaticMarkup(
+      <WeatherBannerContainer doc={doc} date={date} variant="workbench"
+        weatherOptions={{ directKey: 'configured-key', gatewayReady: true, offline: true }}
+        onOpenRepair={noop} showManualShortcut />,
+    );
+    expect(offlineHtml).toContain('data-weather-kind="offline"');
+    expect(offlineHtml).toContain('当前离线，未请求在线天气。');
+    expect(offlineHtml).toContain('现场变天 / 下雨了 → 快速换室内');
+    expect(offlineHtml).not.toContain('现场下雨换室内');
+
+    // Static demo workbench container with App's showManualShortcut config.
+    const demoHtml = renderToStaticMarkup(
+      <WeatherBannerContainer doc={doc} date={date} variant="workbench"
+        weatherOptions={{ staticDemo: true, offline: true }} onOpenRepair={noop} showManualShortcut />,
+    );
+    expect(demoHtml).toContain('示例演示');
+    expect(demoHtml).toContain('现场变天 / 下雨了 → 快速换室内');
+    expect(demoHtml).not.toContain('现场下雨换室内');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
 });

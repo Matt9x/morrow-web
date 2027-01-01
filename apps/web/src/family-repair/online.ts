@@ -218,6 +218,11 @@ export async function measureRepairLegs(
   return { inbound, outbound, arrival, depart: option.depart, notes: warnings, measuredInbound, measuredOutbound };
 }
 
+/** Walk cap is meaningful only for fatigue repair; rain/add must not inherit the default 600m field. */
+export function repairAgentWalkLimit(occasion: Occasion, limit: number | null): number | null {
+  return occasion === 'fatigue' ? limit : null;
+}
+
 /** Structured handoff to main online Agent for comprehensive repair with locked constraints and walk caps. */
 export function buildRepairAgentPrompt(
   doc: TripDocument, targetId: string, occasion: Occasion, remainingWalk: number | null, selectedAlternativeName?: string,
@@ -230,7 +235,9 @@ export function buildRepairAgentPrompt(
   const lines = [
     `请帮我处理当前行程的临时变化：${occasionText[occasion]}。`,
     `目标位置：第 ${dayIndex} 天${day ? `（${day.date}）` : ''}，靠近活动「${target?.title ?? ''}」。`,
-    `剩余可步行上限（包含接驳与场馆内步行）：${remainingWalk !== null ? `${remainingWalk} 米` : '未指定，请按原行程步行约束执行'}。`,
+    occasion === 'fatigue'
+      ? `剩余可步行上限（包含接驳与场馆内步行）：${remainingWalk !== null ? `${remainingWalk} 米` : '未指定，请按原行程步行约束执行'}。`
+      : '',
     selectedAlternativeName ? `已看中的备选参考：「${selectedAlternativeName}」（请用工具核实它的路线与可行性，不要盲信自填数值）。` : '',
     locked.length ? `必须保留且不能改动的已保护安排：${locked.join('、')}。` : '',
     '请调用周边检索与路线工具查找真实可行替代，尽量少改其他未锁定活动；任何未知费用、开放时间或场馆内部步行保持待核（DRAFT），不要编造已核。',

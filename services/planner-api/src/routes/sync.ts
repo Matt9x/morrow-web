@@ -3,7 +3,7 @@ import { evaluateCommand, type ManualCommand, type StoredOperation } from '@morr
 import { TripDocumentSchema, type TripDocument } from '@morrow/web-core';
 import { z } from 'zod';
 import type { PlannerStorage, StoredTrip } from '../storage.ts';
-import { canEdit, domainContext, mergePrivateFields, projectForActor } from '../sync-projection.ts';
+import { canAccessConversation, canEdit, domainContext, mergePrivateFields, projectForActor } from '../sync-projection.ts';
 import { conversationMessageSchema, defaultSessionActorId, errorReply, type Session } from '../security.ts';
 
 type SyncRoutesOptions = {
@@ -55,6 +55,25 @@ export function registerSyncRoutes(app: ReturnType<typeof Fastify>, opts: SyncRo
 
   app.put('/api/sync/trips/:id', async (req: any, reply: any) => {
     const auth = authorize(req, reply); if (!auth) return;
+    const existingForUrl = storage.getTrip(auth.session.ownerScope, String(req.params.id));
+    if (existingForUrl) {
+      // Check protected membership/identity fields before full schema parsing so partial forgeries still return 403, not 400.
+      const callerActor = resolveCallerActor(existingForUrl, auth.session);
+      const callerMember = callerActor ? existingForUrl.document.core.trip.members.find(m => m.actorId === callerActor && m.active) : undefined;
+      const rawTrip = req.body?.document?.core?.trip;
+      if (rawTrip && typeof rawTrip === 'object') {
+        const beforeTrip = existingForUrl.document.core.trip;
+        if (rawTrip.creatorId !== undefined && rawTrip.creatorId !== beforeTrip.creatorId)
+          return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Trip creatorId cannot be changed.');
+        const memberTuple = (members: unknown) => Array.isArray(members)
+          ? members.map(m => (m && typeof m === 'object' ? [(m as { actorId?: unknown }).actorId, (m as { role?: unknown }).role, (m as { active?: unknown }).active] : m))
+          : members;
+        if (callerMember?.role !== 'owner' && (rawTrip.ownerId !== beforeTrip.ownerId ||
+            rawTrip.membershipVersion !== beforeTrip.membershipVersion || rawTrip.id !== beforeTrip.id ||
+            JSON.stringify(memberTuple(rawTrip.members)) !== JSON.stringify(memberTuple(beforeTrip.members))))
+          return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Only trip owners can modify ownerId, members, membershipVersion or core.trip.id.');
+      }
+    }
     const parsed = TripDocumentSchema.safeParse(req.body?.document);
     if (!parsed.success || parsed.data.id !== req.params.id) return errorReply(reply, 400, 'INVALID_DOCUMENT', 'The trip document is invalid.');
     const expectedRevision = req.body.expectedRevision === undefined || req.body.expectedRevision === null ? null : Number(req.body.expectedRevision);
@@ -71,6 +90,16 @@ export function registerSyncRoutes(app: ReturnType<typeof Fastify>, opts: SyncRo
       if (!actorId || !canEdit(existing, actorId)) return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Only owners and editors can update a shared trip.');
       if (incoming.core.trip.creatorId !== existing.document.core.trip.creatorId)
         return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Trip creatorId cannot be changed.');
+      const callerMember = existing.document.core.trip.members.find(m => m.actorId === actorId && m.active);
+      if (callerMember?.role !== 'owner') {
+        const beforeTrip = existing.document.core.trip;
+        const nextTrip = incoming.core.trip;
+        if (nextTrip.ownerId !== beforeTrip.ownerId || nextTrip.membershipVersion !== beforeTrip.membershipVersion ||
+            nextTrip.id !== beforeTrip.id ||
+            nextTrip.members.length !== beforeTrip.members.length ||
+            nextTrip.members.some((m, i) => m.actorId !== beforeTrip.members[i]?.actorId || m.role !== beforeTrip.members[i]?.role || m.active !== beforeTrip.members[i]?.active))
+          return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Only trip owners can modify ownerId, members, membershipVersion or core.trip.id.');
+      }
       try { documentToSave = mergePrivateFields(existing.document, incoming, actorId); }
       catch { return errorReply(reply, 400, 'INVALID_DOCUMENT', 'Merged trip document is invalid.'); }
       ledger = existing.ledger;
@@ -129,18 +158,24 @@ export function registerSyncRoutes(app: ReturnType<typeof Fastify>, opts: SyncRo
 
   app.get('/api/sync/conversations/:id', async (req: any, reply: any) => {
     const auth = authorize(req, reply, false); if (!auth) return;
-    const stored = storage.getConversation(auth.session.ownerScope, String(req.params.id));
-    return { conversationId: String(req.params.id), version: stored?.version ?? 0, messages: stored?.messages ?? [] };
+    const conversationId = String(req.params.id);
+    if (!canAccessConversation(auth.session.ownerScope, conversationId, auth.session, storage))
+      return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Not authorized to access this trip conversation.');
+    const stored = storage.getConversation(auth.session.ownerScope, conversationId);
+    return { conversationId, version: stored?.version ?? 0, messages: stored?.messages ?? [] };
   });
   app.put('/api/sync/conversations/:id', async (req: any, reply: any) => {
     const auth = authorize(req, reply); if (!auth) return;
+    const conversationId = String(req.params.id);
+    if (!canAccessConversation(auth.session.ownerScope, conversationId, auth.session, storage, 'write'))
+      return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Not authorized to modify this trip conversation.');
     const parsed = z.array(conversationMessageSchema).max(80).safeParse(req.body?.messages);
     if (!parsed.success) return errorReply(reply, 400, 'INVALID_MESSAGES', 'Invalid conversation messages.');
     const expectedVersion = req.body.expectedVersion === undefined ? undefined : Number(req.body.expectedVersion);
     if (expectedVersion !== undefined && (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0)) return errorReply(reply, 400, 'INVALID_VERSION', 'Invalid expectedVersion.');
-    const saved = storage.putConversation(auth.session.ownerScope, String(req.params.id), parsed.data, now(), expectedVersion);
+    const saved = storage.putConversation(auth.session.ownerScope, conversationId, parsed.data, now(), expectedVersion, auth.session.actorId);
     if (!saved) {
-      const current = storage.getConversation(auth.session.ownerScope, String(req.params.id));
+      const current = storage.getConversation(auth.session.ownerScope, conversationId);
       return errorReply(reply, 409, 'STALE_CONVERSATION', 'Conversation changed elsewhere.', { currentVersion: current?.version ?? 0 });
     }
     return { conversationId: saved.conversationId, version: saved.version, messages: saved.messages };

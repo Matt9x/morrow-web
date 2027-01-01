@@ -175,13 +175,18 @@ export async function runPlanner(input: PlannerInput, options: PlannerOptions, f
   async function resolveChanges(rawChanges: readonly CandidateChangeInput[]) {
     const nonRoute: PlanChange[] = [];
     const explicitLegs = new Map<string, RouteFact[]>();
+    const movedTargetDayByVisit = new Map<string, string>();
+    for (const change of rawChanges) if (change.kind === 'moveVisit') movedTargetDayByVisit.set(change.visitId, change.targetDayId);
     for (const change of rawChanges) {
       if (change.kind === 'addVisit' || change.kind === 'replaceVisit') {
         const place = facts.get(change.placeId);
         if (!place) throw new CandidateInputError('PLACE_NOT_RETRIEVED', { placeId: change.placeId });
         const day = change.kind === 'addVisit'
           ? input.document.core.days.find(d => d.id === change.dayId)
-          : (() => { const v = input.document.core.visits.find(v => v.id === change.visitId); return v ? input.document.core.days.find(d => d.id === v.dayId) : undefined; })();
+          : (() => {
+              const v = input.document.core.visits.find(v => v.id === change.visitId);
+              return v ? input.document.core.days.find(d => d.id === (movedTargetDayByVisit.get(change.visitId) ?? v.dayId)) : undefined;
+            })();
         if (!day) throw new CandidateInputError(change.kind === 'addVisit' ? 'DAY_NOT_FOUND' : 'VISIT_NOT_FOUND',
           change.kind === 'addVisit' ? { dayId: change.dayId } : { visitId: change.visitId });
         const derived = derivePlaceFacts(place);
@@ -210,7 +215,8 @@ export async function runPlanner(input: PlannerInput, options: PlannerOptions, f
       } else if (change.kind === 'updateVisit') {
         const visit = input.document.core.visits.find(v => v.id === change.visitId);
         if (!visit) throw new CandidateInputError('VISIT_NOT_FOUND', { visitId: change.visitId });
-        const day = input.document.core.days.find(d => d.id === visit.dayId)!;
+        const day = input.document.core.days.find(d => d.id === (movedTargetDayByVisit.get(change.visitId) ?? visit.dayId)) ??
+          input.document.core.days.find(d => d.id === visit.dayId)!;
         const existing = input.document.visitDetails[visit.id];
         const place = facts.get(visit.placeId);
         const derived = place ? derivePlaceFacts(place) : undefined;

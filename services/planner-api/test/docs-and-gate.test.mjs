@@ -138,6 +138,17 @@ test('M5-2: every documented `pnpm web:*` command exists in package.json and sur
   }
 });
 
+test('itinerary-import domain node:test suite is wired into pnpm web:test and CI invokes it', () => {
+  const pkg = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'));
+  const webTest = pkg.scripts?.['web:test'] ?? '';
+  assert.ok(webTest.includes('packages/domain/test/itinerary-import.test.mjs'), 'web:test must execute packages/domain/test/itinerary-import.test.mjs');
+  assert.ok(webTest.includes('--experimental-strip-types') && webTest.includes('--test'), 'web:test node --test must strip types for domain TS sources');
+  const source = readFileSync(resolve(root, 'packages/domain/test/itinerary-import.test.mjs'), 'utf8');
+  assert.ok(source.includes("from 'node:test'") && (source.match(/^test\(/gm) ?? []).length === 7, 'expected 7 node:test cases in itinerary-import.test.mjs');
+  const workflow = readFileSync(resolve(root, '.github/workflows/check.yml'), 'utf8');
+  assert.ok(workflow.includes('pnpm web:test'), 'CI must run pnpm web:test');
+});
+
 test('M5-1: mobile 390x844 E2E suite is wired into both playwright projects and CI browser gate', () => {
   const playwrightConfig = readFileSync(resolve(root, 'playwright.config.ts'), 'utf8');
   const mobileProject = playwrightConfig.match(/\{name:'Mobile viewport'[^\n]+\}/)?.[0] ?? '';

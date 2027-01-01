@@ -130,4 +130,93 @@ describe('shared AMap adapter', () => {
     expect(AmapError).toBeDefined();
     void resolveCityCode;
   });
+
+  it('preserves negative and zero winter temperatures in forecasts and live weather', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/v3/config/district') return Response.json({ status: '1', districts: [{ adcode: '230100', name: '哈尔滨市' }] });
+      if (url.pathname === '/v3/weather/weatherInfo' && url.searchParams.get('extensions') === 'all') {
+        return Response.json({ status: '1', forecasts: [{ city: '哈尔滨', adcode: '230100', casts: [
+          { date: '2026-12-10', dayweather: '小雪', nightweather: '晴', daytemp: '-8', nighttemp: '-19', daywind: '西北风', nightwind: '西北风', daypower: '3', nightpower: '2' },
+          { date: '2026-12-11', dayweather: '晴', nightweather: '晴', daytemp: '0', nighttemp: -1, daywind: '西风', nightwind: '西风', daypower: '2', nightpower: '2' },
+          { date: '2026-12-12', dayweather: '多云', nightweather: '阴', daytemp: '', nighttemp: 'abc', daywind: '风', nightwind: '风', daypower: '2', nightpower: '2' },
+        ] }] });
+      }
+      if (url.pathname === '/v3/weather/weatherInfo') {
+        return Response.json({ status: '1', lives: [{ city: '哈尔滨', adcode: '230100', weather: '晴', temperature: '-12', winddirection: '北', windpower: '3' }] });
+      }
+      return Response.json({ status: '0', info: 'unexpected' });
+    }) as unknown as typeof fetch;
+    const weather = await getWeather(client(fetchMock), '哈尔滨', new AbortController().signal);
+    expect(weather.forecasts[0]).toMatchObject({ dayTemp: -8, nightTemp: -19 });
+    expect(weather.forecasts[1]).toMatchObject({ dayTemp: 0, nightTemp: -1 });
+    expect(weather.forecasts[2]).toMatchObject({ dayTemp: null, nightTemp: null });
+    expect(weather.live?.temperature).toBe(-12);
+  });
+
+  it('propagates auth/quota/rate-limit/network/abort and fallback errors instead of masking them as INVALID_INPUT', async () => {
+    for (const [infocode, code] of [['10001', 'MAP_AUTH_FAILED'], ['10003', 'MAP_QUOTA_EXCEEDED'], ['10044', 'MAP_RATE_LIMITED']] as const) {
+      let fallbackCalled = false;
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input));
+        if (url.pathname === '/v3/config/district') return Response.json({ status: '0', infocode, info: `upstream failure key=${KEY}` });
+        if (url.pathname === '/v3/place/text') { fallbackCalled = true; return Response.json({ status: '1', pois: [] }); }
+        return Response.json({ status: '1', forecasts: [], lives: [] });
+      }) as unknown as typeof fetch;
+      const err = await getWeather(client(fetchMock, { maxRetries: 0 }), '测试城', new AbortController().signal).catch(e => e);
+      expect(err).toBeInstanceOf(AmapError);
+      expect(err.code).toBe(code);
+      expect(err.message).not.toContain(KEY);
+      expect(fallbackCalled).toBe(false); // auth/quota/rate-limit propagate immediately
+    }
+
+    // Network failure on district lookup propagates MAP_NETWORK (never INVALID_INPUT).
+    const netFetch = vi.fn(async () => { throw new TypeError('socket hang up'); }) as unknown as typeof fetch;
+    await expect(getWeather(client(netFetch, { maxRetries: 0 }), '测试城', new AbortController().signal))
+      .rejects.toMatchObject({ code: 'MAP_NETWORK' });
+
+    // AbortSignal cancellation reason is propagated verbatim even when upstream wraps/rejects.
+    const controller = new AbortController();
+    const cancelReason = new Error('caller cancelled weather lookup');
+    const abortFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      controller.abort(cancelReason);
+      throw init?.signal?.reason ?? new Error('aborted');
+    }) as unknown as typeof fetch;
+    await expect(getWeather(client(abortFetch, { maxRetries: 0 }), '测试城', controller.signal)).rejects.toBe(cancelReason);
+
+    // District genuine no-match falls back to place/text; auth/quota failure on fallback also propagates unchanged.
+    for (const [infocode, code] of [['10001', 'MAP_AUTH_FAILED'], ['10003', 'MAP_QUOTA_EXCEEDED']] as const) {
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input));
+        if (url.pathname === '/v3/config/district') return Response.json({ status: '1', districts: [] });
+        if (url.pathname === '/v3/place/text') return Response.json({ status: '0', infocode, info: 'key echoed' });
+        return Response.json({ status: '1' });
+      }) as unknown as typeof fetch;
+      await expect(getWeather(client(fetchMock, { maxRetries: 0 }), '查不到的城', new AbortController().signal))
+        .rejects.toMatchObject({ code, message: expect.not.stringContaining('key echoed') });
+    }
+
+    // Genuine not-found on both lookups -> INVALID_INPUT; parameter error (20000) also yields INVALID_INPUT (or resolves via fallback).
+    const emptyFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/v3/config/district') return Response.json({ status: '1', districts: [] });
+      return Response.json({ status: '1', pois: [] });
+    }) as unknown as typeof fetch;
+    await expect(getWeather(client(emptyFetch, { maxRetries: 0 }), '不存在城市名xyz', new AbortController().signal))
+      .rejects.toMatchObject({ code: 'INVALID_INPUT', message: expect.stringContaining('不存在城市名xyz') });
+
+    const paramFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/v3/config/district') return Response.json({ status: '0', infocode: '20000', info: 'bad parameter' });
+      if (url.pathname === '/v3/place/text') return Response.json({ status: '1', pois: [{ adcode: '110105', cityname: '北京', name: '朝阳区' }] });
+      if (url.pathname === '/v3/weather/weatherInfo') {
+        return Response.json({ status: '1', forecasts: [{ city: '北京', adcode: '110105', casts: [
+          { date: '2026-12-10', dayweather: '晴', nightweather: '晴', daytemp: '2', nighttemp: '-6' },
+        ] }] });
+      }
+      return Response.json({ status: '1' });
+    }) as unknown as typeof fetch;
+    await expect(getWeather(client(paramFetch, { maxRetries: 0 }), '朝阳区', new AbortController().signal))
+      .resolves.toMatchObject({ adcode: '110105' });
+  });
 });

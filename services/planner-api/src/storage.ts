@@ -15,9 +15,11 @@ export type StoredTrip = {
 };
 export type StoredConversation = {
   ownerScope: string; conversationId: string; version: number; messages: ConversationMessage[]; updatedAt: number;
+  actorId?: string | null;
 };
 export type StoredAgentRun = {
   runId: string; ownerScope: string; tripId: string | null; startedAt: string; durationMs: number; outcome: string; trace: unknown;
+  actorId?: string | null;
 };
 
 /** Local SQLite persistence using Node 24's built-in node:sqlite (no native addon). */
@@ -41,7 +43,7 @@ export class PlannerStorage {
       );
       CREATE TABLE IF NOT EXISTS conversations (
         owner_scope TEXT NOT NULL, conversation_id TEXT NOT NULL, version INTEGER NOT NULL,
-        messages_json TEXT NOT NULL, updated_at INTEGER NOT NULL,
+        messages_json TEXT NOT NULL, updated_at INTEGER NOT NULL, actor_id TEXT,
         PRIMARY KEY (owner_scope, conversation_id)
       );
       CREATE TABLE IF NOT EXISTS trips (
@@ -52,10 +54,18 @@ export class PlannerStorage {
       );
       CREATE TABLE IF NOT EXISTS agent_runs (
         run_id TEXT PRIMARY KEY, owner_scope TEXT NOT NULL, trip_id TEXT,
-        started_at TEXT NOT NULL, duration_ms INTEGER NOT NULL, outcome TEXT NOT NULL, trace_json TEXT NOT NULL
+        started_at TEXT NOT NULL, duration_ms INTEGER NOT NULL, outcome TEXT NOT NULL, trace_json TEXT NOT NULL,
+        actor_id TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_agent_runs_owner ON agent_runs(owner_scope, started_at DESC);
     `);
+    // Lightweight additive migrations for SQLite files created before actor-level resource ownership.
+    const ensureColumn = (table: string, column: string) => {
+      const columns = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<Record<string, unknown>>;
+      if (!columns.some(entry => entry.name === column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
+    };
+    ensureColumn('conversations', 'actor_id');
+    ensureColumn('agent_runs', 'actor_id');
     if (location !== ':memory:') {
       try { chmodSync(location, 0o600); } catch { /* Windows ACLs apply instead. */ }
     }
@@ -93,18 +103,20 @@ export class PlannerStorage {
     const row = this.db.prepare('SELECT * FROM conversations WHERE owner_scope = ? AND conversation_id = ?').get(ownerScope, conversationId) as Record<string, unknown> | undefined;
     if (!row) return undefined;
     return { ownerScope: String(row.owner_scope), conversationId: String(row.conversation_id), version: Number(row.version),
-      messages: JSON.parse(String(row.messages_json)) as ConversationMessage[], updatedAt: Number(row.updated_at) };
+      messages: JSON.parse(String(row.messages_json)) as ConversationMessage[], updatedAt: Number(row.updated_at),
+      actorId: row.actor_id === null || row.actor_id === undefined ? null : String(row.actor_id) };
   }
 
-  putConversation(ownerScope: string, conversationId: string, messages: ConversationMessage[], now: number, expectedVersion?: number): StoredConversation | null {
+  putConversation(ownerScope: string, conversationId: string, messages: ConversationMessage[], now: number, expectedVersion?: number, actorId?: string | null): StoredConversation | null {
     return this.tx(() => {
       const current = this.getConversation(ownerScope, conversationId);
       const currentVersion = current?.version ?? 0;
       if (expectedVersion !== undefined && expectedVersion !== currentVersion) return null;
       const nextVersion = currentVersion + 1;
-      this.db.prepare(`INSERT OR REPLACE INTO conversations (owner_scope, conversation_id, version, messages_json, updated_at)
-        VALUES (?, ?, ?, ?, ?)`).run(ownerScope, conversationId, nextVersion, JSON.stringify(messages), now);
-      return { ownerScope, conversationId, version: nextVersion, messages, updatedAt: now };
+      const ownerActorId = current?.actorId ?? actorId ?? null;
+      this.db.prepare(`INSERT OR REPLACE INTO conversations (owner_scope, conversation_id, version, messages_json, updated_at, actor_id)
+        VALUES (?, ?, ?, ?, ?, ?)`).run(ownerScope, conversationId, nextVersion, JSON.stringify(messages), now, ownerActorId);
+      return { ownerScope, conversationId, version: nextVersion, messages, updatedAt: now, actorId: ownerActorId };
     });
   }
 
@@ -146,21 +158,23 @@ export class PlannerStorage {
   }
 
   saveAgentRun(run: StoredAgentRun): void {
-    this.db.prepare(`INSERT OR REPLACE INTO agent_runs (run_id, owner_scope, trip_id, started_at, duration_ms, outcome, trace_json)
-      VALUES (?, ?, ?, ?, ?, ?, ?)`).run(run.runId, run.ownerScope, run.tripId, run.startedAt, run.durationMs, run.outcome, JSON.stringify(run.trace));
+    this.db.prepare(`INSERT OR REPLACE INTO agent_runs (run_id, owner_scope, trip_id, started_at, duration_ms, outcome, trace_json, actor_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(run.runId, run.ownerScope, run.tripId, run.startedAt, run.durationMs, run.outcome, JSON.stringify(run.trace), run.actorId ?? null);
   }
 
   getAgentRun(ownerScope: string, runId: string): StoredAgentRun | undefined {
     const row = this.db.prepare('SELECT * FROM agent_runs WHERE owner_scope = ? AND run_id = ?').get(ownerScope, runId) as Record<string, unknown> | undefined;
     if (!row) return undefined;
     return { runId: String(row.run_id), ownerScope: String(row.owner_scope), tripId: row.trip_id === null ? null : String(row.trip_id),
-      startedAt: String(row.started_at), durationMs: Number(row.duration_ms), outcome: String(row.outcome), trace: JSON.parse(String(row.trace_json)) };
+      startedAt: String(row.started_at), durationMs: Number(row.duration_ms), outcome: String(row.outcome), trace: JSON.parse(String(row.trace_json)),
+      actorId: row.actor_id === null || row.actor_id === undefined ? null : String(row.actor_id) };
   }
 
-  listAgentRuns(ownerScope: string, limit = 20): Array<Omit<StoredAgentRun, 'trace'>> {
-    const rows = this.db.prepare('SELECT run_id, owner_scope, trip_id, started_at, duration_ms, outcome FROM agent_runs WHERE owner_scope = ? ORDER BY started_at DESC LIMIT ?').all(ownerScope, limit) as Array<Record<string, unknown>>;
+  listAgentRuns(ownerScope: string, limit = 20, offset = 0): Array<Omit<StoredAgentRun, 'trace'>> {
+    const rows = this.db.prepare('SELECT run_id, owner_scope, trip_id, started_at, duration_ms, outcome, actor_id FROM agent_runs WHERE owner_scope = ? ORDER BY started_at DESC LIMIT ? OFFSET ?').all(ownerScope, limit, offset) as Array<Record<string, unknown>>;
     return rows.map(row => ({ runId: String(row.run_id), ownerScope: String(row.owner_scope), tripId: row.trip_id === null ? null : String(row.trip_id),
-      startedAt: String(row.started_at), durationMs: Number(row.duration_ms), outcome: String(row.outcome) }));
+      startedAt: String(row.started_at), durationMs: Number(row.duration_ms), outcome: String(row.outcome),
+      actorId: row.actor_id === null || row.actor_id === undefined ? null : String(row.actor_id) }));
   }
 
   close(): void {
