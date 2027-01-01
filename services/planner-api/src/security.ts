@@ -64,7 +64,7 @@ export function isPrivateLanHost(host: string) {
     const octets = hostname.split('.').map(Number);
     return octets[0] === 10 || octets[0] === 127 || (octets[0] === 172 && octets[1]! >= 16 && octets[1]! <= 31) || (octets[0] === 192 && octets[1] === 168) || (octets[0] === 169 && octets[1] === 254);
   }
-  return hostname === '::1' || hostname.startsWith('fe80:') || hostname.startsWith('fc') || hostname.startsWith('fd');
+  return isIP(hostname) === 6 && (hostname === '::1' || hostname.startsWith('fe80:') || hostname.startsWith('fc') || hostname.startsWith('fd'));
 }
 export function defaultHostAllowed(host: string, cfg: ApiConfig) {
   if (cfg.allowedHosts?.length) return cfg.allowedHosts.some((item) => item.toLowerCase() === host.toLowerCase());

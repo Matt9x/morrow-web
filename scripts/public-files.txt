@@ -101,6 +101,7 @@ apps/web/src/family-repair/repair.css
 apps/web/src/family-repair/repair.test.ts
 apps/web/src/family-repair/sample.ts
 apps/web/src/family-sources.ts
+apps/web/src/hooks/conversation-trip-switch.test.tsx
 apps/web/src/hooks/useAssistantRunner.ts
 apps/web/src/hooks/useLanSync.ts
 apps/web/src/hooks/usePlaceRoutes.ts
@@ -266,6 +267,7 @@ packages/planner-engine/src/tools.ts
 packages/planner-engine/src/user-facts.ts
 packages/planner-engine/src/validation-helpers.ts
 packages/planner-engine/test/projection.test.ts
+packages/planner-engine/test/validation-helpers.test.ts
 packages/protocol/package.json
 packages/protocol/src/cards.ts
 packages/protocol/src/events.ts

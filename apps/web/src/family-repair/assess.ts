@@ -43,13 +43,17 @@ export const emptyJourney = (): Journey => ({ minutes: null, walking: null });
  * True when a visit can be preselected as a non-destructive Repair target for the given occasion:
  * never locked, and for replace/remove never protected by hard must-visit constraints.
  */
+function isHardMustVisit(doc: TripDocument, visit: TripDocument['core']['visits'][number]): boolean {
+  const placeName = (doc.core.places.find(p => p.id === visit.placeId)?.name ?? '').trim().toLocaleLowerCase();
+  const hardNames = new Set(doc.request.mustVisit.map(n => n.trim().toLocaleLowerCase()));
+  return Boolean(doc.visitDetails[visit.id]?.mustVisit) || hardNames.has(placeName);
+}
+
 export function canRepairTargetForOccasion(doc: TripDocument, visitId: string | undefined, occasion: Occasion): boolean {
   if (!visitId) return false;
   const visit = doc.core.visits.find(v => v.id === visitId);
   if (!visit || isLocked(doc.visitDetails[visit.id]?.protection)) return false;
-  const placeName = doc.core.places.find(p => p.id === visit.placeId)?.name ?? "";
-  const hardMustVisit = Boolean(doc.visitDetails[visit.id]?.mustVisit) || doc.request.mustVisit.includes(placeName);
-  return occasion === "add" || !hardMustVisit;
+  return occasion === "add" || !isHardMustVisit(doc, visit);
 }
 
 export type InitialRepairSelection = { targetId: string; occasion: Occasion };
@@ -65,9 +69,10 @@ export function resolveInitialRepairSelection(
   init: { initialDayId?: string; initialVisitId?: string; initialOccasion?: Occasion } = {},
 ): InitialRepairSelection {
   const visits = doc.core.days.flatMap(day => day.visitIds.map(id => doc.core.visits.find(v => v.id === id)!)).filter(Boolean);
-  const unlocked = visits.filter(v => !isLocked(doc.visitDetails[v.id]?.protection) && !doc.visitDetails[v.id]?.mustVisit);
-  const fallbackTarget = unlocked.find(v => v.dayId === init.initialDayId) ?? unlocked[0] ?? visits[0];
   const occasion: Occasion = init.initialOccasion && OCCASIONS.includes(init.initialOccasion) ? init.initialOccasion : "rain";
+  const nonMustUnlocked = visits.filter(v => !isLocked(doc.visitDetails[v.id]?.protection) && !isHardMustVisit(doc, v));
+  const fallbackTarget = nonMustUnlocked.find(v => v.dayId === init.initialDayId) ?? nonMustUnlocked[0] ??
+    visits.find(v => canRepairTargetForOccasion(doc, v.id, occasion)) ?? visits[0];
   if (canRepairTargetForOccasion(doc, init.initialVisitId, occasion)) return { targetId: init.initialVisitId!, occasion };
   return { targetId: fallbackTarget?.id ?? "", occasion };
 }

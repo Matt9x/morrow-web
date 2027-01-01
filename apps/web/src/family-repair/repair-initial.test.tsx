@@ -126,4 +126,22 @@ describe('M1-2 Repair initialVisitId & initialOccasion', () => {
     expect(selectedOptionValue(defaultSelects[0]!)).toBe(park.id);
     expect(selectedOptionValue(defaultSelects[1]!)).toBe('rain');
   });
+
+  it('fallback target selection excludes doc.request.mustVisit names even when visitDetails.mustVisit is false', () => {
+    const doc = createSampleTrip('杭州', 1);
+    const day = doc.core.days[0]!;
+    const [v0, v1] = day.visitIds;
+    const firstVisit = doc.core.visits.find(v => v.id === v0)!;
+    expect(doc.visitDetails[v0!]!.mustVisit).toBe(false);
+    const placeName = doc.core.places.find(p => p.id === firstVisit.placeId)!.name;
+    const reqMust = structuredClone(doc);
+    reqMust.request.mustVisit = [`  ${placeName}  `]; // trimmed/case-normalized hard mustVisit name match
+
+    expect(resolveInitialRepairSelection(reqMust, { initialOccasion: 'rain' })).toEqual({ targetId: v1, occasion: 'rain' });
+    expect(resolveInitialRepairSelection(reqMust, { initialDayId: day.id, initialVisitId: v0, initialOccasion: 'fatigue' }))
+      .toEqual({ targetId: v1, occasion: 'fatigue' });
+    // Explicit add (insert) request for mustVisit target is still allowed by canRepairTargetForOccasion.
+    expect(resolveInitialRepairSelection(reqMust, { initialVisitId: v0, initialOccasion: 'add' }))
+      .toEqual({ targetId: v0, occasion: 'add' });
+  });
 });

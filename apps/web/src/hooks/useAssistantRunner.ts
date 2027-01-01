@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import {
   applyChanges, createId, createTripDocument, isLocked, protectedAnchorFindings, reviewWithExceptions, validatePlan,
 } from '@morrow/web-core';
@@ -48,9 +48,30 @@ export function useAssistantRunner(opts: AssistantOptions) {
     setBookingId, setPlaces, setSearchText, setManualPlace, setFamilyPane,
   } = opts;
 
-  const [turns, setTurns] = useState<Turn[]>([]);
+  const activeTripId = doc?.id;
+  // Store tripId and items in ONE state atom so turns can never be updated independently of their trip binding.
+  const [turnsState, setTurnsState] = useState<{ tripId: string | undefined; items: Turn[] }>(() => ({
+    tripId: activeTripId, items: activeTripId ? loadSavedTurns(activeTripId) : [],
+  }));
+  // On a Trip A -> Trip B render, turnsState still holds A until the layout effect runs: derive B's own saved turns
+  // synchronously for this render so turns, turnsDocId and turnsRef always describe the exact same trip id.
+  const turns: Turn[] = turnsState.tripId === activeTripId ? turnsState.items : (activeTripId ? loadSavedTurns(activeTripId) : []);
   const [alternatives, setAlternatives] = useState<PlanProposal[]>([]);
-  const turnsDocId = useRef<string | undefined>(undefined);
+  const turnsDocId = useRef<string | undefined>(activeTripId);
+  const turnsRef = useRef<Turn[]>(turns);
+  const activeTripIdRef = useRef<string | undefined>(activeTripId);
+  turnsDocId.current = activeTripId;
+  turnsRef.current = turns;
+  activeTripIdRef.current = activeTripId;
+
+  const setTurns = useCallback<Dispatch<SetStateAction<Turn[]>>>((action) => {
+    const boundTripId = activeTripIdRef.current;
+    setTurnsState(prev => {
+      const base = prev.tripId === boundTripId ? prev.items : (boundTripId ? loadSavedTurns(boundTripId) : []);
+      const items = typeof action === 'function' ? (action as (prev: Turn[]) => Turn[])(base) : action;
+      return { tripId: boundTripId, items };
+    });
+  }, []);
 
   const [useGateway, setUseGateway] = useState(false);
   const [offerGateway, setOfferGateway] = useState(false);
@@ -67,8 +88,6 @@ export function useAssistantRunner(opts: AssistantOptions) {
 
   const activeRunId = useRef('');
 
-  const turnsRef = useRef(turns); turnsRef.current = turns;
-
   const protectedVisits = doc?.core.visits.filter((visit) => isLocked(doc.visitDetails[visit.id]?.protection)) ?? [];
   const directModel = hasModel(connections) && !useGateway;
 
@@ -79,15 +98,18 @@ export function useAssistantRunner(opts: AssistantOptions) {
     clearReview();
   }, [proposal]);
 
+  useLayoutEffect(() => {
+    if (turnsState.tripId !== activeTripId) setTurnsState({ tripId: activeTripId, items: turns });
+  }, [activeTripId, turnsState.tripId, turns]);
+
   useEffect(() => {
-    turnsDocId.current = doc?.id;
-    setTurns(doc ? loadSavedTurns(doc.id) : []); setPrompt(''); setTrace([]); setProposal(null); setAlternatives([]);
+    setPrompt(''); setTrace([]); setProposal(null); setAlternatives([]);
     setRightView(null); if (!pendingAgentPrompt.current) setMobilePane('itinerary');
     setBookingId(null); setPlaces([]); setSearchText(''); setManualPlace('');
     return () => { abortRef.current?.abort(); searchController.current?.abort(); routeController.current?.abort(); };
   }, [doc?.id]);
   useEffect(() => {
-    if (doc && turnsDocId.current === doc.id) saveLocalTurns(doc.id, turns);
+    if (doc && turnsDocId.current === doc.id && turnsRef.current === turns) saveLocalTurns(doc.id, turns);
   }, [doc, turns]);
 
   const unlockOnceAndRecompute = (visitId: string) => {
@@ -105,11 +127,15 @@ export function useAssistantRunner(opts: AssistantOptions) {
     setProposal(null); setAlternatives([]); setTempUnlocks([]); updateTurn({ status: '已保留原安排' });
   };
 
-  const updateTurn = (patch: Partial<Turn>) => setTurns(items => items.map((item, i) => i === items.length - 1 ? { ...item, ...patch } : item));
+  const updateTurn = (patch: Partial<Turn>, expectedTripId: string | undefined = activeTripIdRef.current) => {
+    if (expectedTripId !== activeTripIdRef.current) return;
+    setTurns(items => items.map((item, i) => i === items.length - 1 ? { ...item, ...patch } : item));
+  };
 
   const runPlan = async (input: string) => {
     const question = input.trim();
     if (!doc || !currentDay || !question || busy || tempUnlocks.length || routeBusy) return;
+    const runTripId = doc.id;
     const controller = new AbortController();
     abortRef.current = controller;
     const started = performance.now();
@@ -135,12 +161,12 @@ export function useAssistantRunner(opts: AssistantOptions) {
         const direct = await planInBrowser(connections, doc, request, signal, chunk => {
           if (!running() || streamed.length >= 2000) return;
           streamed = (streamed + chunk).slice(0, 2000);
-          updateTurn({ reply: streamed });
+          updateTurn({ reply: streamed }, runTripId);
         }, showStatus, {
           history,
           onClarification: item => {
             clarification = { kind: 'choices', prompt: item.question, options: item.choices, multi: item.multi };
-            if (running()) updateTurn({ clarification });
+            if (running()) updateTurn({ clarification }, runTripId);
           },
         });
         // Keep browser-direct run trace & usage in memory only (never persisted to localStorage, never includes API keys).
@@ -169,11 +195,11 @@ export function useAssistantRunner(opts: AssistantOptions) {
           onText: chunk => {
             if (!running() || streamed.length >= 2000) return;
             streamed = (streamed + chunk).slice(0, 2000);
-            updateTurn({ reply: streamed });
+            updateTurn({ reply: streamed }, runTripId);
           },
           onClarification: card => {
             clarification = card;
-            if (running()) updateTurn({ clarification: card });
+            if (running()) updateTurn({ clarification: card }, runTripId);
           },
           onUsage: usage => { usageLabel = `${usage.promptTokens + usage.completionTokens} tokens`; },
         }, { history, conversationId: doc.id });
@@ -193,7 +219,7 @@ export function useAssistantRunner(opts: AssistantOptions) {
         for (let i = 0; i < reply.length; i += 2) {
           await new Promise(resolve => setTimeout(resolve, 44));
           if (!running()) return;
-          updateTurn({ reply: reply.slice(0, i + 2) });
+          updateTurn({ reply: reply.slice(0, i + 2) }, runTripId);
         }
       }
       if (currentTrip.current?.id !== doc.id || currentTrip.current.revision !== doc.revision)
@@ -204,7 +230,7 @@ export function useAssistantRunner(opts: AssistantOptions) {
       const affected = draft ? protectedAnchorFindings(doc, draft.changes).length : 0;
       const locks = affected ? '触及 ' + affected + ' 项保护' : '已保护 ' + protectedVisits.length + ' 项未动';
       const detail = (draft ? '规则校验 · ' + locks + ' · ' + conflicts + ' 硬冲突' : '未改动行程') + (usageLabel ? ' · ' + usageLabel : '');
-      updateTurn({ reply, detail: detail + ' · ' + ((performance.now() - started) / 1000).toFixed(1) + 's', ...(result.clarification ?? clarification ? { clarification: result.clarification ?? clarification } : {}) });
+      updateTurn({ reply, detail: detail + ' · ' + ((performance.now() - started) / 1000).toFixed(1) + 's', ...(result.clarification ?? clarification ? { clarification: result.clarification ?? clarification } : {}) }, runTripId);
       setProposal(draft ?? null);
       setAlternatives(result.alternatives ?? []);
       if (draft && question === prompt.trim()) setPrompt('');
@@ -213,7 +239,7 @@ export function useAssistantRunner(opts: AssistantOptions) {
       if (e instanceof NetworkError && gatewayModelRef.current) setOfferGateway(true);
       setProposal(null);
       const message = e instanceof SyntaxError ? '无法读取规划结果，请重试。' : errText(e);
-      updateTurn({ reply: '这次没有生成提案。', detail: '请求失败 · 未改动行程' });
+      updateTurn({ reply: '这次没有生成提案。', detail: '请求失败 · 未改动行程' }, runTripId);
       setError(message);
     } finally {
       if (abortRef.current === controller) { setBusy(false); activeRunId.current = ''; abortRef.current = null; }

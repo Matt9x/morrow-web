@@ -3,7 +3,7 @@ import { Button } from '@/components/ui/button';
 import { createId, isLocked, readProtection, type PlanChange, type PlanProposal, type TripDocument } from '@morrow/web-core';
 import { createOnlineMapAdapter, type OnlineMapConfig } from '../providers/online-map';
 import { assessRepair, at, emptyJourney, localClock as clock, place, rankReviews, resolveInitialRepairSelection, suggestLocalAlternatives, type Alternative, type Occasion, type Review } from './assess';
-import { buildRepairAgentPrompt, candidateFromCore, hasUsableCoordinate, measureRepairLegs, repairNeighborContext, searchNearbyRepairCandidates } from './online';
+import { buildRepairAgentPrompt, candidateFromCore, hasUsableCoordinate, measureRepairLegs, repairAgentWalkLimit, repairNeighborContext, searchNearbyRepairCandidates } from './online';
 import { sampleOptions } from './sample';
 import './repair.css';
 export { createFamilySample } from './sample';
@@ -158,7 +158,7 @@ export default function Repair({ document: doc, initialDayId, initialVisitId, in
 
   const handoffAgent = () => {
     if (!onAskAgent) return;
-    onAskAgent(buildRepairAgentPrompt(doc, targetId, occasion, limit, custom.name.trim() || undefined));
+    onAskAgent(buildRepairAgentPrompt(doc, targetId, occasion, repairAgentWalkLimit(occasion, limit), custom.name.trim() || undefined));
   };
   const addCustom = () => {
     const next = buildCustom();

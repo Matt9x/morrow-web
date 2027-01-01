@@ -18,7 +18,7 @@ function applyOne(doc: TripDocument, change: PlanChange, ledger: EvaluationConte
       const day = current.days.find(d => d.id === (change.kind === 'addVisit' ? change.dayId : replaced?.dayId));
       if (!day || (change.kind === 'replaceVisit' && !replaced)) throw new Error('missing visit or day');
       const placeId = change.place.id; const existed = current.places.find((p) => p.id === placeId);
-      apply({ kind: 'upsertPlace', placeId, expectedEntityVersion: existed?.version ?? 0, name: change.place.name,
+      apply({ kind: 'upsertPlace', placeId, expectedEntityVersion: snapshotEntityVersion(current, 'place', placeId), name: change.place.name,
         coordinate: change.place.coordinate ? { latitude: change.place.coordinate.latitude, longitude: change.place.coordinate.longitude, crs: 'GCJ-02' } : null,
         timeZone: current.trip.timeZone });
       const freshDay = current.days.find(d => d.id === day.id)!;
@@ -58,8 +58,10 @@ function applyOne(doc: TripDocument, change: PlanChange, ledger: EvaluationConte
     case 'moveVisit': {
       const visit = current.visits.find((v) => v.id === change.visitId); const target = current.days.find((d) => d.id === change.targetDayId);
       if (!visit || !target) throw new Error('missing visit or day'); const source = current.days.find((d) => d.id === visit.dayId)!;
+      const afterRemovalLength = source.id === target.id ? Math.max(0, target.visitIds.length - 1) : target.visitIds.length;
+      const atIndex = Math.min(change.atIndex ?? afterRemovalLength, afterRemovalLength);
       apply({ kind: 'moveVisit', visitId: visit.id, expectedEntityVersion: visit.version, expectedSourceDayVersion: source.version,
-        expectedTargetDayVersion: target.version, targetDayId: target.id, atIndex: change.atIndex ?? target.visitIds.length, timing: visit.timing });
+        expectedTargetDayVersion: target.version, targetDayId: target.id, atIndex, timing: visit.timing });
       affected.add(source.id); affected.add(target.id); break;
     }
     case 'setConstraints': {
@@ -364,7 +366,7 @@ export function reviewWithExceptions(doc: TripDocument, proposal: PlanProposal, 
   for (const id of approved) {
     const detail = working.visitDetails[id];
     if (!detail || !isLocked(detail.protection)) continue;
-    if (proposal.changes.some(c => (c.kind === 'removeVisit' || c.kind === 'replaceVisit') && c.visitId === id)) continue;
+    if (proposal.changes.some(c => (c.kind === 'removeVisit' || c.kind === 'replaceVisit' || c.kind === 'parkVisit') && c.visitId === id)) continue;
     delete detail.protection;
   }
   const checked = applyProposal(working, proposal);

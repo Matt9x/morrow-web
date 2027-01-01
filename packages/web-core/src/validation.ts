@@ -6,6 +6,21 @@ import { TripDocumentSchema } from './schemas.ts';
 import type { PlanChange, RouteFact, TripDocument, ValidationFinding, ValidationResult } from './types.ts';
 
 const instant = (v: string | undefined): number | undefined => parseAbsoluteInstant(v);
+const localDateFormatters = new Map<string, Intl.DateTimeFormat>();
+function localCalendarDate(ms: number, timeZone: string): string | undefined {
+  let formatter = localDateFormatters.get(timeZone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' });
+    localDateFormatters.set(timeZone, formatter);
+  }
+  const parts = formatter.formatToParts(ms);
+  const get = (type: string) => parts.find(p => p.type === type)?.value ?? '';
+  const year = get('year'), month = get('month'), day = get('day');
+  return year && month && day ? `${year}-${month}-${day}` : undefined;
+}
+function shiftCalendarDate(date: string, deltaDays: number): string {
+  return new Date(Date.parse(`${date}T00:00:00.000Z`) + deltaDays * 86_400_000).toISOString().slice(0, 10);
+}
 function addFinding(findings: ValidationFinding[], code: string, severity: 'FAIL' | 'UNKNOWN', message: string, entityId: string | null = null): void {
   findings.push({ code, severity, message, entityId });
 }
@@ -24,6 +39,19 @@ export function validatePlan(docInput: TripDocument, now = new Date().toISOStrin
   const doc = parsed.data as TripDocument; const findings: ValidationFinding[] = [];
   const { currency, timeZone } = doc.core.trip;
   const localClock = (value: string) => tripClock(value, timeZone);
+  const withinOpeningWindow = (arrivalMs: number, departMs: number, window: { start: string; end: string }): boolean => {
+    const arrivalDate = localCalendarDate(arrivalMs, timeZone);
+    if (!arrivalDate) return true; // INVALID_VISIT_TIME already reports unparseable instants.
+    const crossMidnight = window.end <= window.start;
+    const anchorDates = crossMidnight ? [shiftCalendarDate(arrivalDate, -1), arrivalDate] : [arrivalDate];
+    return anchorDates.some(anchorDate => {
+      const start = localInstant(anchorDate, window.start, timeZone);
+      const endDate = window.end > window.start ? anchorDate : shiftCalendarDate(anchorDate, 1);
+      const end = localInstant(endDate, window.end, timeZone);
+      if (!start || !end) return false;
+      return arrivalMs >= Date.parse(start) && departMs <= Date.parse(end);
+    });
+  };
   const mustNames = new Set(doc.request.mustVisit.map((v) => v.trim().toLocaleLowerCase()));
   const actualNames = new Set(doc.core.visits.map((v) => (doc.core.places.find((p) => p.id === v.placeId)?.name ?? '').trim().toLocaleLowerCase()));
   for (const name of mustNames) if (!actualNames.has(name)) addFinding(findings, 'MUST_VISIT_MISSING', 'FAIL', `必去地点“${name}”尚未加入行程。`);
@@ -42,7 +70,6 @@ export function validatePlan(docInput: TripDocument, now = new Date().toISOStrin
     if (!arrival || !depart) addFinding(findings, 'VISIT_TIME_UNKNOWN', 'UNKNOWN', '停留时间尚未安排。', visit.id);
     else if (instant(arrival) === undefined || instant(depart) === undefined || instant(depart)! <= instant(arrival)!) addFinding(findings, 'INVALID_VISIT_TIME', 'FAIL', '停留时间区间无效。', visit.id);
   }
-  if (doc.request.totalBudgetMinor !== null && budgetKnown && total > doc.request.totalBudgetMinor) addFinding(findings, 'BUDGET_EXCEEDED', 'FAIL', '住宿与团队门票费用已超过预算。');
   for (const day of doc.core.days) {
     const details = doc.dayDetails[day.id]; if (!details) { addFinding(findings, 'DAY_DETAILS_MISSING', 'UNKNOWN', '每日起终点或路线信息缺失。', day.id); continue; }
     const visits = day.visitIds.map((visitId) => doc.core.visits.find((v) => v.id === visitId)!).filter(Boolean);
@@ -102,8 +129,13 @@ export function validatePlan(docInput: TripDocument, now = new Date().toISOStrin
     if (doc.request.maxTransfers !== null && !transitUnknown && transfers > doc.request.maxTransfers) addFinding(findings, 'TRANSFER_LIMIT_EXCEEDED', 'FAIL', '换乘次数超过每日上限。', day.id);
     if (doc.request.totalBudgetMinor !== null && !transitUnknown) total += fare;
     if (doc.request.dailyStart > doc.request.dailyEnd) addFinding(findings, 'INVALID_DAY_WINDOW', 'FAIL', '每日结束时间早于开始时间。', day.id);
-    for (const visit of visits) if (visit.timing && (localClock(visit.timing.arrival) < doc.request.dailyStart || localClock(visit.timing.depart) > doc.request.dailyEnd))
-      addFinding(findings, 'OUTSIDE_DAY_WINDOW', 'FAIL', '停留时间超出每日安排时段。', visit.id);
+    for (const visit of visits) {
+      if (!visit.timing || !dayStart || !dayEnd || doc.request.dailyStart > doc.request.dailyEnd) continue;
+      const arrivalMs = instant(visit.timing.arrival); const departMs = instant(visit.timing.depart);
+      if (arrivalMs === undefined || departMs === undefined) continue;
+      if (arrivalMs < Date.parse(dayStart) || departMs > Date.parse(dayEnd))
+        addFinding(findings, 'OUTSIDE_DAY_WINDOW', 'FAIL', '停留时间超出每日安排时段。', visit.id);
+    }
     for (const [index, visit] of visits.entries()) {
       const detailsV = doc.visitDetails[visit.id];
       if (visit.minimumStayMinutes != null && visit.timing &&
@@ -123,8 +155,11 @@ export function validatePlan(docInput: TripDocument, now = new Date().toISOStrin
         else if (matched && leg.durationMinutes !== null && previousDepart + (leg.durationMinutes + buffer) * 60000 > Date.parse(visit.timing.arrival))
           addFinding(findings, 'CONNECTION_TOO_LATE', 'FAIL', '前一项结束后，加上交通和预留时间，赶不上这一项。', visit.id);
       }
-      if (detailsV?.openingWindow && visit.timing && (localClock(visit.timing.arrival) < detailsV.openingWindow.start || localClock(visit.timing.depart) > detailsV.openingWindow.end))
-        addFinding(findings, 'OUTSIDE_OPENING_WINDOW', 'FAIL', '停留时间超出开放时间。', visit.id);
+      if (detailsV?.openingWindow && visit.timing) {
+        const arrivalMs = instant(visit.timing.arrival); const departMs = instant(visit.timing.depart);
+        if (arrivalMs !== undefined && departMs !== undefined && !withinOpeningWindow(arrivalMs, departMs, detailsV.openingWindow))
+          addFinding(findings, 'OUTSIDE_OPENING_WINDOW', 'FAIL', '停留时间超出开放时间。', visit.id);
+      }
     }
     const finalVisit = visits.at(-1);
     const returnLeg = routeLegAt(details, visits.length);

@@ -16,6 +16,12 @@ function numberOrNull(value: unknown): number | null {
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
+function temperatureOrNull(value: unknown): number | null {
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  if (typeof value === 'string' && !value.trim()) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
 function coordinate(value: unknown): PlaceCandidate['coordinate'] {
   if (typeof value !== 'string') return null;
   const parts = value.split(',');
@@ -159,23 +165,41 @@ export type WeatherSummary = {
   rainExpected: boolean;
 };
 
+const PARAM_LOOKUP_INFOCODES = new Set(['20000', '20001', '20002']);
+function isParamLookupError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const code = (error as { code?: unknown }).code;
+  if (code === 'INVALID_INPUT') return true;
+  const infoCode = (error as { infoCode?: unknown }).infoCode;
+  return code === 'MAP_UPSTREAM' && typeof infoCode === 'string' && PARAM_LOOKUP_INFOCODES.has(infoCode);
+}
+
 /** AMap weatherInfo officially takes a 6-digit district adcode, not a Chinese city name. */
 async function resolveWeatherAdcode(client: AmapClientConfig, cleanCity: string, signal: AbortSignal): Promise<{ adcode: string; label: string }> {
   if (/^\d{6}$/.test(cleanCity)) return { adcode: cleanCity, label: cleanCity };
   try {
     const body = await requestAmap(client, '/v3/config/district', { keywords: cleanCity, subdistrict: 0 }, signal);
+    signal.throwIfAborted();
     const districts = Array.isArray(body.districts) ? body.districts : [];
     for (const item of districts) {
       const entry = record(item);
       const adcode = text(entry?.adcode, 20);
       if (adcode && /^\d{6}$/.test(adcode)) return { adcode, label: text(entry?.name, 100) ?? cleanCity };
     }
+    // Successful empty district list is a genuine no-match; try place/text fallback below.
   } catch (error) {
     if (signal.aborted) throw signal.reason ?? error;
-    // Non-auth district lookup failures fall back to place/text below; auth/quota errors still surface if weather also fails.
+    // Only parameter issues may try fallback; auth/quota/rate-limit/network/upstream errors propagate unchanged.
+    if (!isParamLookupError(error)) throw error;
   }
-  const fallback = await requestAmap(client, '/v3/place/text', { keywords: cleanCity, city: cleanCity, offset: 5, page: 1, extensions: 'base' }, signal)
-    .catch(() => null);
+  let fallback: Record<string, unknown> | undefined;
+  try {
+    fallback = await requestAmap(client, '/v3/place/text', { keywords: cleanCity, city: cleanCity, offset: 5, page: 1, extensions: 'base' }, signal);
+  } catch (error) {
+    if (signal.aborted) throw signal.reason ?? error;
+    if (!isParamLookupError(error)) throw error;
+  }
+  signal.throwIfAborted();
   const pois = fallback && Array.isArray(fallback.pois) ? fallback.pois : [];
   for (const item of pois) {
     const entry = record(item);
@@ -209,7 +233,7 @@ export async function getWeather(client: AmapClientConfig, city: string, signal:
       if (!cast) continue;
       forecasts.push({
         date: String(cast.date ?? ''), dayWeather: String(cast.dayweather ?? ''), nightWeather: String(cast.nightweather ?? ''),
-        dayTemp: numberOrNull(cast.daytemp), nightTemp: numberOrNull(cast.nighttemp),
+        dayTemp: temperatureOrNull(cast.daytemp), nightTemp: temperatureOrNull(cast.nighttemp),
         dayWind: String(cast.daywind ?? ''), nightWind: String(cast.nightwind ?? ''),
         dayPower: String(cast.daypower ?? ''), nightPower: String(cast.nightpower ?? ''),
       });
@@ -218,7 +242,7 @@ export async function getWeather(client: AmapClientConfig, city: string, signal:
   const liveList = Array.isArray(baseBody.lives) ? baseBody.lives : Array.isArray(allBody.lives) ? allBody.lives : [];
   const liveRaw = record(liveList[0]);
   const live = liveRaw ? {
-    weather: String(liveRaw.weather ?? ''), temperature: numberOrNull(liveRaw.temperature),
+    weather: String(liveRaw.weather ?? ''), temperature: temperatureOrNull(liveRaw.temperature),
     windDirection: String(liveRaw.winddirection ?? ''), windPower: String(liveRaw.windpower ?? ''),
     humidity: text(liveRaw.humidity, 20),
   } : null;

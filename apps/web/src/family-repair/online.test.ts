@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { applyChanges, createTripDocument, localInstant, type PlaceCandidate, type RouteFact, type TripDocument } from '@morrow/web-core';
 import { assessRepair, type Alternative } from './assess';
-import { buildRepairAgentPrompt, measureRepairLegs, nearbyPoiToAlternative, repairNeighborContext, searchNearbyRepairCandidates } from './online';
+import { buildRepairAgentPrompt, measureRepairLegs, nearbyPoiToAlternative, repairAgentWalkLimit, repairNeighborContext, searchNearbyRepairCandidates } from './online';
 import { createFamilySample } from './sample';
 
 const date = '2026-11-22';
@@ -268,5 +268,27 @@ describe('Repair online medium-priority regressions (Medium 4)', () => {
     const replaceAlt = nearbyPoiToAlternative(p, target, doc, 'replace');
     expect(replaceAlt.arrival).toBe('13:30');
     expect(replaceAlt.depart).toBe('15:00');
+  });
+
+  it('includes walk distance limit only for fatigue repair prompt, never for rain or add', () => {
+    const doc = tripWithCoordinates();
+    const targetId = doc.core.visits[0]!.id;
+    expect(repairAgentWalkLimit('fatigue', 600)).toBe(600);
+    expect(repairAgentWalkLimit('fatigue', null)).toBeNull();
+    expect(repairAgentWalkLimit('rain', 600)).toBeNull();
+    expect(repairAgentWalkLimit('add', 600)).toBeNull();
+
+    const fatiguePrompt = buildRepairAgentPrompt(doc, targetId, 'fatigue', repairAgentWalkLimit('fatigue', 600));
+    expect(fatiguePrompt).toContain('剩余可步行上限');
+    expect(fatiguePrompt).toContain('600 米');
+    expect(buildRepairAgentPrompt(doc, targetId, 'fatigue', repairAgentWalkLimit('fatigue', null))).toContain('未指定');
+
+    for (const occasion of ['rain', 'add'] as const) {
+      const prompt = buildRepairAgentPrompt(doc, targetId, occasion, repairAgentWalkLimit(occasion, 600));
+      expect(prompt).not.toContain('剩余可步行上限');
+      expect(prompt).not.toContain('600 米');
+      // Even if a caller accidentally passes the default 600 value directly, online prompt builder omits it.
+      expect(buildRepairAgentPrompt(doc, targetId, occasion, 600)).not.toContain('600 米');
+    }
   });
 });

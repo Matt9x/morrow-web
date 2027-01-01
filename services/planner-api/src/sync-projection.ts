@@ -1,6 +1,7 @@
 import { PRIVATE_SCOPED_KINDS, projectActorTrip, type StoredOperation } from '@morrow/domain';
 import { currencyDefinition, TripDocumentSchema, type TripDocument } from '@morrow/web-core';
-import type { StoredTrip } from './storage.ts';
+import type { PlannerStorage, StoredAgentRun, StoredTrip } from './storage.ts';
+import { defaultSessionActorId, type Session } from './security.ts';
 
 export function domainContext(doc: TripDocument, ledger: StoredOperation[], actorId: string) {
   return { actorId, operationLedger: ledger, currencyDefinitions: [currencyDefinition(doc.core.trip.currency)] };
@@ -32,13 +33,44 @@ export function canEdit(stored: StoredTrip, actorId: string = stored.actorId): b
   return member?.role === 'owner' || member?.role === 'editor';
 }
 
+/** Mirrors resolveCallerActor membership rules for read-style resource checks. */
+function canAccessTripDocument(stored: StoredTrip, session: Session): boolean {
+  const isActiveMember = stored.document.core.trip.members.some(m => m.actorId === session.actorId && m.active);
+  return isActiveMember || session.actorId === defaultSessionActorId(session.ownerScope);
+}
+
+function findResourceTrip(ownerScope: string, tripOrDocId: string | null | undefined, storage: PlannerStorage): StoredTrip | undefined {
+  if (!tripOrDocId) return undefined;
+  const direct = storage.getTrip(ownerScope, tripOrDocId);
+  if (direct) return direct;
+  return storage.listTrips(ownerScope).find(item => item.document.id === tripOrDocId || item.document.core.trip.id === tripOrDocId);
+}
+
+/** Trip-bound conversations are readable/writable by active trip members; otherwise fall back to recorded session actorId. */
+export function canAccessConversation(ownerScope: string, conversationId: string, session: Session, storage: PlannerStorage): boolean {
+  const trip = findResourceTrip(ownerScope, conversationId, storage);
+  if (trip) return canAccessTripDocument(trip, session);
+  const conversation = storage.getConversation(ownerScope, conversationId);
+  if (!conversation) return true; // New conversation namespace with no prior messages; nothing to disclose or overwrite.
+  if (conversation.actorId) return conversation.actorId === session.actorId;
+  return session.actorId === defaultSessionActorId(session.ownerScope);
+}
+
+/** Trace visibility follows the owning trip's membership when known, else the session actorId that produced it. */
+export function canAccessAgentRun(ownerScope: string, run: Pick<StoredAgentRun, 'tripId' | 'actorId'>, session: Session, storage: PlannerStorage): boolean {
+  const trip = findResourceTrip(ownerScope, run.tripId, storage);
+  if (trip) return canAccessTripDocument(trip, session);
+  if (run.actorId) return run.actorId === session.actorId;
+  return session.actorId === defaultSessionActorId(session.ownerScope);
+}
+
 /** Merge only the caller's own private records; never let a peer view wipe another member's private data. */
 export function mergePrivateFields(storedDoc: TripDocument, incomingDoc: TripDocument, domainActorId: string): TripDocument {
   const incomingCore = incomingDoc.core;
   const privateKey = (kind: string, creatorId: string | null, id: string) => `${kind}\0${creatorId}\0${id}`;
   const tombstones = new Map<string, TripDocument['core']['tombstones'][number]>();
   for (const t of storedDoc.core.tombstones) {
-    if (!PRIVATE_SCOPED_KINDS.has(t.kind) || t.creatorId !== domainActorId)
+    if (PRIVATE_SCOPED_KINDS.has(t.kind) && t.creatorId !== domainActorId)
       tombstones.set(privateKey(t.kind, t.creatorId, t.id), t);
   }
   for (const t of incomingCore.tombstones) {

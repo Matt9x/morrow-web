@@ -83,6 +83,35 @@ function fetchedClock(iso: string, timeZone: string): string {
   return tripClock(iso, timeZone) || iso;
 }
 
+/** Current browser online state (`!navigator.onLine`), safe for SSR / non-browser environments. */
+export function browserOfflineNow(): boolean {
+  return typeof navigator !== 'undefined' && navigator.onLine === false;
+}
+
+/** Subscribe to window online/offline transitions and return an unsubscribe cleanup. */
+export function subscribeBrowserOffline(onChange: (offline: boolean) => void, target?: EventTarget): () => void {
+  const eventTarget = target ?? (typeof window !== 'undefined' ? window : undefined);
+  if (!eventTarget) return () => undefined;
+  const handleOffline = () => onChange(true);
+  const handleOnline = () => onChange(false);
+  eventTarget.addEventListener('offline', handleOffline);
+  eventTarget.addEventListener('online', handleOnline);
+  return () => {
+    eventTarget.removeEventListener('offline', handleOffline);
+    eventTarget.removeEventListener('online', handleOnline);
+  };
+}
+
+/** React hook for live offline state: initialized from !navigator.onLine and kept in sync with online/offline events. */
+export function useBrowserOffline(): boolean {
+  const [offline, setOffline] = useState(browserOfflineNow);
+  useEffect(() => {
+    setOffline(browserOfflineNow());
+    return subscribeBrowserOffline(setOffline);
+  }, []);
+  return offline;
+}
+
 export function WeatherBanner({
   view, loading = false, timeZone, target, variant, showManualShortcut = false, busy = false, onOpenRainRepair,
 }: WeatherBannerProps) {
@@ -169,7 +198,9 @@ export function WeatherBanner({
         {isDemo && <p className="weather-banner-source">
           {showManualShortcut
             ? '示例演示说明：静态 Demo 不发起天气请求，下方快捷入口用于体验雨天改程交互。'
-            : '示例演示说明：静态 Demo 不发起天气请求，可使用下方「现场下雨换室内」体验改程交互。'}
+            : variant === 'today'
+              ? '示例演示说明：静态 Demo 不发起天气请求，可使用下方「现场下雨换室内」体验改程交互。'
+              : '示例演示说明：静态 Demo 不发起天气请求，可直接浏览行程或手动调整站点。'}
         </p>}
       </div>
       {showManualShortcut && (

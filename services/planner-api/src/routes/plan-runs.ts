@@ -15,6 +15,7 @@ import { runAgnesPlanner, type PlannerInput, type PlannerResult, type PlannerStr
 import type { PlannerStorage } from '../storage.ts';
 import type { MapTransports } from './map-proxy.ts';
 import type { Dependencies } from '../config.ts';
+import { canAccessAgentRun } from '../sync-projection.ts';
 
 type RunOutcome = 'proposal_ready' | 'needs_input' | 'conflict' | 'incomplete' | 'cancelled';
 
@@ -50,14 +51,14 @@ return {
 };
 }
 
-function persistConversationTurn(storage: PlannerStorage, ownerScope: string, conversationId: string, prompt: string, assistantText: string, now: number): void {
+function persistConversationTurn(storage: PlannerStorage, ownerScope: string, conversationId: string, prompt: string, assistantText: string, now: number, actorId?: string): void {
   try {
     const existing = storage.getConversation(ownerScope, conversationId);
     const next = [...(existing?.messages ?? [])];
     next.push({ role: 'user', content: prompt.slice(0, 4000) });
     next.push({ role: 'assistant', content: (assistantText || '已完成本轮处理。').slice(0, 4000) });
     const bounded: ConversationMessage[] = next.slice(-40);
-    storage.putConversation(ownerScope, conversationId, bounded, now);
+    storage.putConversation(ownerScope, conversationId, bounded, now, undefined, actorId);
   } catch { /* Conversation persistence is best-effort; never block a valid preview. */ }
 }
 
@@ -193,7 +194,7 @@ export function registerPlanRunRoutes(app: ReturnType<typeof Fastify>, opts: Pla
         statusEvents, toolProgress: progressTools, tokenUsage: tokens ?? null, estimatedCost: estimatedCost ?? null,
         ...(lastTraceResult ? { toolCalls: lastTraceResult.trace ?? [] } : {}),
       };
-      try { storage.saveAgentRun({ runId, ownerScope: auth.session.ownerScope, tripId: parsedDoc.data.id, startedAt, durationMs: Date.now() - startedAtMs, outcome: finalErrorCode ? `error:${finalErrorCode}` : outcome, trace }); }
+      try { storage.saveAgentRun({ runId, ownerScope: auth.session.ownerScope, tripId: parsedDoc.data.id, startedAt, durationMs: Date.now() - startedAtMs, outcome: finalErrorCode ? `error:${finalErrorCode}` : outcome, trace, actorId: auth.session.actorId }); }
       catch (error) { req.log.warn({ err: logError(error, secrets) }, 'failed to persist agent trace'); }
       if (cfg.traceDir) {
         void (async () => {
@@ -364,7 +365,7 @@ export function registerPlanRunRoutes(app: ReturnType<typeof Fastify>, opts: Pla
         outcome = 'proposal_ready';
         const summaryMessage = (typeof (result as PlannerResult).reply === 'string' && (result as PlannerResult).reply.trim())
           ? (result as PlannerResult).reply.trim() : proposalWithValidation.summary;
-        persistConversationTurn(storage, auth.session.ownerScope, conversationId, prompt, summaryMessage, now());
+        persistConversationTurn(storage, auth.session.ownerScope, conversationId, prompt, summaryMessage, now(), auth.session.actorId);
         emitTerminal({ type: 'done', reason: 'completed', runId, outcome: 'proposal_ready' });
       } else {
         emit({ type: 'validation', result: toProtocolValidation(validation), details: validation, runId });
@@ -380,7 +381,7 @@ export function registerPlanRunRoutes(app: ReturnType<typeof Fastify>, opts: Pla
         const assistantText = rawClarifications.length
           ? doneMessage + '\n' + rawClarifications.map(c => c.choices.map((choice, i) => `${i + 1}. ${choice}`).join('；')).join('\n')
           : doneMessage;
-        persistConversationTurn(storage, auth.session.ownerScope, conversationId, prompt, assistantText, now());
+        persistConversationTurn(storage, auth.session.ownerScope, conversationId, prompt, assistantText, now(), auth.session.actorId);
         const tokens = toTokenUsage(result.usage);
         if (tokens) emit({ type: 'usage', usage: tokens, runId });
         emitTerminal({ type: 'done', reason: 'completed', runId, outcome: nextStatus, message: doneMessage });
@@ -396,7 +397,7 @@ export function registerPlanRunRoutes(app: ReturnType<typeof Fastify>, opts: Pla
         finalErrorCode = classified.errorCode;
         outcome = 'incomplete';
         req.log.warn({ runId, err: logError(error, secrets), errorCode: classified.errorCode }, 'planning run failed');
-        persistConversationTurn(storage, auth.session.ownerScope, conversationId, prompt, classified.message, now());
+        persistConversationTurn(storage, auth.session.ownerScope, conversationId, prompt, classified.message, now(), auth.session.actorId);
         emitTerminal({ type: 'error', code: classified.stopReason, runId, errorCode: classified.errorCode, message: classified.message });
       }
     } finally {
@@ -422,10 +423,16 @@ export function registerPlanRunRoutes(app: ReturnType<typeof Fastify>, opts: Pla
     const auth = authorize(req, reply, false); if (!auth) return;
     const stored = storage.getAgentRun(auth.session.ownerScope, String(req.params.id));
     if (!stored) return errorReply(reply, 404, 'TRACE_NOT_FOUND', 'Trace not found.');
+    if (!canAccessAgentRun(auth.session.ownerScope, stored, auth.session, storage))
+      return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Not authorized to view this trace.');
     return { runId: stored.runId, durationMs: stored.durationMs, startedAt: stored.startedAt, outcome: stored.outcome, trace: stored.trace };
   });
   app.get('/api/agent-runs', async (req: any, reply: any) => {
     const auth = authorize(req, reply, false); if (!auth) return;
-    return { runs: storage.listAgentRuns(auth.session.ownerScope, 20) };
+    const runs = storage.listAgentRuns(auth.session.ownerScope, 200)
+      .filter(run => canAccessAgentRun(auth.session.ownerScope, run, auth.session, storage))
+      .slice(0, 20)
+      .map(({ runId, ownerScope, tripId, startedAt, durationMs, outcome }) => ({ runId, ownerScope, tripId, startedAt, durationMs, outcome }));
+    return { runs };
   });
 }

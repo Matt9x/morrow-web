@@ -7,7 +7,7 @@ import {
 } from '../providers/sync';
 import type { SyncStatusSummary } from '../sync/SyncStatusControls';
 import type { Turn } from '../conversation/Conversation';
-import { download, errText, loadSavedTurns, opId, saveLocalTurns, staticDemo, type ClientConfig, type Health } from '../workbench/shared';
+import { download, errText, opId, saveLocalTurns, staticDemo, type ClientConfig, type Health } from '../workbench/shared';
 
 type LanSyncOptions = {
   store: Awaited<ReturnType<typeof import('@morrow/web-store').openTripStore>> | null;
@@ -138,10 +138,13 @@ export function useLanSync(opts: LanSyncOptions) {
   useEffect(() => {
     if (staticDemo || !doc?.id || !sessionReady || !csrfToken) return;
     const tripId = doc.id;
-    const baseline = turnsDocId.current === tripId ? turnsRef.current : loadSavedTurns(tripId);
+    // Only treat turnsRef.current as this trip's baseline when turnsDocId is strictly bound to it.
+    if (turnsDocId.current !== tripId) return;
+    const baseline = turnsRef.current;
+    const controller = new AbortController();
     let cancelled = false;
-    void restoreConversationFromSync(tripId, csrfToken, baseline).then((result) => {
-      if (cancelled || !result.turns || turnsDocId.current !== tripId) return;
+    void restoreConversationFromSync(tripId, csrfToken, baseline, controller.signal).then((result) => {
+      if (cancelled || controller.signal.aborted || !result.turns || turnsDocId.current !== tripId || currentTrip.current?.id !== tripId) return;
       const nowTurns = turnsRef.current;
       if (JSON.stringify(turnsToSyncMessages(nowTurns)) !== JSON.stringify(turnsToSyncMessages(baseline))) return;
       const next = result.turns.map(turn => ({ question: turn.question, reply: turn.reply, detail: turn.detail ?? '' }));
@@ -149,13 +152,14 @@ export function useLanSync(opts: LanSyncOptions) {
       saveLocalTurns(tripId, next);
       if (next.length) setSyncStatus('已从云端会话恢复历史对话');
     });
-    return () => { cancelled = true; };
+    return () => { cancelled = true; controller.abort(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [doc?.id, sessionReady, csrfToken]);
 
   // Debounced conversation sync after a completed turn (no-op when already synced via gateway run).
   useEffect(() => {
     if (staticDemo || !doc?.id || !sessionReady || !csrfToken || busy || !turns.length) return;
+    if (turnsDocId.current !== doc.id || turnsRef.current !== turns) return;
     const last = turns.at(-1)!;
     if (!last.reply.trim()) return;
     const key = `${doc.id}:${turns.length}:${last.reply.length}:${last.reply.slice(-32)}`;
@@ -163,6 +167,7 @@ export function useLanSync(opts: LanSyncOptions) {
     const tripId = doc.id;
     const snapshot = turns;
     const timer = window.setTimeout(() => {
+      if (turnsDocId.current !== tripId || currentTrip.current?.id !== tripId) return;
       lastPushedTurnsKey.current = key;
       void pushConversationAfterTurn(tripId, snapshot, csrfToken);
     }, 1200);
