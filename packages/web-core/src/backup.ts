@@ -2,12 +2,12 @@ import { type EvaluationContext } from '@morrow/domain';
 import { tripClock } from './trip-locale.ts';
 import { BackupSchema, TripDocumentSchema, TripRequestSchema } from './schemas.ts';
 import type { Backup, BackupDocument, MarkdownExportOptions, RouteFact, TripDocument, TripRequest } from './types.ts';
-import { command, id, initializeTrip, instant, publicDocument } from './document.ts';
+import { command, id, initializeTrip, instant, publicDocument, publicTripDocument } from './document.ts';
 import { validatePlan } from './validation.ts';
 
 export function exportBackup(docInput: TripDocument): string {
   const doc = TripDocumentSchema.parse(docInput) as TripDocument;
-  return JSON.stringify(BackupSchema.parse({ format: 'morrow-trip-backup', version: 1, document: publicDocument(doc) }));
+  return JSON.stringify(BackupSchema.parse({ format: 'morrow-trip-backup', version: 1, document: publicDocument(publicTripDocument(doc)) }));
 }
 export function importBackup(input: string | unknown, now = new Date().toISOString()): TripDocument {
   const parsedInput = typeof input === 'string' ? JSON.parse(input) : input;

@@ -1,3 +1,4 @@
+import { mockPlannerSync } from './planner-fixture';
 import { test, expect } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { validatePlan } from '../../packages/web-core/src/index.ts';
@@ -85,12 +86,17 @@ test('fixture proposal is previewed before commit and the whole change can be un
   // This is a UI protocol fixture, not evidence of a live model call.
   await page.route('**/api/health',r=>r.fulfill({json:{ready:true,modelConfigured:true,mapConfigured:true,liveEnabled:true,quotaConfirmed:true,model:'fixture',reasons:[]}}));
   await page.route('**/api/client-config',r=>r.fulfill({json:{amapJsKey:null,amapServiceHost:'/_AMapService'}}));
+  await mockPlannerSync(page);
   await page.route('**/api/session',r=>r.fulfill({json:{csrfToken:'fixture-csrf'}}));
   await page.route('**/api/plan-runs',async route=>{
     const request=route.request().postDataJSON();const doc=request.document;
     const now=new Date().toISOString();
     const proposal={id:'fixture-proposal',baseRevision:doc.revision,createdAt:now,expiresAt:new Date(Date.now()+600000).toISOString(),summary:'合成回放：更改行程显示名称',changes:[{kind:'updateVisit',visitId:doc.core.visits[0].id,title:'更轻松的第一站'}],sources:[],validation:validatePlan(doc)};
-    const events=[{type:'started',runId:'fixture'},{type:'proposal',runId:'fixture',proposal},{type:'done',runId:'fixture'}];
+    const events = [
+      { type: 'stage', stage: 'understanding', at: now, runId: 'fixture' },
+      { type: 'card', index: 0, card: { kind: 'plan', proposalId: proposal.id, days: [] }, payload: { proposal, role: 'primary' }, runId: 'fixture' },
+      { type: 'done', runId: 'fixture', reason: 'completed', outcome: 'proposal_ready' },
+    ];
     await route.fulfill({contentType:'text/event-stream',body:events.map(event=>`data: ${JSON.stringify(event)}\n\n`).join('')});
   });
   await page.goto('/');await page.getByRole('button',{name:/查看合成示例/}).click();
@@ -112,6 +118,7 @@ test('CORS fallback is explicit and never sends local credentials or booking not
   await page.route('**/api/health', route => route.fulfill({json: {
     ready:true, modelConfigured:true, mapConfigured:true, liveEnabled:true, quotaConfirmed:true, model:'fixture', reasons:[]
   }}));
+  await mockPlannerSync(page);
   await page.route('**/api/session', route => route.fulfill({json:{csrfToken:'fixture'}}));
   await page.route('https://model.example.test/**', route => route.abort('failed'));
   let gatewayCalls = 0;
@@ -122,7 +129,7 @@ test('CORS fallback is explicit and never sends local credentials or booking not
     expect(body.includes('private-fixture-note')).toBe(false);
     expect(route.request().headers().authorization).toBeUndefined();
     return route.fulfill({contentType:'text/event-stream',body:'data: ' + JSON.stringify({
-      type:'done',status:'needs_input',message:'请补充时间段。'
+      type:'done',reason:'completed',outcome:'needs_input',message:'请补充时间段。'
     }) + '\n\n'});
   });
   await page.goto('/');

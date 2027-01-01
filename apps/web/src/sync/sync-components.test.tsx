@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createSampleTrip } from '@morrow/web-core';
+import { TripActionsDialog } from './TripActionsDialog';
 import { SessionDialog, isValidActorIdInput } from './SessionDialog';
 import { SyncConflictDialog, summarizeTripForConflict } from './SyncConflictDialog';
 import { ConnectionSessionPanel, TripMenuSyncGroup, sessionStatusLabel, type SyncStatusSummary } from './SyncStatusControls';
@@ -79,4 +80,25 @@ describe('P0 session and conflict UI components (accessible markup)', () => {
     expect(panelHtml).toContain('aria-labelledby="session-status-heading"');
     expect(panelHtml).toContain('登录局域网会话');
   });
+});
+
+
+it('requires explicit deletion, explains scope, and restricts the member list to owners', () => {
+  const doc = createSampleTrip('杭州', 1);
+  doc.core.trip.members.push({ actorId: 'alice', active: true, role: 'editor' });
+  const render = (mode: 'members' | 'delete', isOwner: boolean) => renderToStaticMarkup(
+    <TripActionsDialog mode={mode} doc={doc} isOwner={isOwner} changeMember={async () => {}} deleteTrip={async () => {}} onClose={noop} />);
+  expect(render('delete', false)).toContain('仅删除此设备');
+  expect(render('delete', true)).toContain('确认删除行程');
+  expect(render('members', false)).not.toContain('alice');
+  expect(render('members', true)).toContain('移除 alice');
+});
+
+it('does not offer to pull or overwrite a deleted cloud trip, and warns about backup exclusions', () => {
+  const local = createSampleTrip('杭州', 1);
+  const item: SyncConflictItem = { tripId: local.id, kind: 'push', local, remote: null, remoteRevision: null, message: '云端行程已删除' };
+  const html = renderToStaticMarkup(<SyncConflictDialog item={item} index={0} total={1} busy={false}
+    onAdoptRemote={noop} onSaveCopy={noop} onOverwriteCloud={noop} onExportLocal={noop} onClose={noop} />);
+  expect(html).not.toMatch(/采用云端版本|确认覆盖云端/);
+  expect(html).toContain('另存副本'); expect(html).toContain('导出文件不含个人私有备注与清单');
 });

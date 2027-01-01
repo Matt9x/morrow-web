@@ -4,15 +4,19 @@ import type { TripDocument, PlanChange, PlanProposal, SetStopProtectionCommand }
 export type SaveOptions = { expectedRevision: number | null; opId: string; actorId?: string };
 export type Receipt = { tripId: string; opId: string; revision: number; committedAt: string };
 type Operation = Receipt & { fingerprint: string; before: TripDocument | null; after: TripDocument; kind: string; undone: boolean };
+// Receipts include full before/after document snapshots. Keep a bounded replay window per trip.
+export const OPERATION_LIMIT = 50;
 export interface TripStore {
   list(): Promise<TripDocument[]>;
   get(id: string): Promise<TripDocument | undefined>;
+  delete(id: string, expectedRevision: number): Promise<void>;
   save(document: TripDocument, options: SaveOptions): Promise<TripDocument>;
   apply(id: string, changes: PlanChange[], options: SaveOptions): Promise<TripDocument>;
   applyProposal(id: string, proposal: PlanProposal, options: { opId: string; unlockOnce?: string[] }): Promise<TripDocument>;
   /** Commits one SET_STOP_PROTECTION decision; the advanced revision retires every older preview. */
   setProtection(id: string, command: SetStopProtectionCommand, options: { opId: string; expectedRevision?: number }): Promise<TripDocument>;
-  undo(id: string, opId: string, options?: { actorId?: string }): Promise<TripDocument>;
+  lastUndoableOp(id: string, expectedRevision?: number): Promise<string | null>;
+  undo(id: string, opId: string, options?: { actorId?: string; expectedRevision?: number; targetOpId?: string }): Promise<TripDocument>;
   queryReceipt(id: string, opId: string): Promise<Receipt | undefined>;
   close(): void;
 }
@@ -23,6 +27,12 @@ function canonical(value: unknown): string {
   return JSON.stringify(value) ?? 'null';
 }
 function parsed(value: unknown): TripDocument { return TripDocumentSchema.parse(value) as TripDocument; }
+const newestFirst = (a: Operation, b: Operation) => b.revision - a.revision;
+// Neither a sync/adopt save nor an undo is a local edit. Do not cross either boundary on reload.
+function undoTarget(latest: Operation | undefined, revision?: number): Operation | undefined {
+  if (!latest?.before || latest.undone || (revision !== undefined && latest.revision !== revision)) return;
+  if (['apply', 'proposal', 'protection'].includes(latest.kind)) return latest;
+}
 
 export async function openTripStore(options: { databaseName?: string; timeoutMs?: number } = {}): Promise<TripStore> {
   const databaseName=options.databaseName ?? 'morrow-web-v1';
@@ -81,12 +91,13 @@ export async function openTripStore(options: { databaseName?: string; timeoutMs?
           const current=read.result?parsed(read.result):undefined;
           const existing=receipt.result as Operation|undefined;
           if(existing){if(existing.fingerprint!==fingerprint)throw error('OP_ID_CONFLICT');set(structuredClone(current??existing.after));return;}
-          const operations=history.result as Operation[];
+          const operations=(history.result as Operation[]).sort(newestFirst);
           const next=parsed(transform(current,operations,op=>{log.put(op);}));
           if(next.id!==id)throw error('TRIP_ID_MISMATCH');
           next.revision=current?current.revision+1:0;
           next.updatedAt=new Date().toISOString();
           const entry:Operation={tripId:id,opId,revision:next.revision,committedAt:next.updatedAt,fingerprint,before:current??null,after:next,kind,undone:false};
+          for (const old of operations.slice(OPERATION_LIMIT - 1)) log.delete([id, old.opId]);
           trips.put(next);log.add(entry);set(structuredClone(next));
         }catch(reason){fail(reason instanceof Error?reason:error('INVALID_INPUT'));}
       };
@@ -94,7 +105,27 @@ export async function openTripStore(options: { databaseName?: string; timeoutMs?
     });
   }
   return {
-    list:()=>transaction('readonly',(tx,set)=>{const req=tx.objectStore('trips').getAll();req.onsuccess=()=>set(req.result.map(parsed));}),
+    list: () => transaction('readonly', (tx, set, fail) => {
+      const req = tx.objectStore('trips').getAll();
+      req.onsuccess = () => {
+        try { set(req.result.map(parsed)); } catch { fail(error('STORE_DATA_INVALID')); }
+      };
+    }),
+    delete: (id, expectedRevision) => transaction<void>('readwrite', (tx, set, fail) => {
+      const trips = tx.objectStore('trips'), log = tx.objectStore('operations');
+      const read = trips.get(id);
+      read.onsuccess = () => {
+        if (!read.result) return fail(error('NOT_FOUND'));
+        if (read.result.revision !== expectedRevision) return fail(error('CONFLICT'));
+        // Remove all snapshots in the same commit. Do not deserialize private data just to erase it.
+        const keys = log.index('trip').getAllKeys(id);
+        keys.onsuccess = () => {
+          for (const key of keys.result) log.delete(key);
+          trips.delete(id);
+          set(undefined);
+        };
+      };
+    }),
     get:(id)=>transaction('readonly',(tx,set,fail)=>{const req=tx.objectStore('trips').get(id);req.onsuccess=()=>{try{set(req.result?parsed(req.result):undefined);}catch{fail(error('STORE_DATA_INVALID'));}};}),
     save:(document,opts)=>mutate(document.id,opts.opId,'save',{document,expectedRevision:opts.expectedRevision},current=>{
       if(current?current.revision!==opts.expectedRevision:opts.expectedRevision!==null)throw error('CONFLICT');
@@ -113,15 +144,26 @@ export async function openTripStore(options: { databaseName?: string; timeoutMs?
       const evaluated=setStopProtection(current,command,new Date().toISOString(),opts.expectedRevision);
       if(!evaluated.ok)throw error(evaluated.code);return evaluated.document;
     }),
-    undo:(id,opId,options)=>mutate(id,opId,'undo',options?.actorId?{actorId:options.actorId}:null,(current,operations,mark)=>{
-      if(!current)throw error('NOT_FOUND');
-      const target=operations.filter(op=>op.kind!=='undo'&&!op.undone&&op.before!==null).sort((a,b)=>b.revision-a.revision)[0];
-      if(!target?.before)throw error('UNDO_NOT_AVAILABLE');
-      // Updated together with the undo document; no partial stack changes escape an abort.
-      const restored=restoreDocument(current,target.before,undefined,options?.actorId);
-      mark({...target,undone:true});
-      return restored;
+    lastUndoableOp: (id, revision) => transaction('readonly', (tx, set, fail) => {
+      const history = tx.objectStore('operations').index('trip').getAll(id);
+      history.onsuccess = () => {
+        try { set(undoTarget((history.result as Operation[]).sort(newestFirst)[0], revision)?.opId ?? null); }
+        catch { fail(error('STORE_DATA_INVALID')); }
+      };
     }),
+    undo: (id, opId, options) => mutate(id, opId, 'undo',
+      options?.targetOpId !== undefined || options?.expectedRevision !== undefined ? options : options?.actorId ? { actorId: options.actorId } : null,
+      (current, operations, mark) => {
+        if (!current) throw error('NOT_FOUND');
+        if (options?.expectedRevision !== undefined && current.revision !== options.expectedRevision) throw error('CONFLICT');
+        const target = undoTarget(operations[0], current.revision);
+        if (!target?.before) throw error('UNDO_NOT_AVAILABLE');
+        if (options?.targetOpId !== undefined && options.targetOpId !== target.opId) throw error('CONFLICT');
+        // Updated together with the undo document; no partial stack changes escape an abort.
+        const restored = restoreDocument(current, target.before, undefined, options?.actorId);
+        mark({ ...target, undone: true });
+        return restored;
+      }),
     queryReceipt:(id,opId)=>transaction('readonly',(tx,set)=>{const req=tx.objectStore('operations').get([id,opId]);req.onsuccess=()=>{const op=req.result as Operation|undefined;set(op?{tripId:id,opId,revision:op.revision,committedAt:op.committedAt}:undefined);};}),
     close:()=>{closed=true;db.close();},
   };

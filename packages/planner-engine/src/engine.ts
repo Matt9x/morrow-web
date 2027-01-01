@@ -16,6 +16,9 @@ import {
 } from './validation-helpers.ts';
 import { createPlannerTools } from './tools.ts';
 
+/** Same fallback as the web OpenAI-compatible preset. The endpoint is always supplied separately. */
+export const DEFAULT_MODEL_ID = 'gpt-4o-mini';
+
 function jsonForPrompt(value: unknown): string {
   return JSON.stringify(value).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e');
 }
@@ -462,7 +465,7 @@ export async function runPlanner(input: PlannerInput, options: PlannerOptions, f
   const baseBudget = options.maxSteps?.[input.mode] ?? (input.mode === 'adjust' ? 10 : 18);
   const repairSteps = options.repairSteps ?? 6;
   const request = {
-    model: provider.chatModel(options.modelId ?? 'agnes-3.0-flash'),
+    model: provider.chatModel(options.modelId || DEFAULT_MODEL_ID),
     maxRetries: options.maxRetries ?? 2,
     abortSignal: input.signal,
     prepareStep: ({ stepNumber }: { stepNumber: number }) => { run.step = stepNumber; return {}; },

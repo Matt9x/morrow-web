@@ -32,7 +32,6 @@ apps/web/src/assets/fonts/IBM-Plex-Mono-OFL.txt
 apps/web/src/assets/fonts/ibm-plex-mono-latin-400-normal.woff2
 apps/web/src/assets/fonts/ibm-plex-mono-latin-500-normal.woff2
 apps/web/src/assets/fonts/ibm-plex-mono-latin-600-normal.woff2
-apps/web/src/assets/itinerary-route.svg
 apps/web/src/booking/BookingDialog.tsx
 apps/web/src/booking/booking.css
 apps/web/src/booking/links.test.ts
@@ -45,7 +44,6 @@ apps/web/src/components/paper-art.tsx
 apps/web/src/components/ui/alert.tsx
 apps/web/src/components/ui/badge.tsx
 apps/web/src/components/ui/button.tsx
-apps/web/src/components/ui/card.tsx
 apps/web/src/components/ui/input.tsx
 apps/web/src/components/ui/textarea.tsx
 apps/web/src/connections/ConnectionDrawer.tsx
@@ -104,6 +102,7 @@ apps/web/src/family-sources.ts
 apps/web/src/hooks/conversation-trip-switch.test.tsx
 apps/web/src/hooks/useAssistantRunner.ts
 apps/web/src/hooks/useLanSync.ts
+apps/web/src/hooks/usePlaceRoutes.test.tsx
 apps/web/src/hooks/usePlaceRoutes.ts
 apps/web/src/hooks/useTripWorkspace.ts
 apps/web/src/hooks/useWorkbenchNavigation.ts
@@ -204,6 +203,7 @@ apps/web/src/styles.css
 apps/web/src/sync/SessionDialog.tsx
 apps/web/src/sync/SyncConflictDialog.tsx
 apps/web/src/sync/SyncStatusControls.tsx
+apps/web/src/sync/TripActionsDialog.tsx
 apps/web/src/sync/sync-components.test.tsx
 apps/web/src/sync/sync.css
 apps/web/src/trip-import/build.test.ts
@@ -221,12 +221,14 @@ apps/web/src/ui/tactile-sound.ts
 apps/web/src/vite-env.d.ts
 apps/web/src/workbench/Amap2DView.tsx
 apps/web/src/workbench/ConstraintsDialog.tsx
+apps/web/src/workbench/EditFormDialog.tsx
 apps/web/src/workbench/EditVisitDialog.tsx
 apps/web/src/workbench/FirstRun.tsx
 apps/web/src/workbench/ItineraryPane.tsx
 apps/web/src/workbench/MobileNav.tsx
 apps/web/src/workbench/TopBar.tsx
 apps/web/src/workbench/WorkbenchSections.tsx
+apps/web/src/workbench/editing.test.tsx
 apps/web/src/workbench/shared.ts
 apps/web/tsconfig.json
 apps/web/vite.config.ts
@@ -403,10 +405,12 @@ test/web-e2e/calendar-share.spec.ts
 test/web-e2e/collections.spec.ts
 test/web-e2e/connections-trace.spec.ts
 test/web-e2e/editions/editions.spec.ts
+test/web-e2e/editing-and-map.spec.ts
 test/web-e2e/family-online.spec.ts
 test/web-e2e/family-pilot.spec.ts
 test/web-e2e/m5-release-gate.spec.ts
 test/web-e2e/on-trip.spec.ts
+test/web-e2e/planner-fixture.ts
 test/web-e2e/protection.spec.ts
 test/web-e2e/pwa.spec.ts
 test/web-e2e/restart.spec.ts

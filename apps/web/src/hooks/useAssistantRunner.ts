@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import {
-  applyChanges, createId, createTripDocument, isLocked, protectedAnchorFindings, reviewWithExceptions, validatePlan,
+  createId, createTripDocument, isLocked, protectedAnchorFindings, reviewWithExceptions, validatePlan,
 } from '@morrow/web-core';
 import type { PlanProposal, TripDocument, ValidationResult } from '@morrow/web-core';
 import { hasModel } from '../connections/config';
 import { planInBrowser } from '../providers/browser';
 import { planViaGateway } from '../providers/gateway';
+import { formatClarification } from '@morrow/protocol';
+import { conversationMessagesHash, readConversationSyncMeta, saveConversationSyncMeta, turnsToSyncMessages } from '../providers/sync';
 import { NetworkError } from '../providers/amap';
 import { offlinePlan, validatePreview } from '../conversation/suggestions';
 import type { Turn } from '../conversation/Conversation';
@@ -141,12 +143,9 @@ export function useAssistantRunner(opts: AssistantOptions) {
     const started = performance.now();
     const { signal } = controller;
     const running = () => !signal.aborted && abortRef.current === controller;
-    const history = turns.slice(-8).flatMap(turn => [
-      { role: 'user' as const, content: turn.question },
-      { role: 'assistant' as const, content: turn.clarification
-        ? `${turn.reply}\n待选问题：${turn.clarification.prompt}\n选项：${turn.clarification.options.map((option, i) => `${i + 1}. ${option}`).join('；')}`
-        : turn.reply },
-    ]).filter(item => item.content.trim());
+    const gatewayModel = !directModel && gatewayModelRef.current;
+    // Use the same 4,000-character projection as conversation sync. Clarification replies already include their numbered options.
+    const history = turnsToSyncMessages(turns.slice(-8));
     setTurns(items => [...items.slice(-15), { question, reply: '', detail: '' }]);
     setRightView('assistant'); if (matchMedia('(max-width: 760px)').matches) setMobilePane('assistant'); setBusy(true); setTrace([]); setError(''); setOfferGateway(false); setFeedback(''); setProposal(null); setAlternatives([]);
     setRunStatus('正在核对第 ' + (dayIndex + 1) + ' 天的安排…');
@@ -154,8 +153,9 @@ export function useAssistantRunner(opts: AssistantOptions) {
     let streamed = '';
     let usageLabel = '';
     let clarification: Turn['clarification'];
-    let result: { proposal?: PlanProposal; reply: string; alternatives?: PlanProposal[]; clarification?: Turn['clarification'] };
+    let result: { proposal?: PlanProposal; reply: string; alternatives?: PlanProposal[]; clarification?: Turn['clarification']; conversationVersion?: number };
     const showStatus = (message: string) => { if (running()) setRunStatus(message); };
+    const addTrace = (message: string) => { if (running()) setTrace(steps => [...steps, message]); };
     try {
       if (directModel) {
         const direct = await planInBrowser(connections, doc, request, signal, chunk => {
@@ -174,23 +174,27 @@ export function useAssistantRunner(opts: AssistantOptions) {
           runId: createId('local-run'), tripId: doc.id,
           startedAt: new Date(Date.now() - Math.round(performance.now() - started)).toISOString(),
           durationMs: Math.max(0, Math.round(performance.now() - started)), model: connections.model, prompt: question,
-          toolCalls: direct.trace ?? [], usage: direct.usage,
+          toolCalls: direct.trace ?? [], statusEvents: direct.statusEvents, usage: direct.usage,
           outcome: direct.proposal.changes.length ? 'proposal_ready' : direct.clarifications.length ? 'needs_input' : 'incomplete',
         };
-        if (running()) setLocalTraceRuns(items => [...items.slice(-9), localRecord]);
+        if (running()) {
+          setLocalTraceRuns(items => [...items.slice(-9), localRecord]);
+          for (const event of direct.statusEvents) addTrace(event.message);
+        }
         const rawUsage = direct.usage as { inputTokens?: number; outputTokens?: number } | undefined;
         if (rawUsage?.inputTokens !== undefined) usageLabel = `${(rawUsage.inputTokens ?? 0) + (rawUsage.outputTokens ?? 0)} tokens`;
         const firstChoice = direct.clarifications[0];
         clarification = clarification ?? (firstChoice ? { kind: 'choices', prompt: firstChoice.question, options: firstChoice.choices, multi: firstChoice.multi } : undefined);
         result = {
           proposal: firstChoice ? undefined : direct.proposal, alternatives: firstChoice ? [] : direct.alternatives.map(a => a.proposal),
-          reply: clarification ? `${clarification.prompt}（可选：${clarification.options.join(' / ')}）` : direct.reply || streamed || '我整理了一份调整建议。',
+          reply: clarification ? formatClarification(clarification.prompt, clarification.options) : direct.reply || streamed || '我整理了一份调整建议。',
           ...(clarification ? { clarification } : {}),
         };
-      } else if (gatewayModelRef.current) {
-        const gatewayResult = await planViaGateway(doc, csrfTokenRef.current, request, signal, {
-          onRun: id => { activeRunId.current = id; }, onStatus: showStatus,
-          onTrace: message => setTrace(steps => [...steps, message]),
+      } else if (gatewayModel) {
+        const gatewayResult = await planViaGateway(doc, csrfTokenRef.current, question, signal, {
+          onRun: id => { if (running()) activeRunId.current = id; }, onStatus: showStatus,
+          onTrace: addTrace,
+          onSources: items => { for (const item of items) addTrace('规划依据：' + item.description); },
           onPreview: draft => { if (running()) setProposal(draft); },
           onText: chunk => {
             if (!running() || streamed.length >= 2000) return;
@@ -202,7 +206,7 @@ export function useAssistantRunner(opts: AssistantOptions) {
             if (running()) updateTurn({ clarification: card }, runTripId);
           },
           onUsage: usage => { usageLabel = `${usage.promptTokens + usage.completionTokens} tokens`; },
-        }, { history, conversationId: doc.id });
+        }, { history, conversationId: doc.id, dayIndex });
         result = { ...gatewayResult, ...(clarification ? { clarification } : {}) };
       } else {
         result = offlinePlan(doc, currentDay, question);
@@ -214,7 +218,8 @@ export function useAssistantRunner(opts: AssistantOptions) {
         draft = undefined;
       }
       const reply = result.reply || (draft ? '建议已生成，尚未应用。' : '没有可应用的变动。');
-      if (!streamed && !gatewayModelRef.current) {
+      // Only simulate streaming for the offline replay. A tool-only model response is already final.
+      if (!directModel && !gatewayModel && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
         showStatus('正在校验变更');
         for (let i = 0; i < reply.length; i += 2) {
           await new Promise(resolve => setTimeout(resolve, 44));
@@ -224,7 +229,18 @@ export function useAssistantRunner(opts: AssistantOptions) {
       }
       if (currentTrip.current?.id !== doc.id || currentTrip.current.revision !== doc.revision)
         throw new Error('行程已改变，请基于当前版本重新规划。');
-      if (draft && (directModel || gatewayModelRef.current)) draft = validatePreview(doc, draft);
+      if (draft && (directModel || gatewayModel)) draft = validatePreview(doc, draft);
+      // A committed gateway turn is already synchronized. Only acknowledge it on top of a known,
+      // unchanged baseline; a divergent local edit or an intervening remote write must still reconcile.
+      if (gatewayModel && result.conversationVersion && result.reply === reply) {
+        const before = turnsToSyncMessages(turns);
+        const meta = readConversationSyncMeta(doc.id);
+        const clean = meta ? meta.hash === conversationMessagesHash(before) : before.length === 0;
+        if (clean && result.conversationVersion === (meta?.version ?? 0) + 1) {
+          const after = turnsToSyncMessages([...turns.slice(-15), { question, reply }]);
+          saveConversationSyncMeta(doc.id, { version: result.conversationVersion, hash: conversationMessagesHash(after) });
+        }
+      }
       result.alternatives = (result.alternatives ?? []).map(alt => validatePreview(doc, alt)).filter(alt => alt.id !== draft?.id);
       const conflicts = draft?.validation.findings.filter(f => f.severity === 'FAIL').length ?? 0;
       const affected = draft ? protectedAnchorFindings(doc, draft.changes).length : 0;

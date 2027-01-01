@@ -4,7 +4,12 @@ import { TripDocumentSchema, type TripDocument } from '@morrow/web-core';
 import { z } from 'zod';
 import type { PlannerStorage, StoredTrip } from '../storage.ts';
 import { canAccessConversation, canEdit, domainContext, mergePrivateFields, projectForActor } from '../sync-projection.ts';
-import { conversationMessageSchema, defaultSessionActorId, errorReply, type Session } from '../security.ts';
+import { ACTOR_ID_PATTERN, conversationMessageSchema, defaultSessionActorId, errorReply, type Session } from '../security.ts';
+
+const deleteSchema = z.object({ expectedRevision: z.number().int().nonnegative() }).strict();
+const memberSchema = deleteSchema.extend({ role: z.enum(['editor', 'viewer']).nullable() });
+const stale = (reply: any, currentRevision: number | null) =>
+  errorReply(reply, 409, 'STALE_REVISION', 'Trip changed on another device; pull and retry.', { currentRevision });
 
 type SyncRoutesOptions = {
   authorize: (req: any, reply: any, requireCsrf?: boolean) => { id: string; session: Session } | null;
@@ -51,6 +56,61 @@ export function registerSyncRoutes(app: ReturnType<typeof Fastify>, opts: SyncRo
     if (!actorId) return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Not a member of this trip.');
     try { return { document: projectForActor(stored, actorId), revision: stored.revision, planningVersion: stored.planningVersion }; }
     catch { return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Not a member of this trip.'); }
+  });
+
+  function requireOwner(req: any, reply: any) {
+    const auth = authorize(req, reply); if (!auth) return;
+    const stored = storage.getTrip(auth.session.ownerScope, String(req.params.id));
+    if (!stored) { errorReply(reply, 404, 'TRIP_NOT_FOUND', 'Trip not found.'); return; }
+    const actorId = resolveCallerActor(stored, auth.session);
+    if (!actorId || !stored.document.core.trip.members.some(m => m.actorId === actorId && m.active && m.role === 'owner')) {
+      errorReply(reply, 403, 'NOT_AUTHORIZED', 'Only an active owner can manage this trip.');
+      return;
+    }
+    return { stored, actorId };
+  }
+
+  app.delete('/api/sync/trips/:id', async (req: any, reply: any) => {
+    const owner = requireOwner(req, reply); if (!owner) return;
+    const parsed = deleteSchema.safeParse(req.body);
+    if (!parsed.success) return errorReply(reply, 400, 'INVALID_REVISION', 'Provide expectedRevision.');
+    const { stored } = owner;
+    if (parsed.data.expectedRevision !== stored.revision) return stale(reply, stored.revision);
+    const result = storage.deleteTrip(stored.ownerScope, stored.tripId, stored.revision);
+    if (!result.ok) return stale(reply, result.currentRevision);
+    return { deleted: true };
+  });
+
+  app.patch('/api/sync/trips/:id/members/:actorId', async (req: any, reply: any) => {
+    const owner = requireOwner(req, reply); if (!owner) return;
+    const { actorId, stored } = owner;
+    const target = String(req.params.actorId);
+    const parsed = memberSchema.safeParse(req.body);
+    if (!parsed.success || !ACTOR_ID_PATTERN.test(target) || target === defaultSessionActorId(stored.ownerScope))
+      return errorReply(reply, 400, 'INVALID_MEMBER', 'Provide a member ID, expectedRevision and an editor, viewer or null role.');
+    const { expectedRevision, role } = parsed.data;
+    if (expectedRevision !== stored.revision) return stale(reply, stored.revision);
+    const { document } = stored;
+    const { trip } = document.core;
+    const member = trip.members.find(m => m.actorId === target);
+    if (target === trip.creatorId || target === trip.ownerId || member?.role === 'owner')
+      return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Cannot remove or reassign an owner or creator.');
+    if (role === null) {
+      if (!member?.active) return errorReply(reply, 404, 'MEMBER_NOT_FOUND', 'Active member not found.');
+      // Preserve attribution and entity references without granting future access.
+      member.active = false;
+    } else if (member) {
+      member.role = role;
+      member.active = true;
+    } else trip.members.push({ actorId: target, role, active: true });
+    trip.membershipVersion++;
+    document.core.localRevision++;
+    const timestamp = now();
+    document.updatedAt = new Date(timestamp).toISOString();
+    if (!TripDocumentSchema.safeParse(document).success) return errorReply(reply, 400, 'INVALID_MEMBER', 'Invalid member change.');
+    const result = storage.saveTrip({ ...stored, updatedAt: timestamp }, stored.revision, stored.planningVersion);
+    if (!result.ok) return stale(reply, result.currentRevision);
+    return { document: projectForActor(result.trip, actorId), revision: result.trip.revision, planningVersion: result.trip.planningVersion };
   });
 
   app.put('/api/sync/trips/:id', async (req: any, reply: any) => {
@@ -100,6 +160,9 @@ export function registerSyncRoutes(app: ReturnType<typeof Fastify>, opts: SyncRo
             nextTrip.members.some((m, i) => m.actorId !== beforeTrip.members[i]?.actorId || m.role !== beforeTrip.members[i]?.role || m.active !== beforeTrip.members[i]?.active))
           return errorReply(reply, 403, 'NOT_AUTHORIZED', 'Only trip owners can modify ownerId, members, membershipVersion or core.trip.id.');
       }
+      // Even an explicit overwrite using a freshly read CAS revision must not silently undo
+      // a more recent membership revocation from another device.
+      if (incoming.core.trip.membershipVersion < existing.document.core.trip.membershipVersion) return stale(reply, existing.revision);
       try { documentToSave = mergePrivateFields(existing.document, incoming, actorId); }
       catch { return errorReply(reply, 400, 'INVALID_DOCUMENT', 'Merged trip document is invalid.'); }
       ledger = existing.ledger;
@@ -117,7 +180,7 @@ export function registerSyncRoutes(app: ReturnType<typeof Fastify>, opts: SyncRo
       tripId: incoming.id, ownerScope: auth.session.ownerScope, actorId: existing?.actorId ?? actorId, document: nextDoc, ledger,
       revision: existing?.revision ?? 0, planningVersion: nextDoc.core.trip.planningVersion, updatedAt: now(),
     }, expectedRevision, expectedPlanningVersion);
-    if (!stored.ok) return errorReply(reply, 409, 'STALE_REVISION', 'Trip changed on another device; pull and retry.', { currentRevision: stored.currentRevision });
+    if (!stored.ok) return stale(reply, stored.currentRevision);
     return { document: projectForActor(stored.trip, actorId), revision: stored.trip.revision, planningVersion: stored.trip.planningVersion };
   });
 

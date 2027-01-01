@@ -42,8 +42,10 @@ function applyOne(doc: TripDocument, change: PlanChange, ledger: EvaluationConte
       const details = doc.visitDetails[visit.id] ?? blankDetails();
       doc.visitDetails[visit.id] = { ...details, ...(change.costMinor !== undefined ? { costMinor: change.costMinor } : {}),
         ...(change.mustVisit !== undefined ? { mustVisit: change.mustVisit } : {}), ...(change.internalWalkMeters !== undefined ? { internalWalkMeters: change.internalWalkMeters } : {}),
-        ...(change.openingWindow !== undefined ? { openingWindow: change.openingWindow } : {}),
-        ...(change.booking !== undefined ? { booking: structuredClone(change.booking) } : {}) };
+        ...(change.openingWindow !== undefined ? { openingWindow: change.openingWindow } : {}) };
+      // Null clears the record; an omitted booking keeps the existing private fields.
+      if (change.booking === null) delete doc.visitDetails[visit.id]!.booking;
+      else if (change.booking !== undefined) doc.visitDetails[visit.id]!.booking = structuredClone(change.booking);
       if (change.protection !== undefined) writeProtection(doc.visitDetails[visit.id]!, change.protection);
       if (change.bufferBeforeMinutes !== undefined) doc.visitDetails[visit.id]!.bufferBeforeMinutes = change.bufferBeforeMinutes;
       if (change.timing !== undefined) affected.add(visit.dayId);
@@ -226,6 +228,37 @@ export function setStopProtection(docInput: TripDocument, command: SetStopProtec
   working.revision += 1; working.updatedAt = new Date(instant(now)!).toISOString();
   return { ok: true, document: working, validation: validatePlan(working, now) };
 }
+// Only replay this actor’s changed private rows. Never rewrite unrelated rows or their versions.
+function restorePrivateCollections(current: TripSnapshot, before: TripSnapshot, actorId: string): TripSnapshot {
+  let snapshot = current;
+  let ledger: EvaluationContext['operationLedger'] = [];
+  const apply = (payload: Record<string, unknown>) => {
+    const made = command(snapshot, actorId, payload, ledger);
+    snapshot = made.snapshot; ledger = made.ledger;
+  };
+  const items = new Map(before.privateChecklistItems.filter(i => i.creatorId === actorId).map(i => [i.id, i]));
+  for (const item of current.privateChecklistItems) if (item.creatorId === actorId) {
+    const previous = items.get(item.id);
+    if (!previous) apply({ kind: 'deletePrivateChecklistItem', itemId: item.id, expectedEntityVersion: item.version });
+    else if (previous.category === item.category && previous.label === item.label && previous.checked === item.checked) items.delete(item.id);
+  }
+  for (const item of items.values()) {
+    apply({ kind: 'upsertPrivateChecklistItem', itemId: item.id,
+      expectedEntityVersion: snapshotEntityVersion(snapshot, 'private-checklist-item', item.id, actorId), category: item.category, label: item.label, checked: item.checked });
+  }
+  const notes = new Map(before.privateNotes.filter(n => n.creatorId === actorId).map(n => [n.id, n]));
+  for (const note of current.privateNotes) if (note.creatorId === actorId) {
+    const previous = notes.get(note.id);
+    if (!previous) apply({ kind: 'deletePrivateNote', noteId: note.id, expectedEntityVersion: note.version });
+    else if (previous.body === note.body && previous.visitId === note.visitId) notes.delete(note.id);
+  }
+  for (const note of notes.values()) {
+    apply({ kind: 'upsertPrivateNote', noteId: note.id,
+      expectedEntityVersion: snapshotEntityVersion(snapshot, 'private-note', note.id, actorId), visitId: note.visitId, body: note.body });
+  }
+  return snapshot;
+}
+
 /** Restore a prior planning state through domain commands so entity versions and tombstones remain monotonic. */
 export function restoreDocument(currentInput: TripDocument, beforeInput: TripDocument, now = new Date().toISOString(), requestedActorId?: string): TripDocument {
   const current = TripDocumentSchema.parse(currentInput) as TripDocument;
@@ -234,6 +267,13 @@ export function restoreDocument(currentInput: TripDocument, beforeInput: TripDoc
       current.core.days.map((d) => d.id).join('\0') !== before.core.days.map((d) => d.id).join('\0'))
     throw new TypeError('Cannot restore across a different trip or day structure');
   let snapshot = current.core; let ledger: EvaluationContext['operationLedger'] = []; const actorId = resolveActorId(snapshot, requestedActorId);
+  if (snapshot.trip.members.some(member => member.active && member.actorId === actorId && member.role === 'viewer')) {
+    // A viewer may only undo their own private changes. Keep the live itinerary and membership,
+    // including changes by editors that were not present in the operation's before-image.
+    const core = restorePrivateCollections(snapshot, before.core, actorId);
+    if (core === snapshot) throw new Error('UNDO_NOT_AVAILABLE');
+    return TripDocumentSchema.parse({ ...current, core, revision: current.revision + 1, updatedAt: new Date(instant(now)!).toISOString() });
+  }
   const apply = (payload: Record<string, unknown>) => { const made = command(snapshot, actorId, payload, ledger); snapshot = made.snapshot; ledger = made.ledger; };
   for (const visit of [...snapshot.visits]) {
     const day = snapshot.days.find((d) => d.id === visit.dayId)!;
@@ -270,23 +310,7 @@ export function restoreDocument(currentInput: TripDocument, beforeInput: TripDoc
     apply({ kind: 'upsertSharedChecklistItem', itemId: item.id,
       expectedEntityVersion: snapshotEntityVersion(snapshot, 'shared-checklist-item', item.id), category: item.category, label: item.label, checked: item.checked });
   }
-  // Reconcile only this actor's private checklists & notes (never touch peer-private data).
-  const beforePrivateCheckIds = new Set(before.core.privateChecklistItems.filter(i => i.creatorId === actorId).map(i => i.id));
-  for (const item of [...snapshot.privateChecklistItems]) if (item.creatorId === actorId && !beforePrivateCheckIds.has(item.id)) {
-    apply({ kind: 'deletePrivateChecklistItem', itemId: item.id, expectedEntityVersion: item.version });
-  }
-  for (const item of before.core.privateChecklistItems.filter(i => i.creatorId === actorId)) {
-    apply({ kind: 'upsertPrivateChecklistItem', itemId: item.id,
-      expectedEntityVersion: snapshotEntityVersion(snapshot, 'private-checklist-item', item.id, actorId), category: item.category, label: item.label, checked: item.checked });
-  }
-  const beforeNoteIds = new Set(before.core.privateNotes.filter(n => n.creatorId === actorId).map(n => n.id));
-  for (const note of [...snapshot.privateNotes]) if (note.creatorId === actorId && !beforeNoteIds.has(note.id)) {
-    apply({ kind: 'deletePrivateNote', noteId: note.id, expectedEntityVersion: note.version });
-  }
-  for (const note of before.core.privateNotes.filter(n => n.creatorId === actorId)) {
-    apply({ kind: 'upsertPrivateNote', noteId: note.id,
-      expectedEntityVersion: snapshotEntityVersion(snapshot, 'private-note', note.id, actorId), visitId: note.visitId, body: note.body });
-  }
+  snapshot = restorePrivateCollections(snapshot, before.core, actorId);
   const preservedPlaceIds = new Set(before.core.places.map((p) => p.id));
   const pooledPlaceIds = new Set(snapshot.unscheduledPlaces.map((p) => p.placeId));
   const removedPlaces = snapshot.places.filter((p) => !preservedPlaceIds.has(p.id) && !pooledPlaceIds.has(p.id));

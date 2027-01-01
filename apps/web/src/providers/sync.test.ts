@@ -5,7 +5,7 @@ import {
   markTripSynced, pushConversationAfterTurn, pushSyncTrip, pushSyncTripAfterApply, readConversationSyncMeta, readSyncRevisions,
   readTripSyncMeta, restoreConversationFromSync, sameSharedPlan, saveLocalTripCopy, saveSyncRevision, sendSyncCommand,
   syncMessagesToTurns, turnsToSyncMessages, conversationMessagesHash, pullSyncConversation, writeTripSyncMeta,
-  tripSyncSignature, sameTripForActor,
+  deleteSyncTrip, forSyncActor, forgetTripSync, pushViewerChanges, updateSyncMember, tripSyncSignature, sameTripForActor,
 } from './sync.ts';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -524,5 +524,86 @@ describe('private-field sync baseline and lossless local copy (High 2)', () => {
     expect(exported).not.toContain('常用药');
     expect(JSON.parse(exported).document.core.privateNotes).toBeUndefined();
     expect(JSON.parse(exported).document.core.privateChecklistItems).toBeUndefined();
+  });
+});
+
+
+describe('sync lifecycle and viewer isolation', () => {
+  it('keeps the previous CAS after a deleted remote 409, without a follow-up GET', async () => {
+    stubStorage();
+    const doc = createSampleTrip('杭州', 1);
+    markTripSynced(doc.id, doc, 5);
+    const fetchMock = vi.fn().mockResolvedValueOnce(Response.json({ error: { code: 'STALE_REVISION' }, currentRevision: null }, { status: 409 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(pushSyncTripAfterApply(doc, 't')).resolves.toEqual({ status: 'conflict', currentRevision: null });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(readSyncRevisions()[doc.id]).toBe(5);
+  });
+
+  it('changes roles using server CAS, treats membership changes as divergence, and deletes only that trip’s metadata', async () => {
+    stubStorage();
+    const doc = createSampleTrip('杭州', 1);
+    const changed = structuredClone(doc);
+    changed.core.trip.members.push({ actorId: 'visitor', active: true, role: 'viewer' });
+    changed.core.trip.membershipVersion++;
+    markTripSynced(doc.id, doc, 2); saveSyncRevision('another', 5);
+    expect(decidePullMerge(doc, changed, readTripSyncMeta(doc.id)).action).toBe('update');
+    const fetchMock = vi.fn().mockResolvedValueOnce(Response.json({ document: changed, revision: 3 }))
+      .mockResolvedValueOnce(Response.json({ deleted: true }));
+    vi.stubGlobal('fetch', fetchMock);
+    await updateSyncMember(doc.id, 'visitor', 'viewer', 2, 't');
+    await deleteSyncTrip(doc.id, 3, 't');
+    expect(fetchMock.mock.calls[0]![0]).toBe(`/api/sync/trips/${doc.id}/members/visitor`);
+    expect(fetchMock.mock.calls[0]![1]).toMatchObject({ method: 'PATCH', headers: { 'X-CSRF-Token': 't' } });
+    expect(JSON.parse(fetchMock.mock.calls[0]![1].body)).toEqual({ expectedRevision: 2, role: 'viewer' });
+    expect(fetchMock.mock.calls[1]![1]).toMatchObject({ method: 'DELETE', headers: { 'X-CSRF-Token': 't' } });
+    expect(JSON.parse(fetchMock.mock.calls[1]![1].body)).toEqual({ expectedRevision: 3 });
+    forgetTripSync(doc.id);
+    expect(readSyncRevisions()).toEqual({ another: 5 }); expect(readTripSyncMeta(doc.id)).toEqual({});
+  });
+
+  it('only sends viewer-owned note and checklist commands, including tombstones, with domain CAS', async () => {
+    stubStorage();
+    const remote = createSampleTrip('杭州', 1);
+    const tripId = remote.core.trip.id;
+    const actorId = 'visitor';
+    remote.core.trip.members.push({ actorId, active: true, role: 'viewer' });
+    for (const item of Object.values(remote.visitDetails)) delete item.booking;
+    remote.core.privateNotes = [{ id: 'old', body: 'remove', creatorId: actorId, version: 1, tripId, visitId: null }];
+    remote.core.privateChecklistItems = [{ id: 'old-check', category: '其他', label: '旧', checked: false, creatorId: actorId, version: 2, tripId }];
+    const saved = structuredClone(remote);
+    saved.core.privateNotes = [{ id: 'new', body: 'my note', creatorId: actorId, version: 1, tripId, visitId: null }];
+    saved.core.privateChecklistItems = [{ id: 'new-check', category: '其他', label: '新', checked: true, creatorId: actorId, version: 1, tripId }];
+    saved.core.tombstones.push({ kind: 'private-note', id: 'old', creatorId: actorId, version: 2 },
+      { kind: 'private-checklist-item', id: 'old-check', creatorId: actorId, version: 3 });
+    const local = structuredClone(saved);
+    local.core.privateNotes.push({ ...saved.core.privateNotes[0]!, creatorId: local.core.trip.creatorId, body: 'OWNER_ONLY' });
+    const visit = local.core.visits[0]!.id;
+    local.visitDetails[visit]!.booking = { category: 'transit', trainCode: 'OWNER_TRAIN', confirmedAt: null, remark: null };
+    expect(JSON.stringify(forSyncActor(local, actorId))).not.toMatch(/OWNER_ONLY|OWNER_TRAIN/);
+    expect(local.visitDetails[visit]!.booking?.trainCode).toBe('OWNER_TRAIN');
+    const fetchMock = vi.fn().mockResolvedValueOnce(Response.json({ document: remote, revision: 5 }));
+    for (let i = 6; i <= 9; i++) fetchMock.mockResolvedValueOnce(Response.json({ document: saved, revision: i }));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(pushViewerChanges(local, actorId, 'token')).resolves.toEqual({ status: 'synced', revision: 9 });
+    const commands = fetchMock.mock.calls.slice(1).map(([url, init]) => {
+      expect(url).toBe(`/api/sync/trips/${local.id}/commands`);
+      expect(init.method).toBe('POST'); expect(init.body).not.toMatch(/OWNER_ONLY|booking|document/);
+      const { command } = JSON.parse(init.body);
+      expect(command).toMatchObject({ tripId, expectedMembershipVersion: local.core.trip.membershipVersion });
+      return [command.kind, command.expectedEntityVersion];
+    });
+    expect(commands).toEqual([['upsertPrivateNote', 0], ['upsertPrivateChecklistItem', 0], ['deletePrivateNote', 1], ['deletePrivateChecklistItem', 2]]);
+    expect(readSyncRevisions()[local.id]).toBe(9);
+  });
+
+  it('signals authentication failures but not role denials', async () => {
+    const window = new EventTarget(); const expired = vi.fn();
+    window.addEventListener('morrow:session-invalid', expired); vi.stubGlobal('window', window);
+    for (const [status, code] of [[401, 'SESSION_EXPIRED'], [403, 'CSRF_INVALID'], [403, 'NOT_AUTHORIZED']] as const) {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json({ error: { code } }, { status })));
+      await expect(deleteSyncTrip('d', 1, 't')).rejects.toMatchObject({ code, status });
+    }
+    expect(expired).toHaveBeenCalledTimes(2);
   });
 });

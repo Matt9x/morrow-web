@@ -26,7 +26,7 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
   };
   const app = Fastify({ logger: loggerOptions, bodyLimit: maxBodyBytes, trustProxy: false, requestIdHeader: 'x-request-id' });
   const runs = new Map<string, { owner: string; controller: AbortController }>();
-  const storage = new PlannerStorage(cfg.storagePath ?? ':memory:');
+  const storage = new PlannerStorage(cfg.storagePath ?? ':memory:', now);
   let closing = false;
 
   const modelConfigured = Boolean(cfg.modelApiKey && cfg.modelBaseUrl);
@@ -42,7 +42,9 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
     reply.header('x-request-id', String(req.id));
     if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
       if (!requestOriginAllowed(req)) return errorReply(reply, 403, 'ORIGIN_NOT_ALLOWED', 'Request origin is not allowed.');
-      if (req.url.startsWith('/api/') && req.headers['content-type']?.split(';')[0].trim() !== 'application/json' && !req.url.startsWith('/api/plan-runs/'))
+      const emptyLogout = req.method === 'DELETE' && req.url === '/api/session' && !req.headers['content-type'] &&
+        !req.headers['transfer-encoding'] && Number(req.headers['content-length'] ?? 0) === 0;
+      if (!emptyLogout && req.url.startsWith('/api/') && req.headers['content-type']?.split(';')[0].trim() !== 'application/json' && !req.url.startsWith('/api/plan-runs/'))
         return errorReply(reply, 415, 'JSON_REQUIRED', 'Send a JSON request.');
     }
   });
@@ -65,7 +67,10 @@ export async function createApp(config: ApiConfig = {}, deps: Dependencies = {})
   registerSessionRoutes(app, {
     cfg, live, modelConfigured, mapConfigured, now, storage,
     sessions: security.sessions, loginFailures: security.loginFailures,
-    loadSessionById: security.loadSessionById, persistSession: security.persistSession,
+    loadSessionById: security.loadSessionById, persistSession: security.persistSession, authorize: security.authorize,
+    abortSessionRuns: id => {
+      for (const run of runs.values()) if (run.owner === id) run.controller.abort(new Error('user-cancelled'));
+    },
   });
   registerMapProxyRoutes(app, {
     cfg, live, mapConfigured, secrets, now,

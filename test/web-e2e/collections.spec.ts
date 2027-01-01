@@ -1,3 +1,4 @@
+import { mockPlannerSync } from './planner-fixture';
 import { readFile } from 'node:fs/promises';
 import { expect, test } from '@playwright/test';
 
@@ -12,10 +13,11 @@ test('pool, checklists and private notes work in workbench with undo, lock guard
     ready: true, serverAvailable: true, modelConfigured: true, mapConfigured: true, liveEnabled: true, quotaConfirmed: true, model: 'fixture', reasons: [],
   } }));
   await page.route('**/api/client-config', route => route.fulfill({ json: { amapJsKey: null, amapServiceHost: '/_AMapService' } }));
+  await mockPlannerSync(page);
   await page.route('**/api/session', route => route.fulfill({ json: { csrfToken: 'col-fixture-csrf' } }));
   await page.route('**/api/plan-runs', route => {
     capturedPlanBodies.push(route.request().postData() ?? '');
-    return route.fulfill({ contentType: 'text/event-stream', body: 'data: ' + JSON.stringify({ type: 'done', status: 'incomplete', message: '已完成离线协议测试。' }) + '\n\n' });
+    return route.fulfill({ contentType: 'text/event-stream', body: 'data: ' + JSON.stringify({ type: 'done', reason: 'completed', outcome: 'incomplete', message: '已完成离线协议测试。' }) + '\n\n' });
   });
 
   await page.goto('/');

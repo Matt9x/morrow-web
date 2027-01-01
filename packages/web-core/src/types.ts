@@ -46,7 +46,7 @@ export type PlanChange =
   | { kind: 'updateVisit'; visitId: string; title?: string; timing?: { arrival: string; depart: string } | null;
       protection?: ProtectionInput | null; bufferBeforeMinutes?: number;
       minimumStayMinutes?: number | null; costMinor?: number | null; mustVisit?: boolean; internalWalkMeters?: number | null;
-      openingWindow?: { start: string; end: string } | null; booking?: BookingDetails }
+      openingWindow?: { start: string; end: string } | null; booking?: BookingDetails | null }
   | { kind: 'removeVisit'; visitId: string }
   | { kind: 'moveVisit'; visitId: string; targetDayId: string; atIndex?: number }
   | { kind: 'setConstraints'; request: Partial<TripRequest> }

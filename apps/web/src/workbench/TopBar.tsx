@@ -1,3 +1,5 @@
+import { useState } from 'react';
+import { TripActionsDialog, type TripActions } from '../sync/TripActionsDialog';
 import { ChevronDown, MessageCircle, Navigation, Plus, Undo2, Unplug, Volume2, VolumeX } from 'lucide-react';
 import type { PlanProposal, TripDocument } from '@morrow/web-core';
 import { Button } from '@/components/ui/button';
@@ -7,6 +9,7 @@ import { cities, cityIds, type City } from '../island3d/cities';
 import { TripMenuSyncGroup, type SyncStatusSummary } from '../sync/SyncStatusControls';
 
 type TopBarProps = {
+  actions: TripActions;
   doc: TripDocument | null; resumeTrip: { current: TripDocument | null }; setDoc: (doc: TripDocument | null) => void;
   trips: TripDocument[]; busy: boolean; routeBusy: boolean; menuOpen: boolean; setMenuOpen: (v: boolean) => void;
   setLastOp: (op: string | null) => void; setProposal: (p: PlanProposal | null) => void; setCreateTab: (t: 'blank' | 'paste') => void;
@@ -21,7 +24,10 @@ type TopBarProps = {
 
 export function TopBar(props: TopBarProps) {
   const { doc, resumeTrip, setDoc, trips, busy, routeBusy, menuOpen, setMenuOpen, setLastOp, setProposal, setCreateTab, view, sampleFor, loadSample, setFamilyPane, openRepairExample, syncStatusSummary, pullCloudTrips, pushCurrentToCloud, openSessionDialog, setDismissedConflictIds, setConflictNotice, edition, undo, lastOp, showSide, modeLabel, setSettingsOpen, soundOn, toggleSound, onTripOpen = false, onToggleOnTrip } = props;
+  const [dialog, setDialog] = useState<{ id: string; mode: 'delete' | 'members' } | null>(null);
   return (<>
+    {doc && dialog?.id === doc.id && (props.actions.isOwner || dialog.mode === 'delete') &&
+      <TripActionsDialog {...props.actions} doc={doc} mode={dialog.mode} onClose={() => setDialog(null)} />}
     <header className="topbar">
       <div className="topbar-inner page-width">
         <a className="brand" href="#home" aria-label="向野首页">
@@ -47,6 +53,10 @@ export function TopBar(props: TopBarProps) {
             <Button variant="ghost" role="menuitem" onClick={() => { setFamilyPane('discovery'); setMenuOpen(false); }}>还没想好去哪</Button>
             <Button variant="ghost" role="menuitem" disabled={busy} onClick={() => void openRepairExample('replay')}>回放一次冲突修正</Button>
             <Button variant="ghost" role="menuitem" disabled={busy} onClick={() => void openRepairExample()}>试试雨天改程示例</Button>
+            {props.actions.isOwner && <Button variant="ghost" role="menuitem" disabled={busy || routeBusy || syncStatusSummary.syncBusy}
+              onClick={() => { setMenuOpen(false); setDialog({ id: doc.id, mode: 'members' }); }}>行程成员</Button>}
+            <Button variant="ghost" role="menuitem" disabled={busy || routeBusy || syncStatusSummary.syncBusy}
+              onClick={() => { setMenuOpen(false); setDialog({ id: doc.id, mode: 'delete' }); }}>删除当前行程</Button>
             <TripMenuSyncGroup
               status={syncStatusSummary}
               onPull={() => void pullCloudTrips()}

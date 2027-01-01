@@ -1,3 +1,4 @@
+import { mockPlannerSync } from './planner-fixture';
 import {test,expect,chromium} from '@playwright/test';
 import {resolve} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -5,6 +6,7 @@ import {randomUUID} from 'node:crypto';
 for (const terminal of ['cancel', 'truncated'] as const) {
   test('discard an uncompleted streamed proposal: ' + terminal, async ({ page }) => {
     await page.route('**/api/health', r => r.fulfill({ json: { ready: true, modelConfigured: true, mapConfigured: true, liveEnabled: true, quotaConfirmed: true, model: 'fixture', reasons: [] } }));
+    await mockPlannerSync(page);
     await page.route('**/api/session', r => r.fulfill({ json: { csrfToken: 'fixture' } }));
     await page.addInitScript((ending) => {
       const original = window.fetch.bind(window);
@@ -17,7 +19,8 @@ for (const terminal of ['cancel', 'truncated'] as const) {
           changes: [{ kind: 'updateVisit', visitId: doc.core.visits[0].id, title: '不应写入的标题' }],
           validation: { status: 'DRAFT', findings: [] }, sources: [] };
         const body = new ReadableStream({ start(controller) {
-          controller.enqueue(new TextEncoder().encode('data: ' + JSON.stringify({ type: 'proposal', proposal }) + '\n\n'));
+          const event = { type: 'card', index: 0, card: { kind: 'plan', proposalId: proposal.id, days: [] }, payload: { proposal, role: 'primary' } };
+          controller.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(event) + '\n\n'));
           if (ending === 'truncated') controller.close();
           else init?.signal?.addEventListener('abort', () => controller.close(), { once: true });
         }});
@@ -72,8 +75,14 @@ test('two actual pages expose a stale edit rather than overwrite the first tab',
 test('clarification stops without an applicable proposal and preserves the prompt',async({page})=>{
   await page.route('**/api/health',r=>r.fulfill({json:{ready:true,modelConfigured:true,mapConfigured:true,liveEnabled:true,quotaConfirmed:true,model:'fixture',reasons:[]}}));
   await page.route('**/api/client-config',r=>r.fulfill({json:{amapJsKey:null,amapServiceHost:'/_AMapService'}}));
+  await mockPlannerSync(page);
   await page.route('**/api/session',r=>r.fulfill({json:{csrfToken:'fixture'}}));
-  await page.route('**/api/plan-runs',r=>r.fulfill({contentType:'text/event-stream',body:'data: '+JSON.stringify({type:'status',runId:'fixture',message:'请确认住宿位置。'})+'\n\ndata: '+JSON.stringify({type:'done',runId:'fixture',status:'needs_input',message:'请确认住宿位置。'})}));
+  const events = [
+    { type: 'stage', stage: 'understanding', at: new Date().toISOString(), runId: 'fixture' },
+    { type: 'card', index: 0, card: { kind: 'choices', prompt: '请确认住宿位置。', options: ['市区', '近郊'], multi: false }, runId: 'fixture' },
+    { type: 'done', runId: 'fixture', reason: 'completed', outcome: 'needs_input', message: '请确认住宿位置。\n1. 市区；2. 近郊' },
+  ];
+  await page.route('**/api/plan-runs', r => r.fulfill({ contentType: 'text/event-stream', body: events.map(event => `data: ${JSON.stringify(event)}\n\n`).join('') }));
   await page.goto('/');await page.getByRole('button',{name:/查看合成示例/}).click();
   await page.getByRole('button',{name:'打开对话',exact:true}).click();
   await page.getByLabel('描述你想怎么安排').fill('减少步行');

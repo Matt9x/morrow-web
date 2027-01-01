@@ -1,3 +1,4 @@
+import { DEFAULT_MODEL_ID } from '@morrow/planner-engine';
 import { loadConfig } from '../src/app.ts';
 import { runAgentEvalSuite } from './runner.ts';
 
@@ -18,7 +19,7 @@ if (live && (!cfg.modelApiKey || !cfg.modelBaseUrl)) {
 const report = await runAgentEvalSuite({
   scripted: !live,
   stream: live ? process.env.MORROW_EVAL_STREAM !== 'false' : false,
-  ...(live ? { model: { apiKey: cfg.modelApiKey!, baseURL: cfg.modelBaseUrl!, modelId: cfg.modelId ?? 'agnes-3.0-flash' } } : {}),
+  ...(live ? { model: { apiKey: cfg.modelApiKey!, baseURL: cfg.modelBaseUrl!, modelId: cfg.modelId || DEFAULT_MODEL_ID } } : {}),
   ...(priceIn !== undefined && priceOut !== undefined ? { prices: { inputPerMillion: priceIn, outputPerMillion: priceOut } } : {}),
   outputDir,
 });

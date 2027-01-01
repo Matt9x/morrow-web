@@ -4,6 +4,7 @@ import {
 } from '@morrow/web-core';
 import type { PlanChange, PlanProposal, ProtectionReason, TripDocument, TripRequest } from '@morrow/web-core';
 import { openTripStore } from '@morrow/web-store';
+import { forgetTripSync } from '../providers/sync';
 import { tactileSound } from '@/ui/tactile-sound';
 import type { SetupTab } from '@/trip-setup/draft';
 import { buildImportedTrip, type ImportedTripInput } from '@/trip-import/build';
@@ -24,12 +25,27 @@ type WorkspaceOptions = {
   currentTrip: { current: TripDocument | null };
   sessionReadyRef: { current: boolean };
   sessionActorIdRef: { current: string };
+  boundActorRef: { current: string };
   busy: boolean;
   setProposal: Dispatch<SetStateAction<PlanProposal | null>>;
   setTrace: Dispatch<SetStateAction<string[]>>;
   setTempUnlocks: Dispatch<SetStateAction<string[]>>;
   scheduleSyncPushRef: { current: (doc: TripDocument) => void };
 };
+
+/** Only newly created single-owner documents can be bound to an explicit LAN identity. */
+export function bindNewTrip(doc: TripDocument, actorId: string): TripDocument {
+  const trip = doc.core.trip;
+  if (!actorId || actorId === trip.creatorId || trip.members.length !== 1 || trip.members[0]?.role !== 'owner') return doc;
+  const next = structuredClone(doc);
+  next.core.trip.creatorId = next.core.trip.ownerId = next.core.trip.members[0]!.actorId = actorId;
+  for (const record of [...next.core.visits, ...next.core.unscheduledPlaces, ...next.core.sharedChecklistItems,
+    ...next.core.privateChecklistItems, ...next.core.tripPreferences, ...next.core.actorPreferences, ...next.core.privateNotes, ...next.core.tombstones]) {
+    if (record.creatorId === trip.creatorId) record.creatorId = actorId;
+  }
+  for (const item of next.core.privateRevisions) if (item.actorId === trip.creatorId) item.actorId = actorId;
+  return next;
+}
 
 export function useTripWorkspace(opts: WorkspaceOptions) {
   const {
@@ -47,6 +63,15 @@ export function useTripWorkspace(opts: WorkspaceOptions) {
   const [loadState, setLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
 
   const [lastOp, setLastOp] = useState<string | null>(null);
+  useEffect(() => {
+    setLastOp(null);
+    if (!store || !doc) return;
+    let active = true;
+    void store.lastUndoableOp(doc.id, doc.revision).then(op => {
+      if (active && currentTrip.current === doc) setLastOp(op);
+    }).catch(() => { if (active && currentTrip.current === doc) setLastOp(null); });
+    return () => { active = false; };
+  }, [store, doc?.id]);
 
   const pendingDiscovery = useRef<{ input: string; trip: TripDocument; operation: string } | null>(null);
   const [soundOn, setSoundOn] = useState(() => tactileSound.enabled);
@@ -134,66 +159,101 @@ export function useTripWorkspace(opts: WorkspaceOptions) {
 
   const persist = useCallback(async (next: TripDocument, expectedRevision: number | null, operationId = opId()) => {
     if (!store) throw new Error('本地行程存储尚未就绪。');
-    const saved = await store.save(next, { expectedRevision, opId: operationId } satisfies StoreOp);
+    const input = expectedRevision === null && sessionReadyRef.current ? bindNewTrip(next, opts.boundActorRef.current) : next;
+    const saved = await store.save(input, { expectedRevision, opId: operationId } satisfies StoreOp);
     currentTrip.current = saved;
     setDoc(saved); setTrips(items => [saved, ...items.filter(item => item.id !== saved.id)]); setLastOp(null); setFeedback('已保存在此设备'); setError('');
+    if (expectedRevision === null && sessionReadyRef.current) scheduleSyncPush(saved);
     return saved;
-  }, [store]);
+  }, [store, scheduleSyncPush, opts.boundActorRef, sessionReadyRef]);
 
   const saveEditsFor = useCallback(async (baseDoc: TripDocument, changes: PlanChange[]) => {
       if (busy) throw new Error('行程正在更新，请稍后重试。');
       if (!store) throw new Error('本地行程存储尚未就绪。');
+      const bound = opts.boundActorRef.current;
+      if (bound && !baseDoc.core.trip.members.some(m => m.actorId === bound && m.active)) {
+        throw new Error('当前身份不是行程成员，请切换身份或退出登录后编辑本机行程。');
+      }
       const operationId = opId();
       const saved = await store.apply(baseDoc.id, changes, { expectedRevision: baseDoc.revision, opId: operationId, actorId: effectiveActorForDoc(baseDoc) });
+      setTrips(items => items.map(item => item.id === saved.id ? saved : item));
+      scheduleSyncPush(saved);
+      if (currentTrip.current?.id !== saved.id) return saved;
       currentTrip.current = saved;
       if (liveIsland && changes.some(change=>change.kind==='addVisit')) {
         const created=saved.core.visits.find(v=>!baseDoc.visitDetails[v.id] && v.dayId===currentDay?.id);
         if (created) setFocusedStop(created.id);
       }
-      setDoc(saved); setTrips(items => items.map(item => item.id === saved.id ? saved : item)); setProposal(null); setLastOp(operationId); setFeedback('已保存在此设备'); setError('');
-      scheduleSyncPush(saved);
+      setDoc(saved); setProposal(null); setLastOp(operationId); setFeedback('已保存在此设备'); setError('');
       return saved;
-  }, [busy, store, liveIsland, currentDay?.id, scheduleSyncPush]);
+  }, [busy, store, liveIsland, currentDay?.id, scheduleSyncPush, opts.boundActorRef]);
 
-  const saveEdits = useCallback(async (changes: PlanChange[]) => {
-    if (!doc || busy) throw new Error('行程正在更新，请稍后重试。');
-    const base = currentTrip.current?.id === doc.id ? currentTrip.current : doc;
-    await saveEditsFor(base, changes);
-  }, [doc, busy, saveEditsFor]);
-
-  const editQueue = useRef<Promise<boolean>>(Promise.resolve(true));
-  const edit = (changes: PlanChange[]): Promise<boolean> => {
-    const next = editQueue.current.then(async () => {
-      try {
-        const base = currentTrip.current;
-        if (!base) throw new Error('尚未打开行程。');
-        await saveEditsFor(base, changes);
-        return true;
-      } catch (e) { setError(errText(e)); return false; }
+  // Resolve the base inside the queue, not when the user clicks. A rejected edit cannot poison later ones.
+  const editQueue = useRef<Promise<void>>(Promise.resolve());
+  const enqueue = useCallback(<T,>(action: (base: TripDocument) => Promise<T>) => {
+    const tripId = doc?.id;
+    const actor = sessionActorIdRef.current;
+    const task = editQueue.current.then(() => {
+      const base = currentTrip.current;
+      if (!base || base.id !== tripId || actor !== sessionActorIdRef.current) throw new Error('行程或成员已切换，请重新操作。');
+      return action(base);
     });
-    editQueue.current = next.catch(() => false);
-    return next;
+    editQueue.current = task.then(() => {}, () => {});
+    return task;
+  }, [doc?.id, currentTrip, sessionActorIdRef]);
+
+  const saveEdits = useCallback((changes: PlanChange[]) => enqueue(async base => {
+    await saveEditsFor(base, changes);
+  }), [enqueue, saveEditsFor]);
+
+  const edit = async (changes: PlanChange[]): Promise<boolean> => {
+    try { await saveEdits(changes); return true; }
+    catch (e) { setError(errText(e)); return false; }
   };
 
   const setProtection = async (visitId: string, locked: boolean, reason?: ProtectionReason): Promise<boolean> => {
-    if (!doc || !store || busy) return false;
-    const wasLocked = isLocked(doc.visitDetails[visitId]?.protection);
+    if (!store || busy) return false;
     try {
-      const operationId = opId();
-      const saved = await store.setProtection(doc.id, { kind: 'SET_STOP_PROTECTION', visitId, locked, reason }, { opId: operationId, expectedRevision: doc.revision });
-      currentTrip.current = saved;
-      setDoc(saved); setTrips(await store.list()); setLastOp(operationId);
-      setProposal(null); setTempUnlocks([]);
-      setFeedback(locked ? '已保护' : '已解除'); setError('');
-      scheduleSyncPush(saved);
-      if (wasLocked !== locked) {
-        if (view === 'classic') tactileSound.play(locked ? 'lock' : 'unlock');
-        else tactileSound.perform(view, locked ? 'lock' : 'unlock');
-        flashPulse(visitId, locked ? 'lock' : 'unlock');
-      }
-      return true;
+      return await enqueue(async base => {
+        const wasLocked = isLocked(base.visitDetails[visitId]?.protection);
+        const operationId = opId();
+        const saved = await store.setProtection(base.id, { kind: 'SET_STOP_PROTECTION', visitId, locked, reason }, { opId: operationId, expectedRevision: base.revision });
+        setTrips(items => items.map(item => item.id === saved.id ? saved : item));
+        scheduleSyncPush(saved);
+        if (currentTrip.current?.id !== saved.id) return true;
+        currentTrip.current = saved;
+        setDoc(saved); setLastOp(operationId); setProposal(null); setTempUnlocks([]);
+        setFeedback(locked ? '已保护' : '已解除'); setError('');
+        if (wasLocked !== locked) {
+          if (view === 'classic') tactileSound.play(locked ? 'lock' : 'unlock');
+          else tactileSound.perform(view, locked ? 'lock' : 'unlock');
+          flashPulse(visitId, locked ? 'lock' : 'unlock');
+        }
+        return true;
+      });
     } catch (e) { setError(errText(e)); return false; }
   };
+
+  const deleteTrip = (removeRemote: (trip: TripDocument) => Promise<void>) => enqueue(async base => {
+    if (!store || busy || base.revision !== doc?.revision || (await store.get(base.id))?.revision !== base.revision) {
+      throw new Error('行程已更新，请重新确认。');
+    }
+    await removeRemote(base);
+    await store.delete(base.id, base.revision);
+    forgetTripSync(base.id);
+    try {
+      localStorage.removeItem(`morrow.turns.${base.id}`);
+      if (localStorage.getItem('morrow.last-open-trip') === base.id) localStorage.removeItem('morrow.last-open-trip');
+    } catch { /* Optional browser preferences. */ }
+    if (resumeTrip.current?.id === base.id) resumeTrip.current = null;
+    const remaining = trips.filter(item => item.id !== base.id);
+    setTrips(items => items.filter(item => item.id !== base.id));
+    if (currentTrip.current?.id !== base.id) return;
+    const next = remaining[0] ?? null;
+    currentTrip.current = next; setDoc(next); setDayId(next?.core.days[0]?.id ?? '');
+    setLastOp(null); setProposal(null); setTempUnlocks([]); setTrace([]); setMenuOpen(false);
+    setFeedback('已删除行程'); setError('');
+  });
 
   const createTrip = async (request: TripRequest) => {
     try {
@@ -253,7 +313,7 @@ export function useTripWorkspace(opts: WorkspaceOptions) {
     const saved = await store.applyProposal(doc.id, preview, { opId: operationId });
     currentTrip.current = saved; setDoc(saved); setTrips(await store.list()); setLastOp(operationId); setProposal(null); setFamilyPane(null);
     scheduleSyncPush(saved);
-    setFeedback('已创建行程');
+    setFeedback('改程成功');
     tactileSound.play('paper'); startEntrance();
   };
 
@@ -274,7 +334,7 @@ export function useTripWorkspace(opts: WorkspaceOptions) {
     if (!doc || !lastOp || !store) return;
     tactileSound.play('tap'); flashShift();
     try {
-      const restored = await store.undo(doc.id, opId(), { actorId: effectiveActorForDoc(doc) });
+      const restored = await store.undo(doc.id, opId(), { actorId: effectiveActorForDoc(doc), expectedRevision: doc.revision, targetOpId: lastOp });
       currentTrip.current = restored;
       setDoc(restored); setTrips(await store.list()); setLastOp(null); setFeedback('已撤销'); setProposal(null);
       scheduleSyncPush(restored);
@@ -301,7 +361,7 @@ export function useTripWorkspace(opts: WorkspaceOptions) {
     store, trips, setTrips, doc, setDoc, resumeTrip, loadState, lastOp, setLastOp,
     soundOn, toggleSound, pulse, entering, shifting, flashPulse, startEntrance, flashShift,
     persist, saveEditsFor, saveEdits, edit, setProtection, effectiveActorForDoc,
-    createTrip, importTrip, createFromDiscovery, openRepairExample, confirmRepair, sampleFor, loadSample, undo,
+    deleteTrip, createTrip, importTrip, createFromDiscovery, openRepairExample, confirmRepair, sampleFor, loadSample, undo,
     exportJson, exportWithExtras, setExportWithExtras, exportMd, exportCalendar, importJson,
   };
 }

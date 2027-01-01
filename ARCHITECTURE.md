@@ -74,6 +74,12 @@ flowchart TB
 
 > 为什么 `apps/web` 也直接依赖 `@morrow/planner-engine`？因为「浏览器直连 BYOK」模式下模型工具调用与规则复算直接在浏览器进程内运行（由 Vite 分包隔离，按需加载），无需本机网关；`vite.config.ts` 将 `react`、`three-core`、`three-render` 及六城 `island-<city>-*` 独立分包，分包不变式由 [bundles.spec.ts](test/web-e2e/world/bundles.spec.ts) 在构建后强制验证。
 
+### 领域与流协议兼容约定
+
+- `projectPeerTrip` 给活跃成员生成仅含共享字段的视图；`projectActorTrip` 从同一白名单出发，仅加回本人的私有字段。`tripPreferences` 是供同行者和规划器使用的共享偏好；`actorPreferences` 按创建者隔离，只推进个人版本，不进规划器或公开视图。两者都属于 v2 持久化结构。`migrateSnapshotV1ToV2` 只支持显式升级，不提供会丢失这些集合的反向迁移。
+- [领域命令撤销 `evaluateUndo`](packages/domain/src/commands.ts) 依赖可信命令账本，只允许撤销本人的命令，且要求目标实体版本仍匹配。[工作台撤销](packages/web-store/src/index.ts) 则从 IndexedDB 读取最近一次可撤销操作的快照，并校验当前行程版本。
+- `TextCard`（101）、`PlaceCard`（202）、`LoadingCard`（501）保留为流回放和其他客户端的兼容类型，不是当前网关的输出承诺。`StreamValidator` 与编解码共用同一套固定编号；未知编号不会被映射成默认卡片。网关的 `sources` 只报告候选方案用到的路线及非估算高德地点（`AMAP_POI`），不会枚举会话缓存；来源本身不等于通过核验。见 [协议和 API 测试](services/planner-api/test/api.test.mjs)。
+
 ## 3. 数据流与隐私投影边界
 
 系统中存在多个**目的明确、互不等价**的投影函数，不能混用：
@@ -84,7 +90,7 @@ flowchart TB
 | `publicTripDocument(doc)` | `web-core/src/document.ts` | 完整公开行程与 `protection`、共享清单等 | 所有 `visitDetails.booking`、`privateNotes`、`privateChecklistItems`、`privateRevisions`、`actorPreferences`、私人范围 `tombstones` | 离线分享长图模型（`apps/web/src/share/share-model.ts` 第一步强制调用）等公开视图 |
 | `.ics` 组装器 `exportIcs` | `web-core/src/ics.ts` | 标题、起止时间/日期、地点名与地址白名单、时区说明、保护/锁定提醒 `VALARM` | `privateNotes`、`booking`（含 `remark`）、`actorPreferences`、`privateChecklistItems`、原文备注（仅输出白名单拼接文本） | 导出系统日历事件 |
 | `projectForActor` / `mergePrivateFields` | `services/planner-api/src/sync-projection.ts`（基于 `@morrow/domain` 的 `projectActorTrip`） | 共享字段 + 请求者本人的私人字段；创建者保留自己的 `booking`；非创建者仅保留共享信息 | 其他成员的 `privateNotes`、`actorPreferences`、`privateChecklistItems` 与私人墓碑；非创建者不返回他人的 `booking`；`mergePrivateFields` 只合并调用者本人的私人记录，防止同行者视图覆盖他人隐私 | 多人同步下行拉取与上行合并 |
-| `publicDocument`（`exportBackup`） | `web-core/src/document.ts` + `backup.ts` | 用户自己的行程结构与 `visitDetails`（含本人备份恢复所需的 `booking` 与价格） | `core` 中的 `privateNotes`、`privateChecklistItems`、`actorPreferences`、`privateRevisions` 等私有成员级列表；连接密钥从不写入文档 | 用户主动导出的 JSON 备份（用于本人恢复行程） |
+| `publicTripDocument` → `publicDocument`（`exportBackup`） | `web-core/src/document.ts` + `backup.ts` | 行程结构、公开费用与保护状态 | `visitDetails.booking` 全部预订详情，以及 `core` 中的 `privateNotes`、`privateChecklistItems`、`actorPreferences`、`privateRevisions` 等私有成员级列表；连接密钥从不写入文档 | 用户主动导出的 JSON 备份（用于本人恢复行程） |
 
 ### 数据流与信任边界图
 

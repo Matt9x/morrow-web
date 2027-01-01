@@ -22,13 +22,17 @@ export type StoredAgentRun = {
   actorId?: string | null;
 };
 
+export const RUN_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+export const CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
+
 /** Local SQLite persistence using Node 24's built-in node:sqlite (no native addon). */
 export class PlannerStorage {
   private db: DatabaseSync;
   private closed = false;
+  private readonly cleanupTimer: ReturnType<typeof setInterval>;
   readonly location: string;
 
-  constructor(location = ':memory:') {
+  constructor(location = ':memory:', now: () => number = Date.now) {
     this.location = location;
     if (location !== ':memory:') {
       mkdirSync(dirname(location), { recursive: true });
@@ -52,12 +56,18 @@ export class PlannerStorage {
         revision INTEGER NOT NULL, planning_version INTEGER NOT NULL, updated_at INTEGER NOT NULL,
         PRIMARY KEY (trip_id, owner_scope)
       );
+      CREATE TABLE IF NOT EXISTS deleted_trips (
+        owner_scope TEXT NOT NULL, trip_id TEXT NOT NULL,
+        PRIMARY KEY (owner_scope, trip_id)
+      );
       CREATE TABLE IF NOT EXISTS agent_runs (
         run_id TEXT PRIMARY KEY, owner_scope TEXT NOT NULL, trip_id TEXT,
         started_at TEXT NOT NULL, duration_ms INTEGER NOT NULL, outcome TEXT NOT NULL, trace_json TEXT NOT NULL,
         actor_id TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_agent_runs_owner ON agent_runs(owner_scope, started_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_agent_runs_started ON agent_runs(started_at);
+      CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at);
     `);
     // Lightweight additive migrations for SQLite files created before actor-level resource ownership.
     const ensureColumn = (table: string, column: string) => {
@@ -69,6 +79,20 @@ export class PlannerStorage {
     if (location !== ':memory:') {
       try { chmodSync(location, 0o600); } catch { /* Windows ACLs apply instead. */ }
     }
+    this.cleanup(now());
+    this.cleanupTimer = setInterval(() => {
+      try { this.cleanup(now()); }
+      catch { console.warn('SQLite retention cleanup failed; will retry next hour.'); }
+    }, CLEANUP_INTERVAL_MS);
+    this.cleanupTimer.unref?.();
+  }
+
+  private cleanup(timestamp: number): void {
+    this.tx(() => {
+      this.db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(timestamp);
+      // started_at is stored as canonical UTC ISO-8601, so time order is also index order.
+      this.db.prepare('DELETE FROM agent_runs WHERE started_at < ?').run(new Date(timestamp - RUN_RETENTION_MS).toISOString());
+    });
   }
 
   private tx<T>(action: () => T): T {
@@ -109,6 +133,7 @@ export class PlannerStorage {
 
   putConversation(ownerScope: string, conversationId: string, messages: ConversationMessage[], now: number, expectedVersion?: number, actorId?: string | null): StoredConversation | null {
     return this.tx(() => {
+      if (this.isTripDeleted(ownerScope, conversationId)) return null;
       const current = this.getConversation(ownerScope, conversationId);
       const currentVersion = current?.version ?? 0;
       if (expectedVersion !== undefined && expectedVersion !== currentVersion) return null;
@@ -137,13 +162,36 @@ export class PlannerStorage {
       planningVersion: Number(row.planning_version), updatedAt: Number(row.updated_at) };
   }
 
+  isTripDeleted(ownerScope: string, tripId: string): boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM deleted_trips WHERE owner_scope = ? AND trip_id = ?').get(ownerScope, tripId));
+  }
+
+  /** Keep only the scoped IDs: a stale device must not re-create a deleted trip as a new upload. */
+  deleteTrip(ownerScope: string, tripId: string, expectedRevision: number): { ok: true } | { ok: false; currentRevision: number | null } {
+    return this.tx(() => {
+      const current = this.getTrip(ownerScope, tripId);
+      if (!current || current.revision !== expectedRevision) return { ok: false as const, currentRevision: current?.revision ?? null };
+      this.db.prepare('DELETE FROM trips WHERE owner_scope = ? AND trip_id = ?').run(ownerScope, tripId);
+      // Both document and domain trip IDs can be used to identify a trip conversation.
+      for (const id of new Set([tripId, current.document.core.trip.id])) {
+        if (id !== tripId && this.db.prepare(`SELECT 1 FROM trips WHERE owner_scope = ? AND
+          (trip_id = ? OR json_extract(document_json, '$.core.trip.id') = ?) LIMIT 1`).get(ownerScope, id, id)) continue;
+        this.db.prepare('INSERT OR IGNORE INTO deleted_trips (owner_scope, trip_id) VALUES (?, ?)').run(ownerScope, id);
+        this.db.prepare('DELETE FROM conversations WHERE owner_scope = ? AND conversation_id = ?').run(ownerScope, id);
+        this.db.prepare('DELETE FROM agent_runs WHERE owner_scope = ? AND trip_id = ?').run(ownerScope, id);
+      }
+      return { ok: true as const };
+    });
+  }
+
   saveTrip(trip: StoredTrip, expectedRevision: number | null, expectedPlanningVersion?: number): { ok: true; trip: StoredTrip } | { ok: false; currentRevision: number | null } {
     return this.tx(() => {
       const current = this.getTrip(trip.ownerScope, trip.tripId);
       if (current) {
         if (expectedRevision !== current.revision || (expectedPlanningVersion !== undefined && expectedPlanningVersion !== current.planningVersion))
           return { ok: false as const, currentRevision: current.revision };
-      } else if (expectedRevision !== null && expectedRevision !== 0) {
+      } else if ((expectedRevision !== null && expectedRevision !== 0) ||
+          this.isTripDeleted(trip.ownerScope, trip.tripId) || this.isTripDeleted(trip.ownerScope, trip.document.core.trip.id)) {
         return { ok: false as const, currentRevision: null };
       }
       const next: StoredTrip = { ...trip, revision: (current?.revision ?? 0) + (current ? 1 : 0) || 1, planningVersion: trip.planningVersion };
@@ -158,8 +206,10 @@ export class PlannerStorage {
   }
 
   saveAgentRun(run: StoredAgentRun): void {
+    // A run started before a deletion may finish later; never reinsert its trace.
     this.db.prepare(`INSERT OR REPLACE INTO agent_runs (run_id, owner_scope, trip_id, started_at, duration_ms, outcome, trace_json, actor_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(run.runId, run.ownerScope, run.tripId, run.startedAt, run.durationMs, run.outcome, JSON.stringify(run.trace), run.actorId ?? null);
+      SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM deleted_trips WHERE owner_scope = ? AND trip_id = ?)`)
+      .run(run.runId, run.ownerScope, run.tripId, run.startedAt, run.durationMs, run.outcome, JSON.stringify(run.trace), run.actorId ?? null, run.ownerScope, run.tripId);
   }
 
   getAgentRun(ownerScope: string, runId: string): StoredAgentRun | undefined {
@@ -180,6 +230,7 @@ export class PlannerStorage {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    clearInterval(this.cleanupTimer);
     try { this.db.close(); } catch { /* already closed */ }
   }
 }

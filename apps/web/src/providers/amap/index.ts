@@ -8,9 +8,12 @@ import { ConnectionIssue } from '../../connections/diagnostics';
 export { NetworkError };
 export const amapOrigin = AMAP_ORIGIN;
 
-function client(key: string): AmapClientConfig {
+type MapAccess = string | Pick<AmapClientConfig, 'key' | 'fetchImpl'>;
+
+function client(access: MapAccess): AmapClientConfig {
+  const { key, fetchImpl } = typeof access === 'string' ? { key: access, fetchImpl: undefined } : access;
   if (typeof key !== 'string' || !key.trim()) throw new Error('高德地图服务未配置。');
-  return { key: key.trim(), maxRetries: 2 };
+  return { key: key.trim(), maxRetries: 2, fetchImpl };
 }
 
 function mapError(error: unknown): unknown {
@@ -25,13 +28,13 @@ function mapError(error: unknown): unknown {
   return new Error(error.message);
 }
 
-export async function searchPlaces(key: string, city: string, query: string, signal: AbortSignal): Promise<PlaceCandidate[]> {
+export async function searchPlaces(key: MapAccess, city: string, query: string, signal: AbortSignal): Promise<PlaceCandidate[]> {
   try { return await searchPlacesText(client(key), { city, query, signal, extensions: 'all' }); }
   catch (error) { throw mapError(error); }
 }
 
 export async function searchNearbyPlaces(
-  key: string, city: string, center: PlaceCandidate, radiusMeters: number, query: string, signal: AbortSignal,
+  key: MapAccess, city: string, center: PlaceCandidate, radiusMeters: number, query: string, signal: AbortSignal,
 ): Promise<PlaceCandidate[]> {
   if (!center.coordinate) throw new Error('周边检索的中心点缺少坐标。');
   try {
@@ -41,18 +44,18 @@ export async function searchNearbyPlaces(
   } catch (error) { throw mapError(error); }
 }
 
-export async function getPlaceDetails(key: string, place: PlaceCandidate, signal: AbortSignal): Promise<PlaceCandidate> {
+export async function getPlaceDetails(key: MapAccess, place: PlaceCandidate, signal: AbortSignal): Promise<PlaceCandidate> {
   try { return await getPlaceDetail(client(key), place.id, signal, place); }
   catch (error) { throw mapError(error); }
 }
 
-export async function fetchWeather(key: string, city: string, signal: AbortSignal): Promise<WeatherSummary> {
+export async function fetchWeather(key: MapAccess, city: string, signal: AbortSignal): Promise<WeatherSummary> {
   try { return await getWeather(client(key), city, signal); }
   catch (error) { throw mapError(error); }
 }
 
 export async function estimateRoutesAmap(
-  key: string, from: PlaceCandidate, to: PlaceCandidate, mode: RouteMode, date: string,
+  key: MapAccess, from: PlaceCandidate, to: PlaceCandidate, mode: RouteMode, date: string,
   departureTime: string | undefined, _city: string, signal: AbortSignal,
 ): Promise<RouteFact[]> {
   try { return await estimateRoutes(client(key), from, to, { mode, date, departureTime, signal, maxAlternatives: 3 }); }
@@ -60,7 +63,7 @@ export async function estimateRoutesAmap(
 }
 
 export async function estimateRoute(
-  key: string, from: PlaceCandidate, to: PlaceCandidate, mode: RouteMode, date: string,
+  key: MapAccess, from: PlaceCandidate, to: PlaceCandidate, mode: RouteMode, date: string,
   departureTime: string | undefined, city: string, signal: AbortSignal,
 ): Promise<RouteFact> {
   const routes = await estimateRoutesAmap(key, from, to, mode, date, departureTime, city, signal);

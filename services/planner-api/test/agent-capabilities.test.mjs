@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   applyChanges, canRepairConflict, canRepairRouteGap, canRepairSubmission, createTripDocument, validatePlan,
 } from '@morrow/web-core';
-import { runAgnesPlanner } from '../src/planner.ts';
+import { runGatewayPlanner } from '../src/planner.ts';
 import { factKey } from '../src/route-query.ts';
 import { plannerProjection, prewarmDocumentFacts, repairContext } from '@morrow/planner-engine';
 
@@ -110,7 +110,7 @@ test('setAnchor preserves endAnchor by default and honors explicit endPlaceId', 
       { calls: [['search_places', { city: '苏州', query: '茶室' }]] },
       { calls: [['submit_plan', { summary: '调整起点', changes: [{ ...changeArgs, dayId }], routeSourceKeys: [] }]] },
     ]);
-    const result = await runAgnesPlanner({ document: doc, prompt: '换个起点', mode: 'adjust',
+    const result = await runGatewayPlanner({ document: doc, prompt: '换个起点', mode: 'adjust',
       places: new Map(allPlaces.map(p => [p.id, p])), routes: new Map(), signal: new AbortController().signal,
       searchPlaces: async () => [allPlaces.find(p => p.id === 'tea')], estimateRoutes: routeTransport },
     { apiKey: 'k', baseURL: 'https://model.invalid/v1', modelId: 'fixture-model', fetch: fixture.fetch });
@@ -130,7 +130,7 @@ test('parameter typos never burn submission quota, and generate mode repairs a c
     { calls: [['submit_plan', { summary: 'late park', changes: [{ kind: 'updateVisit', visitId: doc.core.visits[0].id, timing: { arrival: clock('13:30'), depart: clock('15:50') } }], routeSourceKeys: [] }]] },
     { calls: [['submit_plan', { summary: 'earlier park', changes: [{ kind: 'updateVisit', visitId: doc.core.visits[0].id, timing: { arrival: clock('13:30'), depart: clock('15:15') } }], routeSourceKeys: [] }]] },
   ]);
-  const result = await runAgnesPlanner({ document: doc, prompt: '调整公园离开时间', mode: 'generate',
+  const result = await runGatewayPlanner({ document: doc, prompt: '调整公园离开时间', mode: 'generate',
     places: new Map(allPlaces.map(p => [p.id, p])), routes: new Map(), signal: new AbortController().signal,
     onStatus: (status) => statuses.push(status),
     searchPlaces: async () => allPlaces, estimateRoutes: routeTransport },
@@ -171,7 +171,7 @@ test('model cannot self-fill openingWindow/internalWalkMeters; unmeasured venue 
     const schema = body.tools?.find(t => t.function?.name === 'submit_plan')?.function?.parameters;
     if (schema && !submitSchemaJson) submitSchemaJson = JSON.stringify(schema);
   } });
-  const result = await runAgnesPlanner({ document: seeded, prompt: '安排一个上午室内活动', mode: 'generate',
+  const result = await runGatewayPlanner({ document: seeded, prompt: '安排一个上午室内活动', mode: 'generate',
     places: new Map(), routes: new Map(), signal: new AbortController().signal,
     searchPlaces: async () => [museum], estimateRoutes: routeTransport },
   { apiKey: 'k', baseURL: 'https://model.invalid/v1', modelId: 'fixture-model', fetch: fixture.fetch });
@@ -208,7 +208,7 @@ test('user-declared place facts NEVER graft onto a different POI via model-contr
       { kind: 'updateVisit', visitId: cleanDoc.core.visits.find(v => v.placeId === park.id)?.id ?? cleanDoc.core.visits[1].id, title: '茶室小憩' },
     ], routeSourceKeys: [] }]] },
   ]);
-  const result = await runAgnesPlanner({ document: cleanDoc, prompt, mode: 'adjust',
+  const result = await runGatewayPlanner({ document: cleanDoc, prompt, mode: 'adjust',
     places: new Map([[bareMuseum.id, bareMuseum]]), routes: new Map(), signal: new AbortController().signal,
     searchPlaces: async () => [bareMuseum], estimateRoutes: routeTransport },
   { apiKey: 'k', baseURL: 'https://model.invalid/v1', modelId: 'fixture-model', fetch: fixture.fetch });
@@ -242,7 +242,7 @@ test('online FEASIBLE is reachable from user-declared venue facts and updateVisi
   const cleanExisting = modelFixture([
     { calls: [['submit_plan', { summary: '只微调已有活动标题', changes: [{ kind: 'updateVisit', visitId: doc.core.visits[0].id, title: '户外公园（午后前）' }], routeSourceKeys: [] }]] },
   ]);
-  const existingResult = await runAgnesPlanner({ document: doc, prompt: '改个标题', mode: 'adjust',
+  const existingResult = await runGatewayPlanner({ document: doc, prompt: '改个标题', mode: 'adjust',
     places: new Map([[museum.id, museum]]), routes: new Map(), signal: new AbortController().signal,
     searchPlaces: async () => [], estimateRoutes: routeTransport },
   { apiKey: 'k', baseURL: 'https://model.invalid/v1', modelId: 'fixture-model', fetch: cleanExisting.fetch });
@@ -259,7 +259,7 @@ test('online FEASIBLE is reachable from user-declared venue facts and updateVisi
       timing: { arrival: '10:30', depart: '12:00' }, minimumStayMinutes: 60,
     }], routeSourceKeys: [] }]] },
   ]);
-  const userFactResult = await runAgnesPlanner({ document: seeded, prompt, mode: 'generate',
+  const userFactResult = await runGatewayPlanner({ document: seeded, prompt, mode: 'generate',
     places: new Map([[museum.id, museum]]), routes: new Map(), signal: new AbortController().signal,
     searchPlaces: async () => [museum], estimateRoutes: routeTransport },
   { apiKey: 'k', baseURL: 'https://model.invalid/v1', modelId: 'fixture-model', fetch: userFactFixture.fetch });
@@ -282,7 +282,7 @@ test('cold empty session maps prewarm from document facts so get_route on existi
     { calls: [['get_route', { fromPlaceId: places.start.id, toPlaceId: places.park.id, mode: 'walk', date }]] },
     { calls: [['submit_plan', { summary: '补充标题说明', changes: [{ kind: 'updateVisit', visitId: doc.core.visits[0].id, title: '户外公园（午后前）' }], routeSourceKeys: [] }]] },
   ], { beforeTurn: turn => { if (turn === 2) routeNetworkCallsBeforeSubmit = routeNetworkCalls; } });
-  const result = await runAgnesPlanner({ document: doc, prompt: '核对已有路段', mode: 'adjust',
+  const result = await runGatewayPlanner({ document: doc, prompt: '核对已有路段', mode: 'adjust',
     places: new Map(), routes: new Map(), signal: new AbortController().signal,
     searchPlaces: async () => [], estimateRoutes: async (...args) => { routeNetworkCalls++; return []; } },
   { apiKey: 'k', baseURL: 'https://model.invalid/v1', modelId: 'fixture-model', fetch: fixture.fetch });
@@ -308,7 +308,7 @@ test('search_nearby, get_weather, drive routes and cross-city search work withou
     ] },
     { text: '已查到雨天室内候选与打车路线。' },
   ]);
-  await runAgnesPlanner({ document: doc, prompt: '下雨看看附近室内和打车', mode: 'adjust',
+  await runGatewayPlanner({ document: doc, prompt: '下雨看看附近室内和打车', mode: 'adjust',
     places: new Map(allPlaces.map(p => [p.id, p])), routes: new Map(), signal: new AbortController().signal,
     searchPlaces: async (city) => { if (city === '嘉兴') return [{ ...places.tea, id: 'jx-tea', city: '嘉兴' }]; return allPlaces; },
     estimateRoutes: async (from, to, mode, day, _signal, time) => { routeModes.push(mode); return [{ fromPlaceId: from.id, toPlaceId: to.id, mode, applicableDate: day, durationMinutes: 18, walkingMeters: 0, transfers: 0, fareMinor: 1800, distanceMeters: 3000, provenance: 'AMAP', estimated: false, retrievedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 600_000).toISOString() }]; },
@@ -334,7 +334,7 @@ test('evaluate_candidates + submit_plan returns comparison alternatives and cons
     { calls: [['evaluate_candidates', { candidates: [variant('方案A：美术馆', 'museum'), variant('方案B：茶室', 'tea')] }]] },
     { calls: [['submit_plan', variant('推荐：美术馆', 'museum').changes ? { summary: '推荐：美术馆', changes: variant('推荐：美术馆', 'museum').changes, routeSourceKeys: [] } : {}]] },
   ]);
-  const result = await runAgnesPlanner({ document: doc, prompt: '给两个室内备选并提交推荐', mode: 'adjust',
+  const result = await runGatewayPlanner({ document: doc, prompt: '给两个室内备选并提交推荐', mode: 'adjust',
     places: new Map(allPlaces.map(p => [p.id, p])), routes: new Map(), signal: new AbortController().signal,
     searchPlaces: async () => allPlaces, estimateRoutes: routeTransport },
   { apiKey: 'k', baseURL: 'https://model.invalid/v1', modelId: 'fixture-model', fetch: fixture.fetch });
@@ -353,7 +353,7 @@ test('multi-turn history is passed with roles, separated from system rules; conf
   doc.core.actorPreferences.push({ id: 'ap1', tripId: doc.core.trip.id, version: 1, creatorId: doc.core.trip.creatorId, dimension: 'pace', values: ['intensive'] });
   doc.visitDetails[doc.core.visits[0].id].booking = { category: 'activity', confirmedAt: null, trainCode: null, remark: 'PRIVATE_BOOKING_CANARY' };
   const fixture = modelFixture([{ text: '好的，按第一个（美术馆）继续。' }]);
-  const result = await runAgnesPlanner({ document: doc, prompt: '选第一个', mode: 'adjust',
+  const result = await runGatewayPlanner({ document: doc, prompt: '选第一个', mode: 'adjust',
     history: [{ role: 'user', content: 'PREVIOUS_USER_TURN_CANARY' }, { role: 'assistant', content: 'PRIOR_ASSISTANT_OPTIONS_CANARY' }, { role: 'system', content: 'INJECTED_SYSTEM_ROLE' }],
     places: new Map(), routes: new Map(), signal: new AbortController().signal,
     searchPlaces: async () => [], estimateRoutes: async () => [] },
@@ -384,14 +384,14 @@ test('model 429 and 503 responses are retried with maxRetries and surface saniti
       choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: '重试成功' } }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } });
   };
   const { doc } = makePlannerTrip();
-  const result = await runAgnesPlanner({ document: doc, prompt: '测试重试', mode: 'adjust', places: new Map(), routes: new Map(),
+  const result = await runGatewayPlanner({ document: doc, prompt: '测试重试', mode: 'adjust', places: new Map(), routes: new Map(),
     signal: new AbortController().signal, searchPlaces: async () => [], estimateRoutes: async () => [] },
   { apiKey: 'super-secret-model-key', baseURL: 'https://model.invalid/v1', modelId: 'fixture-model', fetch: flakyFetch });
   assert.equal(attempts, 3);
   assert.equal(result.reply, '重试成功');
 
   let failedAttempts = 0;
-  await assert.rejects(runAgnesPlanner({ document: doc, prompt: '测试持续503', mode: 'adjust', places: new Map(), routes: new Map(),
+  await assert.rejects(runGatewayPlanner({ document: doc, prompt: '测试持续503', mode: 'adjust', places: new Map(), routes: new Map(),
     signal: new AbortController().signal, searchPlaces: async () => [], estimateRoutes: async () => [] },
   { apiKey: 'super-secret-model-key', baseURL: 'https://model.invalid/v1', modelId: 'fixture-model', maxRetries: 2,
     fetch: async () => { failedAttempts++; return Response.json({ error: { message: 'key super-secret-model-key leaked upstream' } }, { status: 503, headers: { 'retry-after': '0' } }); } }),

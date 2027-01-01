@@ -30,7 +30,7 @@ export type StreamEvent =
   | { type: 'validation'; result: ValidationResult; runId?: string; details?: unknown }
   | { type: 'usage'; usage: TokenUsage; runId?: string }
   | { type: 'error'; code: StopReason; runId?: string; errorCode?: string; message?: string }
-  | { type: 'done'; reason: StopReason; runId?: string; outcome?: RunOutcome; message?: string };
+  | { type: 'done'; reason: StopReason; runId?: string; outcome?: RunOutcome; message?: string; conversationVersion?: number };
 
 export type StreamEventType = StreamEvent['type'];
 

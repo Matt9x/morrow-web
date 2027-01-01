@@ -86,13 +86,14 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [tempUnlocks, setTempUnlocks] = useState<string[]>([]);
   const [trace, setTrace] = useState<string[]>([]);
+  const boundActorRef = useRef('');
   const scheduleSyncPushRef = useRef<(doc: TripDocument) => void>(() => {});
   const gatewayModelRef = useRef(false);
   const clearReview = () => { setPinned(null); setHovered(null); };
 
   const workspace = useTripWorkspace({
     view, dayId, setDayId, setCreateTab, setFamilyPane, setMenuOpen, setFocusedStop, setError, setFeedback, setImportError,
-    abortRef, currentTrip, sessionReadyRef, sessionActorIdRef, busy, setProposal, setTrace, setTempUnlocks, scheduleSyncPushRef,
+    abortRef, currentTrip, sessionReadyRef, sessionActorIdRef, boundActorRef, busy, setProposal, setTrace, setTempUnlocks, scheduleSyncPushRef,
   });
   const { doc, setDoc, trips, store, resumeTrip, loadState, lastOp, setLastOp, soundOn, toggleSound, pulse, entering, shifting, flashPulse, flashShift, edit, setProtection } = workspace;
   const { createTrip, importTrip, createFromDiscovery, openRepairExample, confirmRepair, saveEdits, sampleFor, loadSample, undo, exportJson, exportWithExtras, setExportWithExtras, exportMd, exportCalendar, importJson, effectiveActorForDoc } = workspace;
@@ -146,6 +147,7 @@ export default function App() {
   const previewing = Boolean(proposal && review?.source === 'proposal' && !busy && proposal.baseRevision === doc?.revision);
   const previewChanges = previewing ? changes.filter(change => !change.dayId || change.dayId === currentDay?.id) : [];
   useLayoutEffect(() => {
+    boundActorRef.current = sessionReady && !sync.defaultActor ? sessionActorId : '';
     scheduleSyncPushRef.current = sync.scheduleSyncPush;
     csrfTokenRef.current = csrfToken; sessionReadyRef.current = sessionReady; sessionActorIdRef.current = sessionActorId;
     gatewayModelRef.current = gatewayModel;
@@ -164,7 +166,9 @@ export default function App() {
     loadGatewayRuns: loadGatewayRunsStable,
     loadGatewayTrace: loadGatewayTraceStable,
   };
-  const viewerActorId = doc ? resolveActorId(doc.core, sessionReady ? sessionActorId : undefined) : undefined;
+  // An explicitly bound non-member must never see the creator's private notebook by fallback.
+  const viewerActorId = doc ? (sessionReady && !sync.defaultActor && sessionActorId
+    ? sessionActorId : resolveActorId(doc.core, sessionReady ? sessionActorId : undefined)) : undefined;
   useEffect(clearReview, [doc?.id, doc?.revision]);
   useEffect(() => { if (familyPane !== 'repair') setRepairPreset(null); }, [familyPane]);
 
@@ -199,6 +203,10 @@ export default function App() {
     {view === 'film' && <div className="film-landscape" aria-hidden="true" style={{ '--scene-index': dayIndex % 4 } as CSSProperties} />}
     <CursorLayer />
     <TopBar
+      actions={{ isOwner: sync.isOwner, changeMember: sync.changeMember, deleteTrip: async () => {
+        await workspace.deleteTrip(sync.removeRemoteTrip);
+        setOnTripOpen(false); setBookingId(null); setShowEdit(null); setFocusedStop('');
+      } }}
       doc={doc} resumeTrip={resumeTrip} setDoc={setDoc} trips={trips} busy={busy} routeBusy={routeBusy} menuOpen={menuOpen}
       setMenuOpen={setMenuOpen} setLastOp={setLastOp} setProposal={setProposal} setCreateTab={setCreateTab} view={view}
       sampleFor={sampleFor} loadSample={loadSample} setFamilyPane={setFamilyPane} openRepairExample={openRepairExample}
@@ -212,7 +220,7 @@ export default function App() {
       onGateway={gatewayModel && !useGateway ? () => { switchConnections(connections, true); setSettingsOpen(false); } : undefined}
       useGateway={useGateway}
       gatewayHealth={!staticDemo && health ? health : null}
-      sessionSection={!staticDemo && serverAvailable ? <ConnectionSessionPanel status={syncStatusSummary}
+      sessionSection={!staticDemo && serverAvailable ? <ConnectionSessionPanel status={syncStatusSummary} onLogout={() => void sync.logout()}
         onOpenSession={() => openSessionDialog(sessionFailureState && !sessionReady ? sessionFailureText(sessionFailureState) : '')}
         onPull={sessionReady ? () => { void pullCloudTrips(); } : undefined} /> : undefined} />}
     <ChunkErrorBoundary resetKey={familyPane ?? ''} fallback={<LazyViewFallback
@@ -231,7 +239,7 @@ export default function App() {
     </ChunkErrorBoundary>
     {createTab && <TripSetup initialTab={createTab} onClose={() => setCreateTab(null)} onCreate={createTrip} onImport={importTrip} />}
     <input ref={fileRef} type="file" accept="application/json,.json" hidden onChange={(e) => { const file = e.target.files?.[0]; if (file) void importJson(file); e.currentTarget.value = ''; }} />
-    {!doc ? <FirstRun view={view} onReplay={() => void openRepairExample('replay')} onCreate={() => setCreateTab('blank')} onPasteTrip={() => setCreateTab('paste')} onDiscover={() => setFamilyPane('discovery')} onRepairSample={() => void openRepairExample()} onSample={loadSample} onImport={() => fileRef.current?.click()} /> : <>
+    {!doc ? <FirstRun view={view} onReplay={() => void openRepairExample('replay')} onCreate={() => setCreateTab('blank')} onPasteTrip={() => setCreateTab('paste')} onDiscover={() => setFamilyPane('discovery')} onSample={loadSample} onImport={() => fileRef.current?.click()} /> : <>
       <MobileNav mobilePane={mobilePane} onTripOpen={onTripOpen} onToggleOnTrip={() => setOnTripOpen(v => !v)} onSelectPane={pane => { setOnTripOpen(false); selectMobilePane(pane); }} />
       {onTripOpen
         ? <ChunkErrorBoundary resetKey={doc.id} fallback={<LazyViewFallback title="随行视图暂未加载" actionLabel="返回工作台" onAction={() => setOnTripOpen(false)} />}>
@@ -294,16 +302,23 @@ export default function App() {
       </ChunkErrorBoundary>}
       {bookingId && <BookingDialog doc={doc} visitId={bookingId} onClose={() => setBookingId(null)} onSave={async changes => {
         await saveEdits(changes);
+        if (changes.some(c => c.kind === 'updateVisit' && c.booking === null)) { setBookingId(null); setFeedback('已清空预订信息'); return; }
         flashPulse(bookingId, 'lock'); if (view === 'classic') tactileSound.play('lock'); else tactileSound.perform(view, 'lock'); setBookingId(null); setFeedback('已保存预订并锁定');
       }} />}
       {showEdit && (showEdit === 'constraints'
-        ? <ConstraintsDialog doc={doc} onClose={() => setShowEdit(null)} onSave={(changes) => { void edit(changes); setShowEdit(null); }} />
-        : <EditVisitDialog doc={doc} target={showEdit} title={editTitle} setTitle={setEditTitle} onClose={() => setShowEdit(null)} onSave={(changes) => { setFocusedStop(showEdit); void edit(changes); setShowEdit(null); }} />)}
+        ? <ConstraintsDialog doc={doc} onClose={() => setShowEdit(null)} onSave={edit} />
+        : <EditVisitDialog doc={doc} target={showEdit} title={editTitle} setTitle={setEditTitle} onClose={() => setShowEdit(null)} onSave={async changes => {
+            if (!await edit(changes)) return false;
+            const move = changes.find(c => c.kind === 'moveVisit');
+            if (move) setDayId(move.targetDayId);
+            setFocusedStop(showEdit); return true;
+          }} />)}
     </>}
-    {sessionDialogOpen && <SessionDialog initialActorId={sessionActorId} requiresCode={sessionRequiresCode}
+    {sessionDialogOpen && <SessionDialog initialActorId={sync.defaultActor ? '' : sessionActorId} requiresCode={sessionRequiresCode}
       busy={sessionBusy} error={sessionError} onClose={() => { if (!sessionBusy) setSessionDialogOpen(false); }}
       onSubmit={(code, actorId) => void submitSessionLogin(code, actorId)} />}
     {activeConflict && <SyncConflictDialog key={`${activeConflict.tripId}:${activeConflict.remoteRevision ?? 'none'}`}
+      canOverwrite={!activeConflict.local?.core.trip.members.some(m => m.actorId === sessionActorId && m.role === 'viewer')}
       item={activeConflict} index={syncConflicts.indexOf(activeConflict)} total={syncConflicts.length}
       busy={conflictBusy} notice={conflictNotice}
       onAdoptRemote={() => void handleConflictAdoptRemote()}

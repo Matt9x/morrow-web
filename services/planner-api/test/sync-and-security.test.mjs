@@ -10,6 +10,7 @@ import { AmapError } from '@morrow/amap';
 import { applyChanges, createSampleTrip, createTripDocument, restoreDocument } from '@morrow/web-core';
 import { createApp, mergePrivateFields, projectForActor } from '../src/app.ts';
 import { defaultHostAllowed, isPrivateAddress, isPrivateLanHost } from '../src/security.ts';
+import { PlannerStorage, CLEANUP_INTERVAL_MS, RUN_RETENTION_MS } from '../src/storage.ts';
 
 function sseEvents(body) {
   return body.trim().split(/\r?\n\r?\n/).flatMap(entry => {
@@ -29,6 +30,68 @@ function tempDir(t) {
   t.after(() => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ } });
   return dir;
 }
+
+test('SQLite retention removes expired sessions and old traces on open and hourly, not current data', t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const path = join(tempDir(t), 'retention.sqlite');
+  let time = Date.parse('2030-05-01T12:00:00Z');
+  const db = new PlannerStorage(path, () => time);
+  const ownerScope = 'test-scope';
+  for (const [id, delta] of [['old', -1], ['edge', 0], ['fresh', CLEANUP_INTERVAL_MS * 2]]) {
+    db.saveSession({ id, ownerScope, csrf: 'test', actorId: 'member', createdAt: time - 100,
+      expiresAt: time + delta, places: [], routes: [], mapCalls: 0 });
+    db.saveAgentRun({ runId: id, ownerScope, tripId: null, trace: {}, outcome: 'ok', durationMs: 1,
+      startedAt: new Date(time - RUN_RETENTION_MS + delta).toISOString() });
+  }
+  db.putConversation(ownerScope, 'keep', [{ role: 'user', content: '保留' }], time);
+  db.close();
+  const reopened = new PlannerStorage(path, () => time);
+  try {
+    assert.equal(reopened.loadSession('old'), undefined);
+    assert.equal(reopened.loadSession('edge'), undefined);
+    assert.deepEqual(reopened.listAgentRuns(ownerScope).map(run => run.runId), ['fresh', 'edge']);
+    reopened.saveSession({ ...reopened.loadSession('fresh'), id: 'due', expiresAt: time + 10 });
+    time += CLEANUP_INTERVAL_MS;
+    t.mock.timers.tick(CLEANUP_INTERVAL_MS);
+    assert.equal(reopened.loadSession('due'), undefined);
+    assert.ok(reopened.loadSession('fresh'));
+    assert.deepEqual(reopened.listAgentRuns(ownerScope).map(run => run.runId), ['fresh']);
+    assert.equal(reopened.getConversation(ownerScope, 'keep').version, 1);
+  } finally { reopened.close(); }
+});
+
+test('logout requires CSRF and revokes the cookie in memory and SQLite, even with a late map write', async t => {
+  const storagePath = join(tempDir(t), 'logout.sqlite');
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const app = await createApp({ storagePath, logger: false, liveEnabled: true, quotaConfirmed: true, production: true, amapWebKey: 'map-test' }, {
+    searchPlaces: async () => { entered.resolve(); await release.promise; return []; },
+  });
+  const { login, headers } = await sessionFor(app);
+  const { ['content-type']: ignored, ...withoutBody } = headers;
+  const probe = () => app.inject({ method: 'GET', url: '/api/session', headers: withoutBody });
+  const inflight = app.inject({ method: 'POST', url: '/api/places/search', headers,
+    payload: { city: '杭州', query: '西湖' } }).then(response => response);
+  try {
+    await Promise.race([entered.promise, inflight.then(res => assert.fail(`map call ended early: ${res.statusCode}`))]);
+    assert.equal(login.json().defaultActor, true);
+    const bad = await app.inject({ method: 'DELETE', url: '/api/session', headers: { ...withoutBody, 'x-csrf-token': 'invalid' } });
+    assert.equal(bad.statusCode, 403);
+    assert.equal((await probe()).json().authenticated, true);
+    const logout = await app.inject({ method: 'DELETE', url: '/api/session', headers: withoutBody });
+    assert.equal(logout.statusCode, 200, logout.body);
+    assert.deepEqual(logout.json(), { authenticated: false });
+    assert.match(logout.headers['set-cookie'], /^morrow_session=; Path=\/; HttpOnly; SameSite=Strict; Max-Age=0; Secure/);
+    release.resolve();
+    await inflight;
+    const after = await probe();
+    assert.equal(after.json().authenticated, false);
+    assert.equal(after.headers['set-cookie'], undefined, 'GET must not log the browser back in');
+    assert.equal((await app.inject({ method: 'GET', url: '/api/sync/trips', headers })).statusCode, 401);
+  } finally { release.resolve(); await inflight; await app.close(); }
+  const db = new DatabaseSync(storagePath);
+  try { assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sessions').get().n, 0); }
+  finally { db.close(); }
+});
 
 test('SQLite persists sessions, conversation turns and agent run traces across process restarts', async t => {
   const dir = tempDir(t); const storagePath = join(dir, 'morrow.sqlite');
@@ -69,6 +132,133 @@ test('SQLite persists sessions, conversation turns and agent run traces across p
   const conv2 = await app2.inject({ method: 'GET', url: `/api/sync/conversations/${doc.id}`, headers: s1.headers });
   assert.equal(conv2.json().messages.length, 2, 'conversation history survives server restart');
   await app2.close();
+});
+
+test('only owners can delete with server CAS; a durable, scoped tombstone blocks stale re-uploads', async t => {
+  const storagePath = join(tempDir(t), 'deleted-trip.sqlite');
+  const cfg = { logger: false, storagePath, instanceCode: undefined };
+  const app = await createApp(cfg);
+  const owner = await sessionFor(app);
+  const editor = await sessionFor(app, 'localhost:4174', { actorId: 'editor' }, { cookie: owner.headers.cookie });
+  const otherScope = await sessionFor(app);
+  const document = createSampleTrip('杭州', 1);
+  document.core.trip.members.push({ actorId: 'editor', role: 'editor', active: true });
+  const url = `/api/sync/trips/${document.id}`;
+  const remove = (headers, expectedRevision) => app.inject({ method: 'DELETE', url, headers, payload: { expectedRevision } });
+  try {
+    for (const { headers } of [owner, otherScope]) {
+      const upload = await app.inject({ method: 'PUT', url, headers, payload: { document, expectedRevision: null } });
+      assert.equal(upload.statusCode, 200, upload.body);
+      const put = await app.inject({ method: 'PUT', url: `/api/sync/conversations/${document.id}`, headers,
+        payload: { messages: [{ role: 'user', content: '只属于这个作用域' }] } });
+      assert.equal(put.statusCode, 200, put.body);
+    }
+    assert.equal((await remove(editor.headers, 1)).statusCode, 403);
+    assert.equal((await remove({ ...owner.headers, 'x-csrf-token': 'bad' }, 1)).statusCode, 403);
+    assert.equal((await remove(owner.headers, null)).statusCode, 400);
+    const stale = await remove(owner.headers, 0);
+    assert.equal(stale.statusCode, 409);
+    assert.equal(stale.json().currentRevision, 1);
+    const removed = await remove(owner.headers, 1);
+    assert.equal(removed.statusCode, 200, removed.body);
+    assert.deepEqual(removed.json(), { deleted: true });
+    assert.equal((await app.inject({ method: 'GET', url, headers: owner.headers })).statusCode, 404);
+    assert.equal((await remove(owner.headers, 1)).statusCode, 404);
+    assert.deepEqual((await app.inject({ method: 'GET', url: '/api/sync/trips', headers: owner.headers })).json().trips, []);
+  } finally { await app.close(); }
+  const restarted = await createApp(cfg);
+  try {
+    for (const expectedRevision of [1, 0, null]) {
+      const retry = await restarted.inject({ method: 'PUT', url, headers: owner.headers, payload: { document, expectedRevision } });
+      assert.equal(retry.statusCode, 409);
+      assert.equal(retry.json().error.code, 'STALE_REVISION');
+      assert.equal(retry.json().currentRevision, null);
+    }
+    assert.equal((await restarted.inject({ method: 'GET', url, headers: otherScope.headers })).statusCode, 200);
+    const conversation = `/api/sync/conversations/${document.id}`;
+    assert.equal((await restarted.inject({ method: 'PUT', url: conversation, headers: owner.headers, payload: { messages: [] } })).statusCode, 403);
+    assert.equal((await restarted.inject({ method: 'GET', url: conversation, headers: otherScope.headers })).json().messages.length, 1);
+  } finally { await restarted.close(); }
+  const db = new DatabaseSync(storagePath);
+  try { assert.equal(db.prepare('SELECT COUNT(*) AS n FROM conversations').get().n, 1); }
+  finally { db.close(); }
+});
+
+test('deletion drops messages and traces in both trip namespaces and blocks late planner writes', () => {
+  const db = new PlannerStorage();
+  try {
+    const ownerScope = 'home', document = createSampleTrip('杭州', 1), tripId = document.id;
+    const uploaded = db.saveTrip({ tripId, ownerScope, document, ledger: [], actorId: document.core.trip.creatorId,
+      revision: 0, planningVersion: document.core.trip.planningVersion, updatedAt: Date.now() }, null);
+    const ids = [tripId, document.core.trip.id];
+    const saveRun = id => db.saveAgentRun({ ownerScope, tripId: id, runId: id, startedAt: new Date().toISOString(),
+      trace: {}, outcome: 'ok', durationMs: 1 });
+    for (const id of ids) {
+      db.putConversation(ownerScope, id, [], Date.now());
+      saveRun(id);
+    }
+    assert.equal(db.listAgentRuns(ownerScope).length, 2);
+    assert.equal(db.deleteTrip(ownerScope, tripId, uploaded.trip.revision).ok, true);
+    for (const id of ids) {
+      assert.equal(db.getConversation(ownerScope, id), undefined);
+      assert.equal(db.putConversation(ownerScope, id, [], Date.now()), null);
+      saveRun(id);
+    }
+    assert.deepEqual(db.listAgentRuns(ownerScope), []);
+  } finally { db.close(); }
+});
+
+test('member changes are owner-only, advance membership CAS and isolate viewer notes and checklists', async t => {
+  const app = await createApp({ logger: false, instanceCode: 'members-test' });
+  t.after(() => app.close());
+  const owner = await sessionFor(app);
+  const guest = await sessionFor(app, 'localhost:4174', { actorId: 'guest' });
+  const document = createSampleTrip('苏州', 1);
+  const url = `/api/sync/trips/${document.id}`;
+  const read = headers => app.inject({ method: 'GET', url, headers });
+  const change = (headers, role, expectedRevision, actorId = 'guest') => app.inject({ method: 'PATCH',
+    url: `${url}/members/${actorId}`, headers, payload: { role, expectedRevision } });
+  const send = command => app.inject({ method: 'POST', url: `${url}/commands`, headers: guest.headers, payload: { command } });
+  assert.equal(guest.login.json().defaultActor, false);
+  assert.equal((await app.inject({ method: 'GET', url: '/api/session', headers: guest.headers })).json().defaultActor, false);
+  const created = await app.inject({ method: 'PUT', url, headers: owner.headers, payload: { document, expectedRevision: null } });
+  assert.equal(created.statusCode, 200, created.body);
+  assert.equal((await change(owner.headers, 'owner', 1)).statusCode, 400);
+  assert.equal((await change(owner.headers, null, 1, document.core.trip.ownerId)).statusCode, 403);
+  assert.equal((await change(owner.headers, 'viewer', 0)).statusCode, 409);
+  const added = await change(owner.headers, 'viewer', 1);
+  assert.equal(added.statusCode, 200, added.body);
+  const trip = added.json().document.core.trip;
+  assert.equal(trip.membershipVersion, document.core.trip.membershipVersion + 1);
+  assert.equal(added.json().planningVersion, created.json().planningVersion);
+  assert.equal((await change(guest.headers, 'editor', 2)).statusCode, 403);
+  const base = { tripId: trip.id, expectedMembershipVersion: trip.membershipVersion, expectedEntityVersion: 0 };
+  const note = { ...base, kind: 'upsertPrivateNote', opId: 'note', noteId: 'note', visitId: null, body: '个人备注' };
+  const item = { ...base, kind: 'upsertPrivateChecklistItem', opId: 'item', itemId: 'item', category: '个人', label: '个人清单', checked: false };
+  assert.equal((await send(note)).statusCode, 200);
+  const saved = await send(item);
+  assert.equal(saved.statusCode, 200, saved.body);
+  assert.equal(saved.json().planningVersion, trip.planningVersion);
+  assert.equal(saved.json().receipt.actorId, 'guest');
+  assert.equal((await send(item)).json().replayed, true);
+  assert.equal((await send({ ...item, opId: 'stale', checked: true })).statusCode, 409);
+  const view = (await read(guest.headers)).json().document.core;
+  assert.equal(view.privateNotes[0].body, note.body);
+  assert.equal(view.privateChecklistItems[0].label, item.label);
+  assert.doesNotMatch((await read(owner.headers)).body, /个人备注|个人清单/);
+  const editor = await change(owner.headers, 'editor', saved.json().revision);
+  assert.equal(editor.statusCode, 200, editor.body);
+  assert.doesNotMatch(editor.body, /个人备注|个人清单/);
+  assert.equal((await send({ ...note, opId: 'old-member', expectedEntityVersion: 1 })).statusCode, 409);
+  assert.equal((await change(guest.headers, null, editor.json().revision)).statusCode, 403);
+  const removed = await change(owner.headers, null, editor.json().revision);
+  assert.equal(removed.statusCode, 200, removed.body);
+  assert.equal(removed.json().document.core.trip.members.find(m => m.actorId === 'guest').active, false);
+  assert.equal((await read(guest.headers)).statusCode, 403);
+  assert.equal((await send(item)).statusCode, 403);
+  const stale = await app.inject({ method: 'PUT', url, headers: owner.headers,
+    payload: { document: editor.json().document, expectedRevision: removed.json().revision } });
+  assert.equal(stale.statusCode, 409, 'a stale member list cannot resurrect a removed member');
 });
 
 test('cross-device sync uses domain CAS, idempotent replay, and isolates private notes and bookings', async t => {
@@ -336,7 +526,7 @@ test('GET /api/session reuses valid LAN cookies and never increments loginFailur
     const reloadProbe = await app.inject({ method: 'GET', url: '/api/session', headers: { ...lanHeaders, cookie }, remoteAddress: lanIp });
     assert.equal(reloadProbe.statusCode, 200);
     assert.match(reloadProbe.headers['cache-control'] ?? '', /no-store/);
-    assert.deepEqual(reloadProbe.json(), { authenticated: true, csrfToken: csrf, actorId: login.json().actorId, localRequest: false });
+    assert.deepEqual(reloadProbe.json(), { authenticated: true, csrfToken: csrf, actorId: login.json().actorId, defaultActor: true, localRequest: false });
     assert.equal(reloadProbe.headers['set-cookie'], undefined, 'GET session must not rotate cookies');
   }
 

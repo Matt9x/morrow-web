@@ -1,18 +1,22 @@
+import { PRIVATE_SCOPED_KINDS, type ManualCommand } from '@morrow/domain';
 import { cloneTripDocument, createId, publicTripDocument, type TripDocument } from '@morrow/web-core';
 
-async function syncFetch(path: string, token: string, method: 'GET' | 'PUT' | 'POST', body?: unknown, signal?: AbortSignal): Promise<any> {
+async function syncFetch(path: string, token: string, method: 'GET' | 'PUT' | 'POST' | 'PATCH' | 'DELETE', body?: unknown, signal?: AbortSignal): Promise<any> {
   const response = await fetch('/api/sync/' + path, {
     method, signal, redirect: 'error', credentials: 'same-origin',
     headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...(method !== 'GET' ? { 'X-CSRF-Token': token } : {}) },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
   const data = await response.json().catch(() => null);
+  signal?.throwIfAborted();
   if (!response.ok) {
-    const error = new Error(data?.error?.message || `同步请求失败（HTTP ${response.status}）`);
-    (error as Error & { code?: string; currentRevision?: number; currentVersion?: number }).code = data?.error?.code;
-    (error as Error & { currentRevision?: number; currentVersion?: number }).currentRevision = data?.currentRevision;
-    (error as Error & { currentVersion?: number }).currentVersion = data?.currentVersion;
-    throw error;
+    const code = data?.error?.code;
+    if (response.status === 401 || (response.status === 403 && (!code || code === 'CSRF_INVALID'))) {
+      globalThis.window?.dispatchEvent?.(new Event('morrow:session-invalid'));
+    }
+    throw Object.assign(new Error(data?.error?.message || `同步请求失败（HTTP ${response.status}）`), {
+      status: response.status, code, currentRevision: data?.currentRevision, currentVersion: data?.currentVersion,
+    });
   }
   return data;
 }
@@ -25,6 +29,19 @@ export async function pullSyncTrip(tripId: string, token: string, signal?: Abort
   return await syncFetch(`trips/${encodeURIComponent(tripId)}`, token, 'GET', undefined, signal) as {
     document: TripDocument; revision: number; planningVersion: number;
   };
+}
+
+/** The same browser may have edited this trip under a different LAN identity. */
+export function forSyncActor(doc: TripDocument, actorId: string): TripDocument {
+  const own = structuredClone(doc);
+  const { core } = own;
+  core.privateNotes = core.privateNotes.filter(n => n.creatorId === actorId);
+  core.privateChecklistItems = core.privateChecklistItems.filter(n => n.creatorId === actorId);
+  core.actorPreferences = core.actorPreferences.filter(n => n.creatorId === actorId);
+  core.privateRevisions = core.privateRevisions.filter(r => r.actorId === actorId);
+  core.tombstones = core.tombstones.filter(t => !PRIVATE_SCOPED_KINDS.has(t.kind) || t.creatorId === actorId);
+  if (actorId !== core.trip.creatorId) for (const details of Object.values(own.visitDetails)) delete details.booking;
+  return own;
 }
 
 export async function pushSyncTrip(document: TripDocument, token: string, expectedRevision: number | null, expectedPlanningVersion?: number, signal?: AbortSignal) {
@@ -78,7 +95,7 @@ function fnv1a(input: string): string {
 function sharedPlanPayload(a: TripDocument) {
   const pa = publicTripDocument(a);
   return [
-    pa.core.trip.planningVersion, pa.core.days, pa.core.places, pa.core.visits, pa.core.unscheduledPlaces,
+    pa.core.trip.membershipVersion, pa.core.trip.members, pa.core.trip.planningVersion, pa.core.days, pa.core.places, pa.core.visits, pa.core.unscheduledPlaces,
     pa.core.sharedChecklistItems, pa.core.tripPreferences, pa.request, pa.dayDetails, pa.visitDetails,
   ] as const;
 }
@@ -88,18 +105,7 @@ export function sharedPlanSignature(doc: TripDocument): string {
 }
 
 export function sameSharedPlan(a: TripDocument, b: TripDocument): boolean {
-  const pa = publicTripDocument(a);
-  const pb = publicTripDocument(b);
-  return pa.core.trip.planningVersion === pb.core.trip.planningVersion &&
-    JSON.stringify(pa.core.days) === JSON.stringify(pb.core.days) &&
-    JSON.stringify(pa.core.places) === JSON.stringify(pb.core.places) &&
-    JSON.stringify(pa.core.visits) === JSON.stringify(pb.core.visits) &&
-    JSON.stringify(pa.core.unscheduledPlaces) === JSON.stringify(pb.core.unscheduledPlaces) &&
-    JSON.stringify(pa.core.sharedChecklistItems) === JSON.stringify(pb.core.sharedChecklistItems) &&
-    JSON.stringify(pa.core.tripPreferences) === JSON.stringify(pb.core.tripPreferences) &&
-    JSON.stringify(pa.request) === JSON.stringify(pb.request) &&
-    JSON.stringify(pa.dayDetails) === JSON.stringify(pb.dayDetails) &&
-    JSON.stringify(pa.visitDetails) === JSON.stringify(pb.visitDetails);
+  return canonicalJson(sharedPlanPayload(a)) === canonicalJson(sharedPlanPayload(b));
 }
 
 // ---------------------------------------------------------------------------
@@ -124,7 +130,6 @@ function canonicalJson(value: unknown): string {
  * core.privateChecklistItems and core.actorPreferences. Never sent to a server or model — only hashed/compared locally.
  */
 function tripSyncPayload(doc: TripDocument) {
-  const pa = publicTripDocument(doc);
   const bookingsByVisit: Record<string, unknown> = {};
   for (const visitId of Object.keys(doc.visitDetails).sort()) {
     bookingsByVisit[visitId] = doc.visitDetails[visitId]?.booking ?? null;
@@ -200,7 +205,9 @@ export async function pushSyncTripAfterApply(document: TripDocument, token: stri
     writeTripSyncMeta(document.id, { lastSyncedHash: tripSyncSignature(document), lastSyncedAt: new Date().toISOString() });
     return { status: 'synced', revision: result.revision };
   } catch (error) {
-    if ((error as { code?: string } | null)?.code !== 'STALE_REVISION') throw error;
+    const stale = error as { status?: number; code?: string; currentRevision?: number | null };
+    if (stale?.status === 409 && stale.currentRevision === null) return { status: 'conflict', currentRevision: null };
+    if (stale?.code !== 'STALE_REVISION') throw error;
     const remote = await pullSyncTrip(document.id, token, signal);
     if (sameTripForActor(remote.document, document)) {
       markTripSynced(document.id, remote.document, remote.revision);
@@ -214,6 +221,82 @@ export async function sendSyncCommand(tripId: string, command: unknown, token: s
   return await syncFetch(`trips/${encodeURIComponent(tripId)}/commands`, token, 'POST', { command }, signal) as {
     document: TripDocument; revision: number; planningVersion: number; replayed: boolean; receipt: unknown;
   };
+}
+
+export async function deleteSyncTrip(id: string, expectedRevision: number, token: string) {
+  try {
+    await syncFetch(`trips/${encodeURIComponent(id)}`, token, 'DELETE', { expectedRevision });
+  } catch (error) {
+    if ((error as { code?: string }).code !== 'TRIP_NOT_FOUND') throw error;
+  }
+}
+
+export function forgetTripSync(id: string) {
+  const revisions = readSyncRevisions(); const meta = readAllTripSyncMeta(); const conversations = readAllConversationMeta();
+  delete revisions[id]; delete meta[id]; delete conversations[id];
+  storageSet(SYNC_REVISION_STORAGE_KEY, JSON.stringify(revisions));
+  storageSet(SYNC_META_STORAGE_KEY, JSON.stringify(meta));
+  storageSet(SYNC_CONVERSATION_STORAGE_KEY, JSON.stringify(conversations));
+}
+
+export async function updateSyncMember(id: string, actorId: string, role: 'editor' | 'viewer' | null, expectedRevision: number, token: string) {
+  return await syncFetch(`trips/${encodeURIComponent(id)}/members/${encodeURIComponent(actorId)}`, token, 'PATCH', {
+    role, expectedRevision,
+  }) as { document: TripDocument; revision: number };
+}
+
+/** Viewers never PUT a document. Replay only their own edits, including explicit deletions.
+ * CAS comes from the local edit, never from a newer cloud value after a concurrent write. */
+export async function pushViewerChanges(local: TripDocument, actorId: string, token: string, signal?: AbortSignal): Promise<SyncPushOutcome> {
+  const { core } = local;
+  if (!core.trip.members.some(m => m.active && m.actorId === actorId && m.role === 'viewer')) throw new Error('成员身份已变更，请重新拉取。');
+  let remote: Awaited<ReturnType<typeof pullSyncTrip>>;
+  try { remote = await pullSyncTrip(local.id, token, signal); }
+  catch (e) {
+    if ((e as { code?: string }).code === 'TRIP_NOT_FOUND') return { status: 'conflict', currentRevision: null };
+    throw e;
+  }
+  const peer = remote.document.core;
+  if (peer.trip.membershipVersion !== core.trip.membershipVersion || peer.trip.id !== core.trip.id) {
+    return { status: 'conflict', currentRevision: remote.revision };
+  }
+  const commands: ManualCommand[] = [];
+  const base = (version: number) => ({ tripId: core.trip.id, opId: createId('op'),
+    expectedMembershipVersion: core.trip.membershipVersion, expectedEntityVersion: version - 1 });
+  for (const item of core.privateNotes) {
+    if (item.creatorId !== actorId) continue;
+    const old = peer.privateNotes.find(n => n.creatorId === actorId && n.id === item.id);
+    if (old && canonicalJson(old) === canonicalJson(item)) continue;
+    commands.push({ ...base(item.version), kind: 'upsertPrivateNote', noteId: item.id, visitId: item.visitId, body: item.body });
+  }
+  for (const item of core.privateChecklistItems) {
+    if (item.creatorId !== actorId) continue;
+    const old = peer.privateChecklistItems.find(n => n.creatorId === actorId && n.id === item.id);
+    if (old && canonicalJson(old) === canonicalJson(item)) continue;
+    commands.push({ ...base(item.version), kind: 'upsertPrivateChecklistItem', itemId: item.id,
+      category: item.category, label: item.label, checked: item.checked });
+  }
+  for (const t of core.tombstones) {
+    if (t.creatorId !== actorId) continue;
+    if (t.kind === 'private-note' && peer.privateNotes.some(n => n.creatorId === actorId && n.id === t.id)) {
+      commands.push({ ...base(t.version), kind: 'deletePrivateNote', noteId: t.id });
+    } else if (t.kind === 'private-checklist-item' && peer.privateChecklistItems.some(n => n.creatorId === actorId && n.id === t.id)) {
+      commands.push({ ...base(t.version), kind: 'deletePrivateChecklistItem', itemId: t.id });
+    }
+  }
+  for (const command of commands) {
+    try { remote = await sendSyncCommand(local.id, command, token, signal); }
+    catch (error) {
+      const e = error as { status?: number; currentRevision?: number };
+      if (e.status === 409 || e.status === 404) return { status: 'conflict', currentRevision: e.status === 404 ? null : e.currentRevision ?? remote.revision };
+      throw error;
+    }
+  }
+  // Compare the active viewer's projection only. A different identity may also have used this device.
+  const projected = forSyncActor(local, actorId);
+  if (!sameTripForActor(projected, remote.document)) return { status: 'conflict', currentRevision: remote.revision };
+  markTripSynced(local.id, local, remote.revision);
+  return { status: 'synced', revision: remote.revision };
 }
 
 export async function pullSyncConversation(conversationId: string, token: string, signal?: AbortSignal) {
@@ -278,6 +361,7 @@ export async function pullAndMergeSyncTrips(store: StoreLike, token: string, sig
     signal?.throwIfAborted();
     const fresh = await pullSyncTrip(item.id, token, signal);
     const local = await store.get(item.id);
+    signal?.throwIfAborted();
     const decision = decidePullMerge(local, fresh.document, readTripSyncMeta(item.id));
     if (decision.action === 'add') {
       await store.save(fresh.document, { expectedRevision: null, opId: createId('pull') });

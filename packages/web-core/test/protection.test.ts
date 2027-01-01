@@ -141,6 +141,28 @@ describe('locked activities are hard anchors for the rule layer', () => {
   });
 });
 
+describe('private booking records', () => {
+  it('distinguishes an omitted booking from an explicit clear and keeps prices and locks intact', () => {
+    const doc = singleDay();
+    const visitId = doc.core.visits[0]!.id;
+    const booking = { category: 'transit' as const, confirmedAt: '2026-11-21T10:00', trainCode: 'TRAIN_PRIVATE', remark: 'BOOKING_PRIVATE' };
+    const protection = { locked: true, reason: 'transit' as const };
+    const booked = schedule(doc, [{ kind: 'updateVisit', visitId, booking, costMinor: 888, protection }]);
+    const updated = schedule(booked, [{ kind: 'updateVisit', visitId, costMinor: 999, protection }]);
+    expect(updated.visitDetails[visitId]!.booking).toEqual(booking);
+    const backup = exportBackup(updated);
+    expect(backup).not.toMatch(/TRAIN_PRIVATE|BOOKING_PRIVATE|confirmedAt/);
+    expect(JSON.parse(backup).document.visitDetails[visitId]).toMatchObject({ costMinor: 999, protection });
+    const clear = { kind: 'updateVisit' as const, visitId, booking: null };
+    expect(applyProposal(updated, proposal(updated, [clear]), now).ok).toBe(false);
+    expect(applyChanges(updated, [{ ...clear, title: '不能借机改名' }], now).ok).toBe(false);
+    const cleared = schedule(updated, [clear]);
+    expect(TripDocumentSchema.parse(cleared).visitDetails[visitId]).not.toHaveProperty('booking');
+    expect(cleared.visitDetails[visitId]).toMatchObject({ costMinor: 999, protection });
+    expect(updated.visitDetails[visitId]!.booking).toEqual(booking);
+  });
+});
+
 describe('v1 compatibility', () => {
   it('normalizes the legacy string form on read and keeps unknown shapes unprotected', () => {
     expect(readProtection('fixed')).toEqual({ locked: true, reason: 'manual' });
