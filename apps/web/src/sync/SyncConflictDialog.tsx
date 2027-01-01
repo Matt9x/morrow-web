@@ -35,6 +35,7 @@ export type SyncConflictDialogProps = {
   total: number;
   busy: boolean;
   notice?: string;
+  canOverwrite?: boolean;
   onAdoptRemote: () => void;
   onSaveCopy: () => void;
   onOverwriteCloud: () => void;
@@ -43,13 +44,14 @@ export type SyncConflictDialogProps = {
 };
 
 export function SyncConflictDialog({
-  item, index, total, busy, notice, onAdoptRemote, onSaveCopy, onOverwriteCloud, onExportLocal, onClose,
+  item, index, total, busy, notice, canOverwrite = true, onAdoptRemote, onSaveCopy, onOverwriteCloud, onExportLocal, onClose,
 }: SyncConflictDialogProps) {
   const [confirmingOverwrite, setConfirmingOverwrite] = useState(false);
   const localSummary = summarizeTripForConflict(item.local);
   const remoteSummary = summarizeTripForConflict(item.remote);
 
-  return <NativeDialog labelledBy="sync-conflict-title" className="compact-dialog sync-conflict-dialog" onClose={onClose}>
+  const deleted = item.remoteRevision === null;
+  return <NativeDialog busy={busy} labelledBy="sync-conflict-title" className="compact-dialog sync-conflict-dialog" onClose={onClose}>
     <header>
       <div>
         <span className="sync-kicker">SYNC CONFLICT {total > 1 ? `${index + 1} / ${total}` : ''}</span>
@@ -73,12 +75,12 @@ export function SyncConflictDialog({
           {remoteSummary ? <>
             <p><strong>{remoteSummary.title}</strong> · {remoteSummary.startDate} · {remoteSummary.visitCount} 个站点</p>
             <small>云端更新于 {formatConflictTime(remoteSummary.updatedAt)}</small>
-          </> : <p>将在执行所选操作时拉取最新云端版本</p>}
+          </> : deleted ? <p>云端行程已删除</p> : <p>将在执行所选操作时拉取最新云端版本</p>}
         </section>
       </div>
-      <p className="session-help">推荐先点击「导出本地 JSON 备份」留存当前本地版本，再决定采用哪一份或另存副本。</p>
+      <p className="session-help">推荐先点击「导出本地 JSON 备份」留存当前本地版本，再决定采用哪一份或另存副本。导出文件不含个人私有备注与清单，也不含预订信息。</p>
 
-      {confirmingOverwrite && <div className="overwrite-confirm" role="group" aria-label="覆盖云端二次确认">
+      {!deleted && canOverwrite && confirmingOverwrite && <div className="overwrite-confirm" role="group" aria-label="覆盖云端二次确认">
         <p><strong>确认用本地版本覆盖云端？</strong>云端当前版本将被本地内容替换（仍建议先导出备份）。</p>
         <div className="conflict-actions">
           <Button type="button" variant="outline" size="sm" onClick={() => setConfirmingOverwrite(false)} disabled={busy}>取消覆盖</Button>
@@ -87,15 +89,15 @@ export function SyncConflictDialog({
       </div>}
 
       <div className="conflict-option-list" role="group" aria-label="冲突处理选项">
-        <Button type="button" variant="outline" onClick={onAdoptRemote} disabled={busy}>
+        {!deleted && <Button type="button" variant="outline" onClick={onAdoptRemote} disabled={busy}>
           <Download data-icon="inline-start" />采用云端版本
-        </Button>
+        </Button>}
         <Button type="button" variant="outline" onClick={onSaveCopy} disabled={busy}>
           <GitBranch data-icon="inline-start" />保留本地版本（另存副本）
         </Button>
-        <Button type="button" variant="outline" onClick={() => setConfirmingOverwrite(true)} disabled={busy || confirmingOverwrite}>
+        {!deleted && canOverwrite && <Button type="button" variant="outline" onClick={() => setConfirmingOverwrite(true)} disabled={busy || confirmingOverwrite}>
           <Upload data-icon="inline-start" />保留本地版本（确认覆盖云端）
-        </Button>
+        </Button>}
         <Button type="button" variant="outline" onClick={onExportLocal} disabled={busy}>
           <Download data-icon="inline-start" />导出本地 JSON 备份
         </Button>

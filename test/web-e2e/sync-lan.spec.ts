@@ -7,6 +7,7 @@ type SyncMockState = {
   successfulPuts: number;
   conflictArmed: boolean;
   instanceCodesSeen: string[];
+  deleted?: boolean;
   sessionGets?: number;
   sessionPosts?: number;
 };
@@ -23,9 +24,14 @@ async function installLanMocks(page: Page, state: SyncMockState) {
     if (method === 'GET') {
       state.sessionGets = (state.sessionGets ?? 0) + 1;
       if (state.loggedIn) {
-        return route.fulfill({ headers: { 'cache-control': 'no-store' }, json: { authenticated: true, csrfToken: 'lan-csrf-after-login', actorId: 'alice', localRequest: false } });
+        return route.fulfill({ headers: { 'cache-control': 'no-store' }, json: { authenticated: true, defaultActor: false, csrfToken: 'lan-csrf-after-login', actorId: 'alice', localRequest: false } });
       }
       return route.fulfill({ headers: { 'cache-control': 'no-store' }, json: { authenticated: false, requiresCode: true, localRequest: false } });
+    }
+    if (method === 'DELETE') {
+      expect(route.request().headers()['x-csrf-token']).toBe('lan-csrf-after-login');
+      state.loggedIn = false;
+      return route.fulfill({ json: { authenticated: false } });
     }
     state.sessionPosts = (state.sessionPosts ?? 0) + 1;
     const body = route.request().postDataJSON() as { code?: string; actorId?: string };
@@ -55,6 +61,12 @@ async function installLanMocks(page: Page, state: SyncMockState) {
       const row = cloudRows.get(id);
       if (!row) return route.fulfill({ status: 404, json: { error: { code: 'TRIP_NOT_FOUND' } } });
       return route.fulfill({ json: { document: row.doc, revision: row.revision, planningVersion: row.doc.core.trip.planningVersion } });
+    }
+    if (method === 'DELETE') {
+      expect(route.request().headers()['x-csrf-token']).toBe('lan-csrf-after-login');
+      expect(route.request().postDataJSON()).toEqual({ expectedRevision: state.cloudRevision });
+      state.deleted = cloudRows.delete(id); state.cloudDoc = null;
+      return route.fulfill({ json: { deleted: true } });
     }
     if (method === 'PUT') {
       expect(route.request().headers()['x-csrf-token']).toBe('lan-csrf-after-login');
@@ -117,12 +129,13 @@ test('LAN session prompt handles invalid code and 429, logs in, syncs and resolv
   await loginDialog.getByRole('button', { name: '登录会话' }).click();
   await expect(loginDialog).toBeHidden();
 
-  // Open sample trip and make two local edits: first syncs via CAS even though model/live is disabled.
+  // Creation syncs before the first edit, even while model/live is disabled.
   await page.getByRole('button', { name: '查看合成示例' }).click();
+  await expect.poll(() => state.successfulPuts).toBe(1);
   await page.getByRole('textbox', { name: '手动填写地点名称' }).fill('局域网同步第一站');
   await page.getByRole('button', { name: '加入', exact: true }).click();
   await expect(page.getByRole('list', { name: '行程地点' })).toContainText('局域网同步第一站');
-  await expect.poll(() => state.successfulPuts).toBe(1);
+  await expect.poll(() => state.successfulPuts).toBe(2);
 
   const knownRevision = await page.evaluate(() => JSON.parse(localStorage.getItem('morrow.syncRevisions.v1') || '{}'));
   expect(Object.values(knownRevision)[0]).toBe(state.cloudRevision);
@@ -159,13 +172,13 @@ test('LAN session prompt handles invalid code and 429, logs in, syncs and resolv
   await expect(page.locator('.sync-menu-detail').first()).toContainText('已切到新副本；原行程仍与云端分歧');
   await setMenu(false);
   expect(state.cloudDoc!.core.visits.some((v: { title: string }) => v.title === '本地冲突修改点')).toBe(false);
-  expect(state.successfulPuts).toBe(1);
+  expect(state.successfulPuts).toBe(2);
 
   // Editing the NEW copy syncs it independently as its own trip (no false 409 from original's divergence).
   await page.getByRole('textbox', { name: '手动填写地点名称' }).fill('副本独立同步点');
   await page.getByRole('button', { name: '加入', exact: true }).click();
   await expect(page.getByRole('list', { name: '行程地点' })).toContainText('副本独立同步点');
-  await expect.poll(() => state.successfulPuts).toBe(2);
+  await expect.poll(() => state.successfulPuts).toBe(3);
   expect(state.cloudDoc!.core.visits.some((v: { title: string }) => v.title === '副本独立同步点')).toBe(false);
 
   // 2) Switch back to original diverged trip -> push hits 409 -> explicitly choose 「采用云端版本」 resolves cleanly.
@@ -233,4 +246,38 @@ test('LAN returning browser reuses session cookie via GET /api/session across re
   expect(state.sessionPosts ?? 0).toBe(0);
   await expect(page.getByRole('dialog').filter({ hasText: '连接局域网会话' })).toHaveCount(0);
   expect(state.instanceCodesSeen).toEqual([]);
+});
+
+
+test('creation auto-pushes; undo survives reload; deleting the last trip and signing out both persist', async ({ page }) => {
+  const state: SyncMockState = { loggedIn: true, cloudDoc: null, cloudRevision: 0, successfulPuts: 0, conflictArmed: false, instanceCodesSeen: [] };
+  await installLanMocks(page, state);
+  await page.goto('/');
+  await expect.poll(() => state.sessionGets ?? 0).toBeGreaterThan(0);
+  await page.getByRole('button', { name: '查看合成示例' }).click();
+  await expect.poll(() => state.successfulPuts).toBe(1);
+  expect(state.cloudDoc!.core.trip.creatorId).toBe('alice');
+  await page.getByRole('textbox', { name: '手动填写地点名称' }).fill('重载后撤销');
+  await page.getByRole('button', { name: '加入', exact: true }).click();
+  await expect.poll(() => state.successfulPuts).toBe(2);
+  await page.reload();
+  await page.getByRole('button', { name: '撤销上一项修改' }).click();
+  await expect(page.getByRole('list', { name: '行程地点' })).not.toContainText('重载后撤销');
+  await expect.poll(() => state.successfulPuts).toBe(3);
+  await page.locator('.trip-switch-button').click();
+  await page.getByRole('menuitem', { name: '删除当前行程' }).click();
+  await page.getByRole('button', { name: '取消', exact: true }).click();
+  expect(state.deleted).toBeUndefined();
+  await page.locator('.trip-switch-button').click();
+  await page.getByRole('menuitem', { name: '删除当前行程' }).click();
+  await page.getByRole('button', { name: '确认删除行程', exact: true }).click();
+  await expect(page.getByRole('button', { name: '查看合成示例' })).toBeVisible();
+  expect(state.deleted).toBe(true);
+  await page.getByRole('button', { name: '连接设置', exact: true }).click();
+  await page.getByRole('button', { name: '退出登录' }).click();
+  await expect(page.getByRole('button', { name: '登录局域网会话' })).toBeVisible();
+  await page.reload();
+  await expect(page.getByRole('button', { name: '查看合成示例' })).toBeVisible();
+  expect(state.loggedIn).toBe(false); expect(state.sessionPosts ?? 0).toBe(0);
+  expect(await page.evaluate(() => localStorage.getItem('morrow.last-open-trip'))).toBeNull();
 });

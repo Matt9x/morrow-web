@@ -7,7 +7,7 @@ export type {
   Card, CardKind, TextCard, PlanCard, PlanCardDay, PlanCardVisit, PlaceCard,
   QuestionCard, ChoicesCard, LoadingCard,
 } from './cards.ts';
-export { CARD_TYPE_IDS, cardTypeId, cardKindFromTypeId } from './cards.ts';
+export { CARD_TYPE_IDS, cardTypeId, cardKindFromTypeId, formatClarification } from './cards.ts';
 
 export type {
   StreamEvent, StreamEventType, SourceItem, ValidationVerdict, ValidationFinding,

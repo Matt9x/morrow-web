@@ -28,6 +28,23 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+/** Pace every HTTP attempt, including retries, geocoding and the two weather requests. */
+export function createAmapPacer(qps: number): NonNullable<AmapClientConfig['beforeRequest']> {
+  const interval = Number.isFinite(qps) && qps > 0 ? 1000 / qps : 0;
+  let nextStart = 0;
+  let queue = Promise.resolve();
+  return signal => {
+    const scheduled = queue.then(async () => {
+      signal.throwIfAborted();
+      await sleep(Math.ceil(nextStart - performance.now()), signal);
+      signal.throwIfAborted();
+      nextStart = performance.now() + interval;
+    });
+    queue = scheduled.catch(() => undefined);
+    return scheduled;
+  };
+}
+
 function retryAfterMs(response: Response): number | undefined {
   const raw = response.headers?.get?.('retry-after');
   if (!raw) return undefined;
@@ -86,9 +103,9 @@ export async function requestAmap(
       }
       throw failure;
     }
-    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new AmapError('MAP_BAD_RESPONSE');
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new AmapError('MAP_BAD_RESPONSE', { httpStatus: response.status });
     if (body.status !== '1') {
-      const failure = classifyAmapFailure(body);
+      const failure = classifyAmapFailure(body, response.status);
       if (failure.retryable && failure.code === 'MAP_RATE_LIMITED' && attempt < maxRetries) {
         await sleep(baseDelay * 2 ** attempt, signal);
         continue;

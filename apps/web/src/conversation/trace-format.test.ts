@@ -177,6 +177,7 @@ describe('extraSecrets literal redaction (Medium 6)', () => {
     const normalized = normalizeBrowserRunTrace({
       runId: 'r-secret', tripId: 't1', startedAt: '2026-12-29T00:00:00Z', durationMs: 120, model: `model-${modelKey}`,
       prompt: `请用 ${modelKey} 查询，地图 key 是 ${amapKey}`,
+      statusEvents: [{ status: 'first_proposal_rejected', message: `首案未通过校验：${modelKey} 步行超限`, at: '2026-12-29T00:00:00Z' }],
       toolCalls: [
         { tool: 'search_places', args: { endpoint: `https://restapi.amap.com/v3/place/text?key=${amapKey}` }, result: { rawKey: amapKey }, durationMs: 10, error: `auth failed for ${modelKey}` },
         { tool: 'submit_plan', args: { summary: amapKey }, result: { accepted: false, findings: [{ severity: 'FAIL', message: `key ${modelKey} rejected` }] } },
@@ -188,6 +189,8 @@ describe('extraSecrets literal redaction (Medium 6)', () => {
     expect(serialized).not.toContain(modelKey);
     expect(serialized).toContain('[已脱敏]');
     expect(normalized.tokenUsage).toMatchObject({ promptTokens: 10, completionTokens: 5 });
+    expect(normalized.statusMessages).toContain('首案未通过校验：[已脱敏] 步行超限');
+    expect(normalized.rejectionReasons).toContain('[已脱敏] 步行超限');
     expect(normalized.estimatedCostText).toBeNull(); // never invents cost
   });
 });

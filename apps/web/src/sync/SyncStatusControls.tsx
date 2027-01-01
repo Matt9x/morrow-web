@@ -18,11 +18,12 @@ export function sessionStatusLabel(state: Pick<SyncStatusSummary, 'sessionReady'
 }
 
 export function ConnectionSessionPanel({
-  status, onOpenSession, onPull,
+  status, onOpenSession, onPull, onLogout,
 }: {
   status: SyncStatusSummary;
   onOpenSession: () => void;
   onPull?: () => void;
+  onLogout?: () => void;
 }) {
   return <section className="connection-card session-card" aria-labelledby="session-status-heading">
     <div className="connection-card-title">
@@ -34,9 +35,10 @@ export function ConnectionSessionPanel({
     {status.statusText && <p className="session-help">{status.statusText}</p>}
     {status.pendingConflicts > 0 && <p className="session-help">有 {status.pendingConflicts} 项行程分歧待处理（可从「我的行程」菜单查看）。</p>}
     <div className="session-inline-actions">
-      {status.serverAvailable && <Button type="button" variant="outline" size="sm" onClick={onOpenSession}>
+      {status.serverAvailable && <Button type="button" variant="outline" size="sm" disabled={status.syncBusy} onClick={onOpenSession}>
         {status.sessionReady ? '切换身份 / 重新登录' : '登录局域网会话'}
       </Button>}
+      {status.sessionReady && onLogout && <Button type="button" variant="ghost" size="sm" disabled={status.syncBusy} onClick={onLogout}>退出登录</Button>}
       {status.sessionReady && onPull && <Button type="button" variant="outline" size="sm" disabled={status.syncBusy} onClick={onPull}>
         <RefreshCw data-icon="inline-start" />{status.syncBusy ? '同步中…' : '立即拉取云端行程'}
       </Button>}

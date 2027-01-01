@@ -14,6 +14,8 @@ type SessionRoutesOptions = {
   loginFailures: Map<string, { count: number; windowStart: number }>;
   loadSessionById: (id: string) => Session | undefined;
   persistSession: (session: Session) => void;
+  authorize: (req: any, reply: any) => { id: string; session: Session } | null;
+  abortSessionRuns: (id: string) => void;
 };
 
 export function registerSessionRoutes(app: ReturnType<typeof Fastify>, opts: SessionRoutesOptions): void {
@@ -42,13 +44,24 @@ export function registerSessionRoutes(app: ReturnType<typeof Fastify>, opts: Ses
     if (raw) {
       const id = digest(raw);
       const session = loadSessionById(id);
-      if (session && session.expiresAt >= now()) {
-        return { authenticated: true, csrfToken: session.csrf, actorId: session.actorId, localRequest };
+      if (session && session.expiresAt > now()) {
+        return { authenticated: true, csrfToken: session.csrf, actorId: session.actorId, localRequest,
+          defaultActor: session.actorId === defaultSessionActorId(session.ownerScope) };
       }
       sessions.delete(id);
       storage.deleteSession(id);
     }
     return { authenticated: false, requiresCode: !localRequest, localRequest };
+  });
+
+  app.delete('/api/session', async (req: any, reply: any) => {
+    reply.header('cache-control', 'no-store');
+    const auth = opts.authorize(req, reply); if (!auth) return;
+    storage.deleteSession(auth.id);
+    sessions.delete(auth.id);
+    opts.abortSessionRuns(auth.id);
+    reply.header('set-cookie', sessionCookie('', cfg.production === true));
+    return { authenticated: false };
   });
 
   app.post('/api/session', async (req: any, reply: any) => {
@@ -91,7 +104,7 @@ export function registerSessionRoutes(app: ReturnType<typeof Fastify>, opts: Ses
     }
     loginFailures.delete(ip);
     if (sessions.size > 500) {
-      for (const [id, session] of sessions) if (session.expiresAt < now()) { sessions.delete(id); storage.deleteSession(id); }
+      for (const [id, session] of sessions) if (session.expiresAt <= now()) { sessions.delete(id); storage.deleteSession(id); }
       if (sessions.size > 500) return errorReply(reply, 503, 'SESSION_CAPACITY', 'Session capacity is temporarily full.');
     }
     const sid = randomBytes(32).toString('base64url'); const csrf = randomBytes(32).toString('base64url');
@@ -110,6 +123,6 @@ export function registerSessionRoutes(app: ReturnType<typeof Fastify>, opts: Ses
     persistSession(session);
     reply.header('set-cookie', sessionCookie(rawCookieValue, cfg.production === true));
     reply.header('cache-control', 'no-store');
-    return { csrfToken: csrf, actorId: session.actorId };
+    return { csrfToken: csrf, actorId: session.actorId, defaultActor: session.actorId === defaultSessionActorId(ownerScope) };
   });
 }

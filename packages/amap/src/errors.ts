@@ -37,9 +37,9 @@ export class AmapError extends Error {
     this.name = 'AmapError';
     this.code = code;
     this.retryable = options.retryable ?? (code === 'MAP_NETWORK' || code === 'MAP_RATE_LIMITED' || code === 'MAP_UPSTREAM');
-    this.httpStatus = options.httpStatus;
+    this.httpStatus = options.httpStatus ?? options.upstreamStatus;
     this.infoCode = options.infoCode;
-    this.upstreamStatus = options.upstreamStatus;
+    this.upstreamStatus = options.upstreamStatus ?? options.httpStatus;
   }
 }
 
@@ -58,15 +58,15 @@ const QPS_INFOCODES = new Set(['10004', '10018', '10019', '10021', '10022', '100
 export function classifyAmapFailure(body: Record<string, unknown>, httpStatus?: number): AmapError {
   const infoCode = typeof body.infocode === 'string' || typeof body.infocode === 'number' ? String(body.infocode) : undefined;
   if (httpStatus === 401 || httpStatus === 403 || (infoCode && AUTH_INFOCODES.has(infoCode))) {
-    return new AmapError('MAP_AUTH_FAILED', { infoCode, upstreamStatus: httpStatus });
+    return new AmapError('MAP_AUTH_FAILED', { infoCode, httpStatus });
   }
   if (httpStatus === 429 || (infoCode && QPS_INFOCODES.has(infoCode))) {
-    return new AmapError('MAP_RATE_LIMITED', { infoCode, upstreamStatus: httpStatus });
+    return new AmapError('MAP_RATE_LIMITED', { infoCode, httpStatus });
   }
   if (infoCode && DAILY_QUOTA_INFOCODES.has(infoCode)) {
-    return new AmapError('MAP_QUOTA_EXCEEDED', { infoCode, upstreamStatus: httpStatus });
+    return new AmapError('MAP_QUOTA_EXCEEDED', { infoCode, httpStatus });
   }
-  return new AmapError('MAP_UPSTREAM', { infoCode, upstreamStatus: httpStatus, retryable: httpStatus !== undefined && httpStatus >= 500 });
+  return new AmapError('MAP_UPSTREAM', { infoCode, httpStatus, retryable: httpStatus !== undefined && httpStatus >= 500 });
 }
 
 export function isAmapError(error: unknown): error is AmapError {

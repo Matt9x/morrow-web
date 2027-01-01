@@ -9,7 +9,7 @@
 | 设置 | 用途 |
 |---|---|
 | `MORROW_MODEL_BASE_URL` | 支持流式输出与 Chat Completions 工具调用的 OpenAI 兼容服务端 API 地址（主配置项） |
-| `MORROW_MODEL_ID` | 提供方实际支持的模型 ID（须与所选服务商端点匹配；留空时未设置 `MORROW_*` 的旧配置沿用默认回退值） |
+| `MORROW_MODEL_ID` | 网关、规划引擎和在线评测共用同一默认值 `gpt-4o-mini`（与网页 OpenAI 预设一致）。其他端点，包括沿用旧变量的端点，请显式填写服务商支持的模型 ID。 |
 | `MORROW_MODEL_API_KEY` | 服务端模型凭据。仅当 `MORROW_MODEL_BASE_URL` 或 `MORROW_MODEL_API_KEY` 非空时启用 `MORROW_*` 组；两者均留空时回退兼容旧的 `AGNES_BASE_URL` / `AGNES_API_KEY`（端点与凭据绝不跨服务商混用） |
 | `AMAP_WEB_KEY` | 高德 Web 服务端地点检索和路线查询 |
 | `AMAP_JS_KEY`、`AMAP_SECURITY_CODE` | 可选的浏览器地图显示与服务端代理配置；给 JS key 设置允许的来源 |
@@ -27,7 +27,7 @@
 | 本机 Ollama | `http://127.0.0.1:11434/v1` | `qwen2.5:7b`（需先 `ollama pull`；本地密钥可填任意非空占位如 `ollama`） |
 | Gemini（Google AI Studio OpenAI 兼容端点） | `https://generativelanguage.googleapis.com/v1beta/openai` | `gemini-2.5-flash` |
 
-也可以在工作台右上角「连接设置 → OpenAI 兼容服务」点击快捷预设按钮，仅填入 Base URL 与推荐模型占位值（不填 API Key、不发起网络请求）。在「连接设置 → 本机网关状态」可直接查看 `/api/health` 返回的 `reasons`（如 `LIVE_DISABLED`、`QUOTA_UNCONFIRMED`、`MODEL_KEY_MISSING`、`AMAP_KEY_MISSING`）对应的中文 `.env` 配置指引；网关条件满足后可一键切换到本机网关。旧配置若只设置 `AGNES_API_KEY` 与 `AGNES_BASE_URL` 而不设置 `MORROW_MODEL_BASE_URL` / `MORROW_MODEL_API_KEY`，行为保持不变。
+也可以在工作台右上角「连接设置 → OpenAI 兼容服务」点击快捷预设按钮，仅填入 Base URL 与推荐模型占位值（不填 API Key、不发起网络请求）。在「连接设置 → 本机网关状态」可直接查看 `/api/health` 返回的 `reasons`（如 `LIVE_DISABLED`、`QUOTA_UNCONFIRMED`、`MODEL_KEY_MISSING`、`AMAP_KEY_MISSING`）对应的中文 `.env` 配置指引；网关条件满足后可一键切换到本机网关。未设置 `MORROW_MODEL_BASE_URL` 与 `MORROW_MODEL_API_KEY` 时，旧变量仍可提供端点与密钥；只设置 `AGNES_API_KEY` 时仍指向原服务商。新配置只填密钥而不填端点会保持未就绪，不会向其他服务商发送密钥。
 
 运行 `pnpm web:build`、`pnpm web:start`，在本机打开 `http://127.0.0.1:4174/`。浏览器本地 IndexedDB 仍是工作台主存储；网关同时用 Node 内置 `node:sqlite` 做轻量服务端持久化（默认路径 `.data/morrow.sqlite`，可用 `MORROW_DB_PATH` 修改或设为 `:memory:` 关闭落盘），保存会话地点/路线缓存、对话历史、同步行程与 Agent Run Trace，重启进程后会话与历史可恢复。应用把必要的旅行要求和公开行程视图发给模型（不含 `booking`、`privateNotes`、`actorPreferences`、`privateChecklistItems`），把地点及路线查询发给地图服务。请勿上传私人票据。公开 Pages 演示不需要这些配置。
 
@@ -132,21 +132,24 @@ travel.example.com {
 
 - `GET /api/health`：返回 `ready`、`serverAvailable`、`liveEnabled`、`quotaConfirmed`、`modelConfigured`、`mapConfigured`、`model` 与未就绪原因 `reasons`。
 - `GET /api/client-config`：返回 `{ amapJsKey, amapServiceHost: '/_AMapService' }`，未启用在线地图（`LIVE_ENABLED` / `EXISTING_QUOTA_CONFIRMED` 未同时为 true）时 `amapJsKey` 固定为 `null`，不会把服务端 `AMAP_WEB_KEY` 下发浏览器。
-- `GET /api/session`：只读会话探测（`Cache-Control: no-store`），有效 Cookie 返回 `{ authenticated: true, csrfToken, actorId, localRequest }`；未登录或过期返回 `{ authenticated: false, requiresCode, localRequest }`，不返回 401、不递增失败计数。
-- `POST /api/session`：校验 `code`（非回环来源在 `ALLOW_LAN=true` 时必须匹配 `INSTANCE_CODE`）与可选 `actorId`（1–80 位字母数字/`-`/`_`），成功设置 HttpOnly 会话 Cookie 并返回 `{ csrfToken, actorId }`；错误口令按 IP 固定窗口限流（窗口自首次失败起计时，到期后重新计数；默认 600 秒内最多 8 次，可用 `SESSION_ATTEMPT_LIMIT` / `SESSION_ATTEMPT_WINDOW_MS` 调整），超限返回 `429 SESSION_CODE_RATE_LIMIT`。
+- `GET /api/session`：只读会话探测（`Cache-Control: no-store`），有效 Cookie 返回 `{ authenticated: true, csrfToken, actorId, defaultActor, localRequest }`；未登录或过期返回 `{ authenticated: false, requiresCode, localRequest }`，不返回 401、不递增失败计数。
+- `DELETE /api/session`：在「连接设置」中退出登录，清除当前会话 Cookie 及服务端会话，保留设备上的离线行程。退出后本机回环也需手动重新登录。服务端启动时及每小时清理过期会话和超过 30 天的运行记录。
+- `POST /api/session`：校验 `code`（非回环来源在 `ALLOW_LAN=true` 时必须匹配 `INSTANCE_CODE`）与可选 `actorId`（1–80 位字母数字/`-`/`_`），成功设置 HttpOnly 会话 Cookie 并返回 `{ csrfToken, actorId, defaultActor }`；错误口令按 IP 固定窗口限流（窗口自首次失败起计时，到期后重新计数；默认 600 秒内最多 8 次，可用 `SESSION_ATTEMPT_LIMIT` / `SESSION_ATTEMPT_WINDOW_MS` 调整），超限返回 `429 SESSION_CODE_RATE_LIMIT`。
 - `POST /api/places/search`：鉴权 + CSRF + JSON，请求体 `{ city, query }`，需 `LIVE_ENABLED` 与 `EXISTING_QUOTA_CONFIRMED` 且配置 `AMAP_WEB_KEY`（否则 `503 MAP_UNAVAILABLE`）；命中会话 24h 缓存或经 `cachedMapCall` / `withMapSlot` 调高德，最多返回 10 条候选并写入会话候选表供路线估计引用。
 - `POST /api/routes/estimate`：鉴权 + CSRF + JSON，请求体 `{ from: { id }, to: { id }, mode: 'walk' | 'transit' | 'drive', date, departureTime?, document? }`（`departureTime` 为 `HH:MM`）；可传 `document` 预热事实缓存，地点必须来自当前会话候选或预热结果，否则 `400 UNKNOWN_PLACE` / `PLACE_DATA_INCOMPLETE`；最多返回 3 条路线并写入会话路线缓存。
 - `GET /api/weather?city=...`：只读会话鉴权（不要求 CSRF），响应 `Cache-Control: no-store`；未启用或缺少 `AMAP_WEB_KEY` 时仍返回 `200 { available: false, code, reason }`，不会伪造天气或抛 5xx。
 - `POST /api/plan-runs`、`DELETE /api/plan-runs/:id`：创建规划运行（请求体包含 `document`、`prompt`、`mode`，可选 `conversationId` 与 `history`）并返回 SSE；`DELETE /api/plan-runs/:id` 无请求体、豁免 JSON `Content-Type` 要求，仅允许该运行所属会话调用，成功中止运行（原因 `user-cancelled`）并返回 `204`，否则返回 `404 RUN_NOT_FOUND`。
 - `GET /api/sync/trips`、`GET /api/sync/trips/:id`：拉取当前同步作用域的行程。返回视图按 `@morrow/domain` 投影隔离：不包含其他成员的 `privateNotes`、`actorPreferences`、`privateChecklistItems`；非创建者看不到 `visitDetails.booking`。
 - `PUT /api/sync/trips/:id`：带 `expectedRevision`（及可选 `expectedPlanningVersion`）的 CAS 乐观锁写入。除创建者保护外，非 owner 的 `editor` 不得修改 `ownerId`、`members`、`membershipVersion` 或 `core.trip.id`（违规则 `403 NOT_AUTHORIZED`）。服务端合并时只更新调用者本人的私人字段，其他成员的私人备注与票据备注不会被覆盖；版本不匹配返回 `409 STALE_REVISION` 与 `currentRevision`。
+- `PATCH /api/sync/trips/:id/members/:actorId`：仅所有者可管理成员。提交 `expectedRevision` 与 `role`（`viewer`、`editor` 或移除时的 `null`）。查看者对自己的备注和私有清单逐条发送领域命令，不上传整份行程。
+- `DELETE /api/sync/trips/:id`：所有者确认后按 `expectedRevision` 删除云端行程，再移除本机副本。未登录或非所有者仅移除本机副本。其他设备推送已删除的行程时保留本地副本，不自动重建或覆盖。
 - `POST /api/sync/trips/:id/commands`：直接调用 `@morrow/domain` 的 `evaluateCommand` 执行命令，落实角色权限、`expectedPlanningVersion` / 实体版本 / 成员版本 CAS、`opId` 幂等回放与操作账本。
 - `GET /api/sync/conversations/:id`、`PUT /api/sync/conversations/:id`：带 `version` CAS 的对话记录跨端读写；在 `ownerScope` 之外校验 trip 成员/`actorId` 访问权限，非本行程成员返回 `403 NOT_AUTHORIZED`。`/api/plan-runs` 也会自动持久化每轮问答，刷新或未传 `history` 时自动带上服务端历史。
 - `GET /api/plan-runs/:id/trace`、`GET /api/agent-runs`：查看单次运行的完整 Trace（prompt、工具入参与返回、首案被拒原因、耗时、Token 与可选估算成本）或最近运行列表；同样在 `ownerScope` 之外校验对应行程的成员/`actorId` 访问权限，隐藏无权查看的运行。
 - `GET /_AMapService/*`：浏览器高德同源代理，仅允许固定 10 个路径白名单，要求有效会话 Cookie（不要求 CSRF），强制注入服务端 `AMAP_WEB_KEY` / `AMAP_SECURITY_CODE` 且忽略请求传入的 `key`/`jscode`/`callback`；与其它地图接口共享 `withMapSlot` 并发 3 与 `MAP_SESSION_LIMIT` 计数，并按会话 60 秒窗口最多 60 次计数（超出返回 `429 MAP_RATE_LIMIT`）；直接 `mapFetch` 请求上游，不走 QPS 节流/缓存/重试，超时或网络错误兜底返回 `503 MAP_UPSTREAM`。
 - **前端运行追踪面板**：在对话区输入框上方点击「查看运行追踪」（非静态 Demo 且会话就绪，或本次会话有浏览器直连运行记录时出现）。本机网关模式通过 `/api/agent-runs` 与 `/api/plan-runs/:id/trace` 拉取；浏览器直连模式在内存中保留本次 `runPlanner` 返回的 `trace` 与 `usage`（刷新即清空，不落盘）。时间线按工具调用折叠展示名称、耗时、入参/返回摘要、首案未通过校验的量化原因与总耗时 / Token；未配置单价时不显示编造的费用。所有展示内容在前端二次脱敏，隐藏 API Key、Cookie、CSRF、URL `key=` 参数以及 `booking`、`privateNotes`、`privateChecklistItems`、`actorPreferences`。
 
-前端对应客户端封装在 `apps/web/src/providers/sync.ts`（会话登录封装在 `apps/web/src/providers/session.ts`，UI 在 `apps/web/src/sync/`）。非静态 Demo 且会话就绪（**不依赖模型或高德 Key**，`LIVE_ENABLED=false` 也能跨端同步）时：应用提案、手动编辑、保护设置变更、撤销、路线更新与改程确认后都会排队做非阻塞 CAS 推送，并同步维护 `morrow.syncRevisions.v1` 与本地同步基线哈希；切换行程且本地无较新未同步轮次时会从 `GET /api/sync/conversations/:id` 恢复历史对话。「我的行程」菜单支持一键「拉取并合并云端行程」：本地干净时快进更新，本地有未同步修改时保留本地并进入分歧队列，绝不静默覆盖。遇到 `409 STALE_REVISION` 内容分歧时弹出冲突处理面板，提供「采用云端版本」「保留本地版本（另存副本）」「保留本地版本（确认覆盖云端，带二次确认）」「导出本地 JSON 备份」四种明确非破坏性选项，绝不盲目重试覆盖远端或本地。`SIGINT`/`SIGTERM` 或服务关闭时会先中止进行中的规划运行、向 SSE 客户端补发取消终止帧再关闭 SQLite，避免悬挂连接。
+前端对应客户端封装在 `apps/web/src/providers/sync.ts`（会话登录封装在 `apps/web/src/providers/session.ts`，UI 在 `apps/web/src/sync/`）。非静态 Demo 且会话就绪（**不依赖模型或高德 Key**，`LIVE_ENABLED=false` 也能跨端同步）时：创建或导入行程、应用提案、手动编辑、保护设置变更、撤销、路线更新与改程确认后都会排队做非阻塞 CAS 推送，并同步维护 `morrow.syncRevisions.v1` 与本地同步基线哈希；切换行程且本地无较新未同步轮次时会从 `GET /api/sync/conversations/:id` 恢复历史对话。「我的行程」菜单支持一键「拉取并合并云端行程」：本地干净时快进更新，本地有未同步修改时保留本地并进入分歧队列，绝不静默覆盖。遇到 `409 STALE_REVISION` 内容分歧时弹出冲突处理面板，提供「采用云端版本」「保留本地版本（另存副本）」「保留本地版本（确认覆盖云端，带二次确认）」「导出本地 JSON 备份」四种明确非破坏性选项，绝不盲目重试覆盖远端或本地。`SIGINT`/`SIGTERM` 或服务关闭时会先中止进行中的规划运行、向 SSE 客户端补发取消终止帧再关闭 SQLite，避免悬挂连接。
 
 成员身份与视图隔离规则（HTTP 层严格以调用方 `auth.session.actorId` 为准，绝不回退使用行程 `stored.actorId`）：
 

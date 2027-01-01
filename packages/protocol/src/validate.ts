@@ -2,7 +2,7 @@ import type { StreamEvent, StreamEventType } from './events.ts';
 import { TERMINAL_EVENT_TYPES } from './events.ts';
 import type { PlanningStage } from './stages.ts';
 import { stageRank } from './stages.ts';
-import { cardKindFromTypeId } from './cards.ts';
+import { cardKindFromTypeId, cardTypeId, type Card } from './cards.ts';
 
 export type StreamViolation =
   | 'MALFORMED_EVENT'
@@ -80,8 +80,8 @@ export class StreamValidator {
         const kind = (card as { kind: string }).kind;
         // Round-trip through the wire id: a kind that cannot be encoded is not a
         // kind this protocol defines.
-        const id = { text: 101, plan: 201, place: 202, question: 401, choices: 402, loading: 501 }[kind];
-        if (id === undefined || cardKindFromTypeId(id) === undefined) {
+        const id = cardTypeId(card as Card);
+        if (typeof id !== 'number' || cardKindFromTypeId(id) !== kind) {
           throw new StreamProtocolError('UNKNOWN_CARD_KIND', `unknown card kind ${kind}`);
         }
         this.nextCardIndex += 1;

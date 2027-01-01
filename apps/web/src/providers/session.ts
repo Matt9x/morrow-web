@@ -1,7 +1,7 @@
-export type SessionInfo = { csrfToken: string; actorId: string };
+export type SessionInfo = { csrfToken: string; actorId: string; defaultActor?: boolean };
 
 export type SessionCheckResult =
-  | { authenticated: true; csrfToken: string; actorId: string; localRequest: boolean }
+  | { authenticated: true; csrfToken: string; actorId: string; defaultActor?: boolean; localRequest: boolean }
   | { authenticated: false; requiresCode: boolean; localRequest: boolean };
 
 /**
@@ -26,13 +26,14 @@ export async function checkSession(signal?: AbortSignal): Promise<SessionCheckRe
   }
   if (!response.ok) return null;
   const data = await response.json().catch(() => null) as {
-    authenticated?: unknown; csrfToken?: unknown; actorId?: unknown; requiresCode?: unknown; localRequest?: unknown;
+    authenticated?: unknown; csrfToken?: unknown; actorId?: unknown; defaultActor?: unknown; requiresCode?: unknown; localRequest?: unknown;
   } | null;
   if (!data || typeof data !== 'object') return null;
   if (data.authenticated === true && typeof data.csrfToken === 'string' && data.csrfToken) {
     return {
       authenticated: true, csrfToken: data.csrfToken,
       actorId: typeof data.actorId === 'string' ? data.actorId : '',
+      ...(typeof data.defaultActor === 'boolean' ? { defaultActor: data.defaultActor } : {}),
       localRequest: data.localRequest === true,
     };
   }
@@ -115,14 +116,25 @@ export async function createSession(code: string, actorId?: string, signal?: Abo
     return { ok: false, failure: { status: 0, code: 'NETWORK_ERROR', retryAfterSeconds: null } };
   }
   const data = await response.json().catch(() => null) as {
-    csrfToken?: unknown; actorId?: unknown; error?: { code?: unknown; message?: unknown };
+    csrfToken?: unknown; actorId?: unknown; defaultActor?: unknown; error?: { code?: unknown; message?: unknown };
   } | null;
   if (response.ok && data && typeof data.csrfToken === 'string' && data.csrfToken) {
-    return { ok: true, session: { csrfToken: data.csrfToken, actorId: typeof data.actorId === 'string' ? data.actorId : '' } };
+    return { ok: true, session: { csrfToken: data.csrfToken, actorId: typeof data.actorId === 'string' ? data.actorId : '',
+      ...(typeof data.defaultActor === 'boolean' ? { defaultActor: data.defaultActor } : {}) } };
   }
   const codeFromBody = typeof data?.error?.code === 'string' ? data.error.code : '';
   return {
     ok: false,
     failure: { status: response.status, code: codeFromBody, retryAfterSeconds: retryAfterFrom(response) },
   };
+}
+
+/** A stale cookie is already logged out. Never send a code or persist the token. */
+export async function endSession(token: string): Promise<void> {
+  const response = await fetch('/api/session', {
+    method: 'DELETE', credentials: 'same-origin', redirect: 'error', headers: { 'X-CSRF-Token': token },
+  });
+  if (response.ok || response.status === 401) return;
+  if (response.status === 403) window.dispatchEvent(new Event('morrow:session-invalid'));
+  throw new Error('退出未完成，请检查连接后重试。');
 }

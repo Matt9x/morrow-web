@@ -219,7 +219,7 @@ export function PrivateNotesSection({ doc, busy, actorId, onSave, onDelete }: {
     <summary><span>私人笔记（<b className="num">{ownNotes.length}</b>）</span><small><Lock />仅本人可见</small></summary>
     <div className="collection-body">
       <p className="collection-privacy-note" role="note">仅本人可见，不会发送给 AI 模型，也不会出现在跨成员共享投影中。</p>
-      <PrivateNoteForm key={editing ? editing.id : 'new-note'} doc={doc} busy={busy}
+      <PrivateNoteForm key={JSON.stringify([doc.id, actorId, editing?.id])} doc={doc} busy={busy}
         initialBody={editing?.body ?? ''} initialVisitId={editing?.visitId ?? ''}
         submitLabel={editing ? '保存修改' : '添加笔记'} ariaLabel={editing ? '保存私人笔记修改' : '添加私人笔记'}
         onSubmit={(body, visitId) => { onSave({ ...(editing ? { noteId: editing.id } : {}), visitId, body }); if (editing) setEditingId(null); }}

@@ -5,6 +5,7 @@ export type ReviewTarget = 'proposal' | DiffLine | ValidationFinding;
 
 export function describeChanges(doc: TripDocument, changes: PlanChange[]): DiffLine[] {
   const { currency, timeZone } = doc.core.trip;
+  const walk = (value: number | null) => value == null ? '未设置' : `${value} m`;
   const money = (value: number | null) => value == null ? '未设置' : displayMoney(value, currency);
   const range = (timing?: { arrival: string; depart: string } | null) => timing && Number.isFinite(Date.parse(timing.arrival)) && Number.isFinite(Date.parse(timing.depart))
     ? tripClock(timing.arrival, timeZone) + '–' + tripClock(timing.depart, timeZone) : '时间待定';
@@ -32,7 +33,7 @@ export function describeChanges(doc: TripDocument, changes: PlanChange[]): DiffL
       case 'setConstraints': {
         const patch = change.request;
         if (patch.totalBudgetMinor !== undefined) return { label: '总预算', before: money(doc.request.totalBudgetMinor), after: money(patch.totalBudgetMinor) };
-        if (patch.maxWalkMeters !== undefined) return { label: '步行上限', before: doc.request.maxWalkMeters == null ? '未设置' : doc.request.maxWalkMeters + ' m', after: patch.maxWalkMeters + ' m' };
+        if (patch.maxWalkMeters !== undefined) return { label: '步行上限', before: walk(doc.request.maxWalkMeters), after: walk(patch.maxWalkMeters) };
         return { label: '约束', after: '调整行程条件' };
       }
       case 'setAnchor': return { ...row, label: '起终点', after: change.anchor?.name ?? '待定' };

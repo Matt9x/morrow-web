@@ -97,10 +97,8 @@ export function MapRoutePane(props: MapRoutePaneProps) {
               <Button variant="outline" disabled={busy || routeBusy} onClick={() => void estimateDayRoutes()}><Route />{routeBusy ? '查询中…' : '查询当日路线'}</Button>
             </div>}
 
-<Amap2DView
-        doc={doc} currentDay={currentDay} clientConfig={clientConfig} mapAvailable={mapAvailable} mobilePane={mobilePane}
-        assistantOpen={assistantOpen} view={view} feedback={feedback} setFeedback={setFeedback}
-      />
+            <Amap2DView doc={doc} currentDay={currentDay} clientConfig={clientConfig} mapAvailable={mapAvailable}
+              mobilePane={mobilePane} assistantOpen={assistantOpen} feedback={feedback} setFeedback={setFeedback} />
 
 
             <section className="route-section" id="route-section" data-cursor="map" data-cursor-label="路线" aria-labelledby="route-title">
@@ -121,7 +119,12 @@ export function MapRoutePane(props: MapRoutePaneProps) {
                     <Badge variant={expired || dateMismatch ? 'warning' : 'positive'}>{dateMismatch ? '日期不匹配' : expired ? '时效未知' : '有效'}</Badge>
                   </div>
                   <div className="route-leg-metrics"><span>{fact.mode === 'walk' ? '步行' : fact.mode === 'transit' ? '公共交通' : fact.mode === 'drive' ? '驾车' : '方式未知'}</span><span>{fact.durationMinutes == null ? '耗时未知' : <><span className="num">{fact.durationMinutes}</span> 分钟</>}</span><span>{fact.distanceMeters == null ? '距离未知' : <><span className="num">{(fact.distanceMeters / 1000).toFixed(1)}</span> km</>}</span></div>
-                  <div className="route-leg-metrics secondary"><span>步行 {fact.walkingMeters == null ? '未知' : <><span className="num">{fact.walkingMeters}</span> m</>}</span><span>换乘 {fact.transfers == null ? '未知' : <><span className="num">{fact.transfers}</span> 次</>}</span><span>车费 {fact.fareMinor == null ? '待核实' : <span className="num">{fact.provenance === 'AMAP' ? displayMoney(fact.fareMinor, DEFAULT_CURRENCY) : money(fact.fareMinor)}</span>}</span></div>
+                  <div className="route-leg-metrics secondary">
+                    <span>步行 {fact.walkingMeters == null ? '未知' : <><span className="num">{fact.walkingMeters}</span> m</>}</span>
+                    <span>换乘 {fact.transfers == null ? '未知' : <><span className="num">{fact.transfers}</span> 次</>}</span>
+                    <span>车费 {fact.fareMinor == null ? '待核实' : <span className="num">{fact.provenance === 'AMAP' ? displayMoney(fact.fareMinor, DEFAULT_CURRENCY) : money(fact.fareMinor)}</span>}</span>
+                    {fact.tollsMinor != null && fact.tollsMinor > 0 && <span>高速过路费（每车）<span className="num">{fact.provenance === 'AMAP' ? displayMoney(fact.tollsMinor, DEFAULT_CURRENCY) : money(fact.tollsMinor)}</span></span>}
+                  </div>
                   <p className="route-leg-source">{fact.provenance === 'AMAP' ? '高德' : fact.provenance === 'USER' ? '手动' : '合成'} · {fact.applicableDate ? <span className="num">{fact.applicableDate}</span> : '日期未知'} · {retrievedLabel ? <span className="num">{retrievedLabel}</span> : '时间未知'}</p>
                 </li>;
               })}</ol>}
@@ -143,9 +146,10 @@ export function WorkspaceFooter({ feedback, exportWithExtras, setExportWithExtra
             </label>
             <Button variant="ghost" size="sm" onClick={exportMd}><Download data-icon="inline-start" />导出 Markdown</Button>
             <Button variant="ghost" size="sm" onClick={exportIcs}><CalendarPlus data-icon="inline-start" />导出日历（.ics）</Button>
-            <Button variant="ghost" size="sm" onClick={exportJson}><Download data-icon="inline-start" />备份 JSON</Button>
+            <Button variant="ghost" size="sm" onClick={exportJson} aria-describedby="backup-privacy"><Download data-icon="inline-start" />备份 JSON</Button>
             <Button variant="ghost" size="sm" onClick={openShareCard}><Share2 data-icon="inline-start" />分享长图</Button>
             <Button variant="ghost" size="sm" onClick={() => fileRef.current?.click()}><Upload data-icon="inline-start" />导入副本</Button>
+            <small id="backup-privacy" className="basis-full">导出文件不含个人私有备注与清单，也不含预订号。</small>
           </div>
         </footer>
   </>);

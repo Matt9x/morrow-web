@@ -1,3 +1,4 @@
+import { mockPlannerSync } from './planner-fixture';
 import { test, expect } from '@playwright/test';
 import { validatePlan } from '../../packages/web-core/src/index.ts';
 
@@ -99,13 +100,18 @@ for (const decision of ['discard', 'unlock-once'] as const) {
     // This is a UI protocol fixture, not evidence of a live model call.
     await page.route('**/api/health', (route) => route.fulfill({ json: { ready: true, modelConfigured: true, mapConfigured: true, liveEnabled: true, quotaConfirmed: true, model: 'fixture', reasons: [] } }));
     await page.route('**/api/client-config', (route) => route.fulfill({ json: { amapJsKey: null, amapServiceHost: '/_AMapService' } }));
+    await mockPlannerSync(page);
     await page.route('**/api/session', (route) => route.fulfill({ json: { csrfToken: 'fixture-csrf' } }));
     await page.route('**/api/plan-runs', async (route) => {
       const document = route.request().postDataJSON().document;
       const proposal = { id: 'fixture-protected', baseRevision: document.revision, createdAt: new Date().toISOString(),
         expiresAt: new Date(Date.now() + 600000).toISOString(), summary: '合成回放：改动已保护的活动',
         changes: [{ kind: 'updateVisit', visitId: document.core.visits[0].id, title: '被改写的第一站' }], sources: [], validation: validatePlan(document) };
-      const events = [{ type: 'started', runId: 'fixture' }, { type: 'proposal', runId: 'fixture', proposal }, { type: 'done', runId: 'fixture' }];
+      const events = [
+        { type: 'stage', stage: 'understanding', at: proposal.createdAt, runId: 'fixture' },
+        { type: 'card', index: 0, card: { kind: 'plan', proposalId: proposal.id, days: [] }, payload: { proposal, role: 'primary' }, runId: 'fixture' },
+        { type: 'done', runId: 'fixture', reason: 'completed', outcome: 'proposal_ready' },
+      ];
       await route.fulfill({ contentType: 'text/event-stream', body: events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('') });
     });
     await page.goto('/');

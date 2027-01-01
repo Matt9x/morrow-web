@@ -1,3 +1,15 @@
+.member-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-block: 8px;
+  border-bottom: 1px solid var(--line);
+  font-size: 14px;
+}
+.member-row > :first-child { flex: 1 1 120px; overflow-wrap: anywhere; min-width: 0; }
+.member-row select { padding: 6px; color: inherit; background: var(--paper); border: 1px solid var(--line); }
+
 .session-form, .conflict-body {
   display: flex;
   flex-direction: column;

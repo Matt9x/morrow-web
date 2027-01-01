@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { IDBFactory } from 'fake-indexeddb';
-import { openTripStore } from '../src/index.ts';
+import { openTripStore, OPERATION_LIMIT } from '../src/index.ts';
 import { createTripDocument, applyChanges, exportBackup, importBackup } from '@morrow/web-core';
 
 const doc = () => createTripDocument({city:'杭州',startDate:'2026-11-14',dayCount:1,people:2,hotel:'凤起路',hotelCostMinor:10000,totalBudgetMinor:50000,dailyStart:'09:00',dailyEnd:'18:00',maxWalkMeters:5000,maxTransfers:2,mustVisit:[],preferences:[],naturalLanguage:''});
@@ -11,7 +11,86 @@ function withVisit(){
   const result=applyChanges(empty,[{kind:'addVisit',dayId:empty.core.days[0].id,place:{id:'user-place',name:'西湖',coordinate:null,address:null,adcode:null,provenance:'USER',retrievedAt:null,expiresAt:null,applicableDate:null,estimated:true},title:'西湖',timing:null,minimumStayMinutes:null,costMinor:null}]);
   if(!result.ok)throw new Error(result.code);return result.document;
 }
+function rawDatabase() {
+  return new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open('morrow-web-v1');
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
 describe('product IndexedDB transaction receipts',()=>{
+  it('rejects corrupt rows in list() and get() without leaving a pending transaction', async () => {
+    const store = await openTripStore();
+    const db = await rawDatabase();
+    db.transaction('trips', 'readwrite').objectStore('trips').put({ id: 'corrupt', revision: 7 });
+    await expect(store.list()).rejects.toThrow('STORE_DATA_INVALID');
+    await expect(store.get('corrupt')).rejects.toThrow('STORE_DATA_INVALID');
+    await store.delete('corrupt', 7);
+    expect(await store.list()).toEqual([]);
+    db.close();
+    store.close();
+  });
+
+  it('deletes a trip and all its private operation snapshots atomically, with revision CAS', async () => {
+    const one = await openTripStore(), two = await openTripStore();
+    const a = await one.save(doc(), { expectedRevision: null, opId: 'create' });
+    const b = await one.save(doc(), { expectedRevision: null, opId: 'create' });
+    const edited = await two.apply(a.id, [{ kind: 'upsertPrivateNote', visitId: null, body: '私有' }],
+      { expectedRevision: a.revision, opId: 'note' });
+    await expect(one.delete(a.id, a.revision)).rejects.toThrow('CONFLICT');
+    expect(await one.get(a.id)).toEqual(edited);
+    expect(await one.queryReceipt(a.id, 'note')).toBeDefined();
+    await one.delete(a.id, edited.revision);
+    expect(await two.get(a.id)).toBeUndefined();
+    expect(await two.queryReceipt(a.id, 'create')).toBeUndefined();
+    expect(await two.queryReceipt(a.id, 'note')).toBeUndefined();
+    expect(await two.lastUndoableOp(a.id)).toBeNull();
+    expect(await two.queryReceipt(b.id, 'create')).toBeDefined();
+    await expect(two.save(edited, { expectedRevision: edited.revision, opId: 'late' })).rejects.toThrow('CONFLICT');
+    await expect(two.delete(a.id, edited.revision)).rejects.toThrow('NOT_FOUND');
+    expect(await two.list()).toEqual([b]);
+    one.close(); two.close();
+  });
+
+  it('recovers only the most recent local edit and refuses to undo another tab or a remote adoption', async () => {
+    const store = await openTripStore();
+    const initial = await store.save(doc(), { expectedRevision: null, opId: 'create' });
+    expect(await store.lastUndoableOp(initial.id)).toBeNull();
+    const change = (people: number) => [{ kind: 'setConstraints' as const, request: { people } }];
+    const a = await store.apply(initial.id, change(3), { expectedRevision: initial.revision, opId: 'z-first' });
+    const b = await store.apply(initial.id, change(4), { expectedRevision: a.revision, opId: 'a-second' });
+    store.close();
+    const reopened = await openTripStore();
+    expect(await reopened.lastUndoableOp(b.id, a.revision)).toBeNull();
+    expect(await reopened.lastUndoableOp(b.id, b.revision)).toBe('a-second');
+    await expect(reopened.undo(b.id, 'stale', { expectedRevision: a.revision })).rejects.toThrow('CONFLICT');
+    await expect(reopened.undo(b.id, 'wrong', { targetOpId: 'z-first' })).rejects.toThrow('CONFLICT');
+    const restored = await reopened.undo(b.id, 'undo', { expectedRevision: b.revision, targetOpId: 'a-second' });
+    expect(restored.request.people).toBe(3);
+    expect(await reopened.lastUndoableOp(b.id)).toBeNull();
+    const local = await reopened.apply(b.id, change(5), { expectedRevision: restored.revision, opId: 'local' });
+    await reopened.save(b, { expectedRevision: local.revision, opId: 'adopt' });
+    expect(await reopened.lastUndoableOp(b.id)).toBeNull();
+    await expect(reopened.undo(b.id, 'after-adopt')).rejects.toThrow('UNDO_NOT_AVAILABLE');
+    reopened.close();
+  });
+
+  it('trims by revision per trip and preserves replay of retained receipts', async () => {
+    const store = await openTripStore();
+    const other = await store.save(doc(), { expectedRevision: null, opId: 'z-first' });
+    let latest = await store.save(doc(), { expectedRevision: null, opId: 'z-first' });
+    for (let i = 1; i < OPERATION_LIMIT; i++) {
+      latest = await store.save(latest, { expectedRevision: latest.revision, opId: `record-${i}` });
+    }
+    const opts = { expectedRevision: latest.revision, opId: 'a-last' };
+    const last = await store.save(latest, opts);
+    expect(await store.queryReceipt(last.id, 'z-first')).toBeUndefined();
+    expect(await store.queryReceipt(other.id, 'z-first')).toBeDefined();
+    expect(await store.queryReceipt(last.id, 'record-1')).toBeDefined();
+    expect(await store.save(latest, opts)).toEqual(last);
+    store.close();
+  });
   it('reads pre-locale rows, keeps stored bytes until a write, and preserves opId fingerprints on undo', async () => {
     const store = await openTripStore();
     const original = withVisit();
@@ -20,11 +99,7 @@ describe('product IndexedDB transaction receipts',()=>{
     const raw = JSON.parse(JSON.stringify(original));
     delete raw.core.trip.currency;
     delete raw.core.trip.timeZone;
-    const db = await new Promise<IDBDatabase>((resolve, reject) => {
-      const request = indexedDB.open('morrow-web-v1');
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
-    });
+    const db = await rawDatabase();
     const trips = () => db.transaction('trips', 'readwrite').objectStore('trips');
     const read = () => new Promise<unknown>((resolve, reject) => {
       const request = trips().get(original.id);
@@ -85,7 +160,7 @@ describe('product IndexedDB transaction receipts',()=>{
     expect(restored.core.trip.planningVersion).toBeGreaterThan(next.core.trip.planningVersion);
     expect((await store.queryReceipt(original.id,'batch'))?.revision).toBe(1);store.close();
   });
-  it('stores booking metadata in one revision, preserves it in backup, and restores it on undo',async()=>{
+  it('stores booking metadata in one revision, excludes it from backup, and restores it on undo',async()=>{
     const store=await openTripStore();const original=withVisit();
     const saved=await store.save(original,{expectedRevision:null,opId:'booking-create'});
     const visit=original.core.visits[0]!;
@@ -101,7 +176,9 @@ describe('product IndexedDB transaction receipts',()=>{
     const backup=importBackup(exportBackup(next));
     const importedId=backup.core.days[0]!.visitIds[0]!;
     expect(backup.visitDetails[importedId]?.protection?.locked).toBe(true);
-    expect(backup.visitDetails[importedId]?.booking?.remark).toBe('站内换乘预留 20 分钟');
+    expect(backup.visitDetails[importedId]?.booking).toBeUndefined();
+    expect(backup.visitDetails[importedId]?.costMinor).toBe(28750);
+    expect(exportBackup(next)).not.toMatch(/站内换乘预留|G123/);
     const undone=await store.undo(original.id,'booking-undo');
     expect(undone.visitDetails[visit.id]?.booking).toBeUndefined();
     expect(undone.visitDetails[visit.id]?.costMinor).toBe(original.visitDetails[visit.id]?.costMinor);

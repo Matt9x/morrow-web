@@ -1,4 +1,4 @@
-export { AMAP_ORIGIN, type AmapClientConfig } from './client.ts';
+export { AMAP_ORIGIN, createAmapPacer, type AmapClientConfig } from './client.ts';
 export { AmapError, NetworkError, isAmapError, errorCodeOf, type AmapErrorCode } from './errors.ts';
 export {
   searchPlacesText, searchPlacesAround, getPlaceDetail, resolveCityCode, getWeather,

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
-import { exportBackup, type TripDocument } from '@morrow/web-core';
-import { createSession, checkSession, sessionFailureText, shouldPromptSessionForm, type SessionFailure } from '../providers/session';
+import { exportBackup, resolveActorId, type TripDocument } from '@morrow/web-core';
+import { createSession, endSession, checkSession, sessionFailureText, shouldPromptSessionForm, type SessionFailure } from '../providers/session';
 import {
+  deleteSyncTrip, forSyncActor, markTripSynced, pushViewerChanges, readSyncRevisions, readTripSyncMeta, tripSyncSignature, updateSyncMember,
   adoptRemoteTrip, overwriteCloudTrip, pullAndMergeSyncTrips, pullSyncTrip, pushConversationAfterTurn,
   pushSyncTripAfterApply, restoreConversationFromSync, saveLocalTripCopy, turnsToSyncMessages, type SyncConflictItem,
 } from '../providers/sync';
@@ -35,6 +36,7 @@ export function useLanSync(opts: LanSyncOptions) {
   const [csrfToken, setCsrfToken] = useState('');
   const [sessionReady, setSessionReady] = useState(false);
   const [sessionActorId, setSessionActorId] = useState('');
+  const [defaultActor, setDefaultActor] = useState(false);
   const [sessionRequiresCode, setSessionRequiresCode] = useState(true);
   const [sessionDialogOpen, setSessionDialogOpen] = useState(false);
   const [sessionBusy, setSessionBusy] = useState(false);
@@ -48,9 +50,43 @@ export function useLanSync(opts: LanSyncOptions) {
   const [conflictNotice, setConflictNotice] = useState('');
 
   const syncPushQueues = useRef(new Map<string, Promise<void>>());
-  const pendingSyncDocs = useRef(new Map<string, TripDocument>());
+  const sessionScope = useRef(new AbortController());
+  const rotating = useRef(false);
   const syncEpochs = useRef(new Map<string, number>());
   const lastPushedTurnsKey = useRef('');
+
+  const resetSession = useCallback(() => {
+    sessionScope.current.abort(); sessionScope.current = new AbortController();
+    sessionReadyRef.current = false; csrfTokenRef.current = ''; sessionActorIdRef.current = '';
+    syncPushQueues.current.clear(); syncEpochs.current.clear(); lastPushedTurnsKey.current = '';
+    setCsrfToken(''); setSessionActorId(''); setSessionReady(false); setDefaultActor(false);
+    setSessionFailureState(null); setSessionError(''); setSessionDialogOpen(false);
+    setSyncConflicts([]); setDismissedConflictIds([]); setConflictNotice(''); setSyncStatus('');
+  }, [csrfTokenRef, sessionReadyRef, sessionActorIdRef]);
+
+  useEffect(() => {
+    if (staticDemo) return;
+    const refresh = async () => {
+      if (rotating.current || !sessionReadyRef.current) return;
+      rotating.current = true;
+      const scope = sessionScope.current;
+      try {
+        const probe = await checkSession();
+        if (scope.signal.aborted) return;
+        if (probe?.authenticated && probe.actorId === sessionActorIdRef.current && probe.csrfToken !== csrfTokenRef.current) {
+          csrfTokenRef.current = probe.csrfToken; setCsrfToken(probe.csrfToken);
+          setSyncStatus('会话已刷新，请重试刚才的操作。');
+          setFeedback('会话已刷新，请重试刚才的操作。');
+          return;
+        }
+        resetSession(); setMenuOpen(false); setSettingsOpen(false);
+        if (probe && !probe.authenticated) setSessionRequiresCode(probe.requiresCode);
+        setSessionError('会话已过期或身份已切换，请重新登录。'); setSessionDialogOpen(true);
+      } finally { rotating.current = false; }
+    };
+    window.addEventListener?.('morrow:session-invalid', refresh);
+    return () => window.removeEventListener?.('morrow:session-invalid', refresh);
+  }, [resetSession, setMenuOpen, setSettingsOpen]);
 
   useEffect(() => {
     let active = true;
@@ -64,11 +100,16 @@ export function useLanSync(opts: LanSyncOptions) {
           const probe = await checkSession();
           if (!active) return;
           if (probe?.authenticated) {
+            setDefaultActor(probe.defaultActor === true);
             setCsrfToken(probe.csrfToken); setSessionActorId(probe.actorId);
             setSessionReady(true); setSessionError(''); setSessionFailureState(null);
             setSessionRequiresCode(!probe.localRequest);
             return;
           }
+          // Explicit logout must survive a reload, including on passwordless loopback.
+          try { if (localStorage.getItem('morrow.session.signed-out')) {
+            setSessionRequiresCode(probe?.requiresCode ?? true); return;
+          } } catch { /* localStorage optional */ }
           if (probe && probe.requiresCode) {
             // LAN guest without cookie: show password prompt in guide mode (empty error), never POST an empty code.
             setCsrfToken(''); setSessionActorId(''); setSessionReady(false);
@@ -82,6 +123,7 @@ export function useLanSync(opts: LanSyncOptions) {
             const result = await createSession('');
             if (!active) return;
             if (result.ok) {
+              setDefaultActor(result.session.defaultActor ?? true);
               setCsrfToken(result.session.csrfToken); setSessionActorId(result.session.actorId);
               setSessionReady(true); setSessionError(''); setSessionFailureState(null);
             } else {
@@ -102,38 +144,50 @@ export function useLanSync(opts: LanSyncOptions) {
 
   const bumpSyncEpoch = (tripId: string) => syncEpochs.current.set(tripId, (syncEpochs.current.get(tripId) ?? 0) + 1);
 
-  const scheduleSyncPush = useCallback((document: TripDocument) => {
-    if (staticDemo || !sessionReadyRef.current || !csrfTokenRef.current) return;
-    pendingSyncDocs.current.set(document.id, document);
-    const tripId = document.id;
-    const token = csrfTokenRef.current;
+  // Manual and automatic pushes share a FIFO. Do not collapse successive viewer edits:
+  // their domain commands depend on monotonically increasing entity versions.
+  const scheduleSyncPush = useCallback((target: TripDocument, manual = false) => {
+    if (staticDemo || !sessionReadyRef.current) return Promise.resolve();
+    const tripId = target.id;
     const epoch = syncEpochs.current.get(tripId) ?? 0;
+    const { signal } = sessionScope.current;
+    const valid = () => !signal.aborted && sessionReadyRef.current && (syncEpochs.current.get(tripId) ?? 0) === epoch;
     const previous = syncPushQueues.current.get(tripId) ?? Promise.resolve();
     const next = previous.then(async () => {
-      if (!sessionReadyRef.current || (syncEpochs.current.get(tripId) ?? 0) !== epoch) return;
-      const target = pendingSyncDocs.current.get(tripId) ?? document;
+      const token = csrfTokenRef.current;
+      if (!valid() || !token) return;
+      const actor = defaultActor ? resolveActorId(target.core, sessionActorIdRef.current) : sessionActorIdRef.current;
+      const member = target.core.trip.members.find(m => m.active && m.actorId === actor);
+      if (!member && actor) { setSyncStatus('当前身份不是行程成员，本地修改未上传。'); return; }
+      const viewer = member?.role === 'viewer';
       try {
-        const outcome = await pushSyncTripAfterApply(target, token);
+        const outcome = viewer ? await pushViewerChanges(target, actor, token, signal) : await pushSyncTripAfterApply(forSyncActor(target, actor || target.core.trip.creatorId), token, signal);
+        if (!valid()) return;
         if (outcome.status === 'synced') {
-          if (pendingSyncDocs.current.get(tripId) === target) pendingSyncDocs.current.delete(tripId);
-          setSyncStatus(`已同步到云端（版本 r${outcome.revision}）`);
-        } else {
-          const remote = await pullSyncTrip(tripId, token).then(result => result.document).catch(() => null);
-          setSyncConflicts(items => {
-            const entry: SyncConflictItem = {
-              tripId, kind: 'push', local: target, remote, remoteRevision: outcome.currentRevision,
-              message: '云端行程已被其他设备更新，与你的本地修改存在分歧。本地修改已保留，未被覆盖。',
-            };
-            return items.some(item => item.tripId === tripId) ? items.map(item => item.tripId === tripId ? entry : item) : [...items, entry];
-          });
-          setSyncStatus('云端行程有其他设备更新，存在分歧待处理');
+          setSyncConflicts(items => items.filter(item => item.tripId !== tripId));
+          setDismissedConflictIds(items => items.filter(id => id !== tripId));
+          setSyncStatus(`${manual ? '已推送当前行程到云端' : '已同步到云端'}（版本 r${outcome.revision}）`);
+          return;
         }
-      } catch {
-        setSyncStatus('本地更改已保存；云端同步暂未成功');
+        const deleted = outcome.currentRevision === null;
+        const remote = deleted ? null : await pullSyncTrip(tripId, csrfTokenRef.current, signal).then(r => r.document).catch(() => null);
+        if (!valid()) return;
+        const entry: SyncConflictItem = {
+          tripId, kind: 'push', local: target, remote, remoteRevision: outcome.currentRevision,
+          message: deleted ? '云端行程已删除。本地更改仍在此设备，可以另存副本。' : '云端行程与本地版本存在分歧，双方均未覆盖。',
+        };
+        setSyncConflicts(items => [...items.filter(item => item.tripId !== tripId), entry]);
+        setDismissedConflictIds(items => items.filter(id => id !== tripId));
+        setSyncStatus('存在行程分歧，请选择非破坏性处理方式');
+      } catch (e) {
+        if (valid()) setSyncStatus((e as { code?: string }).code === 'NOT_AUTHORIZED'
+          ? '当前成员无权推送该行程，请检查身份和权限。' : '本地更改已保存；云端同步暂未成功');
       }
-    }).catch(() => undefined);
+    });
     syncPushQueues.current.set(tripId, next);
-  }, []);
+    void next.finally(() => { if (syncPushQueues.current.get(tripId) === next) syncPushQueues.current.delete(tripId); });
+    return next;
+  }, [csrfTokenRef, sessionReadyRef, sessionActorIdRef, defaultActor]);
 
   useEffect(() => {
     if (staticDemo || !doc?.id || !sessionReady || !csrfToken) return;
@@ -169,7 +223,7 @@ export function useLanSync(opts: LanSyncOptions) {
     const timer = window.setTimeout(() => {
       if (turnsDocId.current !== tripId || currentTrip.current?.id !== tripId) return;
       lastPushedTurnsKey.current = key;
-      void pushConversationAfterTurn(tripId, snapshot, csrfToken);
+      if (sessionReadyRef.current) void pushConversationAfterTurn(tripId, snapshot, csrfTokenRef.current, sessionScope.current.signal);
     }, 1200);
     return () => window.clearTimeout(timer);
   }, [turns, busy, doc?.id, sessionReady, csrfToken]);
@@ -186,6 +240,9 @@ export function useLanSync(opts: LanSyncOptions) {
     const result = await createSession(code, actorId);
     setSessionBusy(false);
     if (result.ok) {
+      resetSession();
+      try { localStorage.removeItem('morrow.session.signed-out'); } catch { /* optional */ }
+      setDefaultActor(result.session.defaultActor ?? !actorId.trim());
       setCsrfToken(result.session.csrfToken); setSessionActorId(result.session.actorId);
       setSessionReady(true); setSessionFailureState(null); setSessionDialogOpen(false);
       setSyncStatus('局域网会话已连接');
@@ -193,7 +250,7 @@ export function useLanSync(opts: LanSyncOptions) {
       return;
     }
     setSessionFailureState(result.failure);
-    setSessionReady(false); setCsrfToken('');
+    if (!sessionReady) { setSessionActorId(''); setCsrfToken(''); }
     setSessionError(sessionFailureText(result.failure));
   };
 
@@ -201,8 +258,10 @@ export function useLanSync(opts: LanSyncOptions) {
     if (staticDemo || !store || !sessionReady || !csrfToken || syncBusy) return;
     setMenuOpen(false); setSyncBusy(true); setSyncStatus('正在从云端拉取并合并行程…');
     try {
-      const summary = await pullAndMergeSyncTrips(store, csrfToken);
+      const { signal } = sessionScope.current;
+      const summary = await pullAndMergeSyncTrips(store, csrfTokenRef.current, signal);
       const all = await store.list();
+      if (signal.aborted) return;
       setTrips(all);
       const current = currentTrip.current;
       if (current) {
@@ -225,23 +284,68 @@ export function useLanSync(opts: LanSyncOptions) {
   const pushCurrentToCloud = async () => {
     if (staticDemo || !doc || !sessionReady || !csrfToken || syncBusy) return;
     setMenuOpen(false); setSyncBusy(true); setSyncStatus('正在推送当前行程…');
+    try { await scheduleSyncPush(currentTrip.current?.id === doc.id ? currentTrip.current : doc, true); }
+    finally { setSyncBusy(false); }
+  };
+
+  const logout = async () => {
+    if (sessionBusy || syncBusy || !sessionReady) return;
+    setSessionBusy(true);
     try {
-      const outcome = await pushSyncTripAfterApply(currentTrip.current?.id === doc.id ? currentTrip.current : doc, csrfToken);
-      if (outcome.status === 'synced') {
-        pendingSyncDocs.current.delete(doc.id);
-        setSyncStatus(`已推送当前行程到云端（版本 r${outcome.revision}）`);
-      } else {
-        const remote = await pullSyncTrip(doc.id, csrfToken).then(result => result.document).catch(() => null);
-        const entry: SyncConflictItem = {
-          tripId: doc.id, kind: 'push', local: doc, remote, remoteRevision: outcome.currentRevision,
-          message: '云端行程与本地版本存在分歧，未覆盖远端或本地。请选择处理方式。',
-        };
-        setSyncConflicts(items => items.some(item => item.tripId === doc.id) ? items.map(item => item.tripId === doc.id ? entry : item) : [...items, entry]);
-        setDismissedConflictIds(items => items.filter(id => id !== doc.id));
-        setSyncStatus('存在行程分歧，请选择非破坏性处理方式');
+      await endSession(csrfTokenRef.current);
+      resetSession(); setMenuOpen(false);
+      try { localStorage.setItem('morrow.session.signed-out', '1'); } catch { /* optional */ }
+      setSyncStatus('已退出登录。本机离线行程仍保留。');
+    } catch (e) { setSyncStatus(errText(e)); }
+    finally { setSessionBusy(false); }
+  };
+
+  const actor = doc && sessionReady ? (defaultActor ? resolveActorId(doc.core, sessionActorId) : sessionActorId) : '';
+  const role = doc?.core.trip.members.find(m => m.active && m.actorId === actor)?.role;
+  const isOwner = role === 'owner';
+  const removeRemoteTrip = async (trip: TripDocument) => {
+    const id = trip.id;
+    const { signal } = sessionScope.current;
+    if (isOwner && !sessionReadyRef.current) throw new Error('会话已失效，请重新登录。');
+    await syncPushQueues.current.get(id);
+    signal.throwIfAborted();
+    bumpSyncEpoch(id);
+    const known = readSyncRevisions()[id];
+    if (isOwner && sessionReadyRef.current) {
+      if (known === undefined) {
+        // Missing metadata is not permission to blind-delete an existing cloud copy.
+        try { await pullSyncTrip(id, csrfTokenRef.current, signal); }
+        catch (e) { if ((e as { code?: string }).code !== 'TRIP_NOT_FOUND') throw e; removeConflict(id); return; }
+        throw new Error('请先拉取并核对云端版本，再确认删除。');
       }
-    } catch {
-      setSyncStatus('推送未完成（本地行程未受影响）');
+      await deleteSyncTrip(id, known, csrfTokenRef.current);
+    }
+    removeConflict(id);
+  };
+
+  const changeMember = async (actorId: string, nextRole: 'viewer' | 'editor' | null) => {
+    if (!doc || !isOwner || !store || !sessionReady || syncBusy) throw new Error('请先以行程所有者身份登录。');
+    const { signal } = sessionScope.current;
+    setSyncBusy(true);
+    try {
+      await syncPushQueues.current.get(doc.id);
+      signal.throwIfAborted();
+      if (currentTrip.current?.id !== doc.id || currentTrip.current.revision !== doc.revision) throw new Error('行程已更新，请重新确认成员。');
+      const known = readSyncRevisions()[doc.id];
+      if (known === undefined || readTripSyncMeta(doc.id).lastSyncedHash !== tripSyncSignature(doc)) {
+        throw new Error('请先推送当前行程，确认同步成功后再管理成员。');
+      }
+      const result = await updateSyncMember(doc.id, actorId, nextRole, known, csrfTokenRef.current);
+      signal.throwIfAborted();
+      // Only accept the membership delta; do not replace private fields with another projection.
+      const next = { ...doc, core: { ...doc.core, trip: result.document.core.trip, localRevision: result.document.core.localRevision } };
+      const saved = await store.save(next, { expectedRevision: doc.revision, opId: opId() });
+      markTripSynced(doc.id, saved, result.revision);
+      setTrips(items => items.map(t => t.id === saved.id ? saved : t));
+      if (currentTrip.current?.id === saved.id) {
+        currentTrip.current = saved; setDoc(saved); setLastOp(null); setProposal(null);
+      }
+      setSyncStatus('成员权限已更新');
     } finally { setSyncBusy(false); }
   };
 
@@ -255,14 +359,14 @@ export function useLanSync(opts: LanSyncOptions) {
     return fromStore ?? item.local ?? null;
   };
   const handleConflictAdoptRemote = async () => {
-    if (!activeConflict || !store || !csrfToken || conflictBusy) return;
+    if (!activeConflict || activeConflict.remoteRevision === null || !store || !csrfToken || conflictBusy) return;
     const item = activeConflict;
     setConflictBusy(true); setConflictNotice('');
     try {
-      bumpSyncEpoch(item.tripId); pendingSyncDocs.current.delete(item.tripId);
-      const saved = await adoptRemoteTrip(store, item.tripId, csrfToken);
+      bumpSyncEpoch(item.tripId);
+      const saved = await adoptRemoteTrip(store, item.tripId, csrfTokenRef.current, sessionScope.current.signal);
       setTrips(await store.list());
-      if (currentTrip.current?.id === item.tripId) { setDoc(saved); setLastOp(null); setProposal(null); }
+      if (currentTrip.current?.id === item.tripId) { currentTrip.current = saved; setDoc(saved); setLastOp(null); setProposal(null); }
       removeConflict(item.tripId);
       setFeedback('已采用云端版本更新本地行程'); setSyncStatus('已采用云端版本');
     } catch (e) {
@@ -289,15 +393,19 @@ export function useLanSync(opts: LanSyncOptions) {
     } finally { setConflictBusy(false); }
   };
   const handleConflictOverwriteCloud = async () => {
-    if (!activeConflict || !csrfToken || conflictBusy) return;
+    if (!activeConflict || activeConflict.remoteRevision === null || !csrfToken || conflictBusy) return;
     const item = activeConflict;
     setConflictBusy(true); setConflictNotice('');
     try {
       const local = await latestLocalForConflict(item);
       if (!local) throw new Error('本地找不到该行程数据。');
-      const outcome = await overwriteCloudTrip(local, csrfToken);
+      const caller = defaultActor ? resolveActorId(local.core, sessionActorId) : sessionActorId;
+      if (!local.core.trip.members.some(m => m.active && m.actorId === caller && m.role !== 'viewer')) {
+        throw new Error('当前成员没有覆盖云端的权限。');
+      }
+      const outcome = await overwriteCloudTrip(forSyncActor(local, caller), csrfTokenRef.current, sessionScope.current.signal);
       if (outcome.status === 'synced') {
-        bumpSyncEpoch(item.tripId); pendingSyncDocs.current.delete(item.tripId);
+        bumpSyncEpoch(item.tripId);
         removeConflict(item.tripId);
         setFeedback('已用本地版本覆盖云端行程'); setSyncStatus(`已覆盖云端（版本 r${outcome.revision}）`);
       } else {
@@ -318,7 +426,7 @@ export function useLanSync(opts: LanSyncOptions) {
 
   const serverAvailable = !staticDemo && health !== null && health.serverAvailable !== false;
   const syncStatusSummary: SyncStatusSummary = {
-    serverAvailable, sessionReady, sessionActorId, syncBusy, statusText: syncStatus, pendingConflicts: syncConflicts.length,
+    serverAvailable, sessionReady, sessionActorId, syncBusy: syncBusy || sessionBusy, statusText: syncStatus, pendingConflicts: syncConflicts.length,
   };
 
   return {
@@ -326,7 +434,7 @@ export function useLanSync(opts: LanSyncOptions) {
     sessionDialogOpen, sessionBusy, sessionError, sessionFailureState,
     syncBusy, syncStatus, syncConflicts, dismissedConflictIds, conflictBusy, conflictNotice,
     serverAvailable, syncStatusSummary, activeConflict, scheduleSyncPush,
-    openSessionDialog, submitSessionLogin, pullCloudTrips, pushCurrentToCloud,
+    defaultActor, isOwner, changeMember, removeRemoteTrip, logout, openSessionDialog, submitSessionLogin, pullCloudTrips, pushCurrentToCloud,
     handleConflictAdoptRemote, handleConflictSaveCopy, handleConflictOverwriteCloud, handleConflictExportLocal,
     setSessionDialogOpen, setDismissedConflictIds, setConflictNotice,
   };

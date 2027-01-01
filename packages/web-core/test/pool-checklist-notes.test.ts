@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { evaluateCommand, type ManualCommand } from '@morrow/domain';
+import { evaluateCommand, evaluateUndo, migrateSnapshotV1ToV2, projectActorTrip, projectPeerTrip, SnapshotMigrationError, type ManualCommand } from '@morrow/domain';
 import {
   applyChanges, applyProposal, createId, createSampleTrip, createTripDocument, currencyDefinition,
   exportBackup, exportMarkdown, importBackup, isLocked, protectedAnchorFindings, publicTripDocument,
@@ -19,6 +19,41 @@ function ok(doc: TripDocument, changes: PlanChange[]): TripDocument {
   TripDocumentSchema.parse(result.document);
   return result.document;
 }
+
+describe('domain compatibility and preference visibility', () => {
+  it('upgrades only v1 snapshots and initializes both preference scopes', () => {
+    const { trip, localRevision, days, places, visits, privateNotes, privateRevisions, tombstones } = createSampleTrip('杭州', 1).core;
+    const legacy = { schemaVersion: 1, trip, localRevision, days, places, visits, privateNotes, privateRevisions, tombstones };
+    const migrated = migrateSnapshotV1ToV2(legacy);
+    expect(migrated).toMatchObject({ schemaVersion: 2, tripPreferences: [], actorPreferences: [] });
+    expect(migrated.trip).not.toBe(trip);
+    expect(() => migrateSnapshotV1ToV2(migrated)).toThrow(SnapshotMigrationError);
+  });
+
+  it('shares trip preferences but never projects personal preferences to peers or another actor', () => {
+    const core = createSampleTrip('杭州', 1).core;
+    const owner = { actorId: core.trip.ownerId, operationLedger: [], currencyDefinitions: [currencyDefinition(core.trip.currency)] };
+    const viewer = { ...owner, actorId: 'viewer' };
+    core.trip.members.push({ actorId: viewer.actorId, role: 'viewer', active: true });
+    const common = { tripId: core.trip.id, expectedMembershipVersion: core.trip.membershipVersion,
+      preferenceId: 'pace', dimension: 'pace' as const, expectedEntityVersion: 0 };
+    const shared = evaluateCommand(core, { ...common, kind: 'upsertTripPreference', opId: 'shared',
+      values: ['relaxed'], expectedPlanningVersion: core.trip.planningVersion }, owner);
+    if (shared.status !== 'TRANSITION') throw new Error('shared preference rejected');
+    const personal = evaluateCommand(shared.next, { ...common, kind: 'upsertActorPreference', opId: 'private', values: ['intensive'] }, viewer);
+    if (personal.status !== 'TRANSITION') throw new Error('private preference rejected');
+    expect(personal.next.trip.planningVersion).toBe(shared.next.trip.planningVersion);
+    expect(personal.pendingOperation.receipt.privateRevision).toBe(1);
+    expect(projectActorTrip(personal.next, viewer).ownActorPreferences).toEqual(personal.next.actorPreferences);
+    expect(projectActorTrip(personal.next, owner).ownActorPreferences).toEqual([]);
+    const peer = projectPeerTrip(personal.next, viewer);
+    expect(peer.tripPreferences[0]?.values).toEqual(['relaxed']);
+    expect(Object.keys(peer).sort()).toEqual(['days', 'places', 'sharedChecklistItems', 'trip', 'tripPreferences', 'unscheduledPlaces', 'visits']);
+    peer.tripPreferences[0]!.values.length = 0;
+    expect(personal.next.tripPreferences[0]?.values).toEqual(['relaxed']);
+    expect(() => projectPeerTrip(personal.next, { ...viewer, actorId: 'outsider' })).toThrow('NOT_AUTHORIZED');
+  });
+});
 
 describe('P2 domain upsert/delete unscheduled place commands via evaluateCommand', () => {
   it('supports upsertUnscheduledPlace and deleteUnscheduledPlace with CAS, versions and evaluateUndo', () => {
@@ -51,6 +86,17 @@ describe('P2 domain upsert/delete unscheduled place commands via evaluateCommand
     if (r3.status !== 'TRANSITION') throw new Error('delete pool failed');
     expect(r3.next.unscheduledPlaces).toHaveLength(0);
     expect(r3.next.tombstones.some(t => t.kind === 'unscheduled-place' && t.id === 'un-1' && t.version === 2)).toBe(true);
+
+    const afterDelete = { ...ctx, operationLedger: [...ledger, r3.pendingOperation] };
+    const undo = evaluateUndo(r3.next, 'd1', 'undo-d1', afterDelete);
+    if (undo.status !== 'TRANSITION') throw new Error('undo pool deletion failed');
+    expect(undo.next.unscheduledPlaces).toEqual([{ ...r2.next.unscheduledPlaces[0], version: 3 }]);
+    expect(undo.next.tombstones.some(t => t.id === 'un-1')).toBe(false);
+    expect(undo.pendingOperation.receipt.undoOf).toBe('d1');
+    expect(evaluateUndo(undo.next, 'd1', 'undo-d1', {
+      ...ctx, operationLedger: [...afterDelete.operationLedger, undo.pendingOperation],
+    })).toMatchObject({ status: 'REPLAY', receipt: undo.pendingOperation.receipt });
+    expect(evaluateUndo(r3.next, 'u1', 'undo-u1', afterDelete)).toEqual({ status: 'REJECTED', code: 'CONFLICT' });
 
     // Re-creating a tombstoned pool id with tombstone version advances monotonically.
     const r4 = evaluateCommand(r3.next, { kind: 'upsertUnscheduledPlace', tripId: core.trip.id, opId: 'u2',
@@ -398,6 +444,37 @@ describe('non-creator actorId support and local clone (High 3, Low 3)', () => {
     expect(aliceNote?.body).toBe('Alice 基线笔记');
     expect(aliceNote?.creatorId).toBe(creator);
     expect(restored.core.privateChecklistItems.find(i => i.id === 'alice-c-keep')?.label).toBe('Alice 基线物品');
+  });
+
+  it('undo as a viewer restores only their own notes/checklist, not the older public plan or someone else’s rows', () => {
+    const base = tripWithEditorBob();
+    base.core.trip.members.push({ actorId: 'reader', role: 'viewer', active: true });
+    const original = applyChanges(base, [
+      { kind: 'upsertPrivateNote', noteId: 'shared-id', body: '之前的备注' },
+      { kind: 'upsertChecklistItem', scope: 'private', itemId: 'keep', category: '证件', label: '护照' },
+    ], now, base.revision, 'reader');
+    if (!original.ok) throw new Error(original.code);
+    const current = ok(original.document, [
+      { kind: 'upsertPrivateNote', noteId: 'shared-id', body: '创建者的备注' },
+      { kind: 'updateVisit', visitId: base.core.visits[0]!.id, title: '创建者调整后的站点' },
+      { kind: 'setConstraints', request: { people: 5 } },
+    ]);
+    const edited = applyChanges(current, [
+      { kind: 'upsertPrivateNote', noteId: 'shared-id', body: '更新的备注' },
+      { kind: 'deleteChecklistItem', scope: 'private', itemId: 'keep' },
+      { kind: 'upsertChecklistItem', scope: 'private', itemId: 'remove', category: '衣物', label: '帽子' },
+    ], now, current.revision, 'reader');
+    if (!edited.ok) throw new Error(edited.code);
+    const restored = restoreDocument(edited.document, original.document, now, 'reader');
+    expect(restored.core.trip).toEqual(current.core.trip);
+    expect(restored.core.visits).toEqual(current.core.visits);
+    expect(restored.core.days).toEqual(current.core.days);
+    expect(restored.request.people).toBe(5);
+    expect(restored.core.privateNotes.find(n => n.creatorId === 'reader')).toMatchObject({ body: '之前的备注', version: 3 });
+    expect(restored.core.privateNotes.find(n => n.creatorId === base.core.trip.creatorId)).toEqual(current.core.privateNotes.find(n => n.creatorId === base.core.trip.creatorId));
+    expect(restored.core.privateChecklistItems.map(i => [i.id, i.label])).toEqual([['keep', '护照']]);
+    expect(restored.core.privateRevisions.find(r => r.actorId === 'reader')!.revision).toBeGreaterThan(edited.document.core.privateRevisions.find(r => r.actorId === 'reader')!.revision);
+    expect(restored.revision).toBe(edited.document.revision + 1);
   });
 
   it('schedulePlace marks mustVisit consistently with addVisit and cloneTripDocument regenerates IDs while preserving private fields', () => {

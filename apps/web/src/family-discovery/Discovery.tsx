@@ -105,8 +105,9 @@ function CandidateForm({ d, onSave, mapConfig }: { d: Draft; onSave: (c: Snapsho
   </details>;
 }
 
-function FitCard({ item, draft, selected, onSelect, onMeasure, measureDisabled }: { item: Rated; draft: Draft; selected: boolean; onSelect: () => void; onMeasure?: (item: Rated) => void; measureDisabled?: boolean }) {
+export function FitCard({ item, draft, selected, onSelect, onMeasure, measureDisabled }: { item: Rated; draft: Draft; selected: boolean; onSelect: () => void; onMeasure?: (item: Rated) => void; measureDisabled?: boolean }) {
   const c = item.card;
+  const walking = c.walk === null ? '单日步行距离待核' : `这条线路单日最多走 ${c.walk} 米`;
   return <article className={'fd-card' + (selected ? ' fd-selected' : '')} aria-label={c.city + '方案'}>
     <div className="fd-card-head"><h3>{c.city}</h3><span>{c.kind === 'sample' ? '教学样例' : '自行录入'}</span></div>
     <p>{c.activity}</p>
@@ -114,7 +115,7 @@ function FitCard({ item, draft, selected, onSelect, onMeasure, measureDisabled }
       ['门到门', c.travel === null ? '待核' : c.travel + ' 分钟'], ['全团费用', c.cost === null ? '待核' : '¥' + c.cost],
       ['单日步行', c.walk === null ? '待核' : c.walk + ' 米'],
     ].map(([label, val]) => <div key={label}><dt>{label}</dt><dd>{val}</dd></div>)}</dl>
-    {draft.members.filter(m => m.wish !== '都可以').map(m => <p className="fd-fit" key={m.id}>{m.name || '同行人'}想要{m.wish} · {m.wish === gentle ? '这条线路单日最多走 ' + c.walk + ' 米' : satisfies(c, m.wish) ? '这份安排包含' : '这份资料未体现'}</p>)}
+    {draft.members.filter(m => m.wish !== '都可以').map(m => <p className="fd-fit" key={m.id}>{m.name || '同行人'}想要{m.wish} · {m.wish === gentle ? walking : satisfies(c, m.wish) ? '这份安排包含' : '这份资料未体现'}</p>)}
     <details className="fd-evidence"><summary>查看依据</summary><p>{c.source} · {c.date} 起 {c.days} 天，{c.people} 人。{c.returnAt ? '最后一天预计 ' + c.returnAt + ' 到家。' : '缺少最后一天到家时刻。'}{c.capturedAt && '录入时间 ' + new Date(c.capturedAt).toLocaleString('zh-CN') + '。'}</p><SourceLinks city={c.city} /></details>
     <Button variant={selected ? 'default' : 'outline'} aria-pressed={selected} onClick={onSelect}>{selected && <Check />} {selected ? '已选' : '选择'}{c.city}</Button>
     {onMeasure && <Button type="button" size="sm" variant="ghost" disabled={measureDisabled} onClick={() => onMeasure(item)} aria-label={`用高德实测${c.city}单程门到门`}>用高德实测单程门到门</Button>}

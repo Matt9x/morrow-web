@@ -1,3 +1,4 @@
+import { mockPlannerSync } from './planner-fixture';
 import { expect, test } from '@playwright/test';
 
 test('presets fill Base URL and Model without API keys or network calls, gateway reasons render Chinese guidance, trace panel redacts', async ({ page }) => {
@@ -15,8 +16,8 @@ test('presets fill Base URL and Model without API keys or network calls, gateway
     model: 'fixture-model', reasons: ['LIVE_DISABLED', 'QUOTA_UNCONFIRMED', 'MODEL_KEY_MISSING'],
   } }));
   await page.route('**/api/client-config', route => route.fulfill({ json: { amapJsKey: null, amapServiceHost: '/_AMapService' } }));
+  await mockPlannerSync(page);
   await page.route('**/api/session', route => route.fulfill({ json: { csrfToken: 'trace-fixture-csrf', actorId: 'actor_local' } }));
-  await page.route('**/api/sync/trips**', route => route.fulfill({ json: { trips: [] } }));
   await page.route('**/api/agent-runs', route => route.fulfill({ json: {
     runs: [{ runId: 'runtrace001', ownerScope: 'owner-secret-scope-hash', tripId: null, startedAt: '2026-12-29T10:00:00.000Z', durationMs: 3420, outcome: 'proposal_ready' }],
   } }));

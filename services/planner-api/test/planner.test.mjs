@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createSampleTrip } from '@morrow/web-core';
-import { runAgnesPlanner } from '../src/planner.ts';
+import { DEFAULT_MODEL_ID } from '@morrow/planner-engine';
+import { runGatewayPlanner } from '../src/planner.ts';
 
-test('Agnes SDK loop executes fixture search and submits only the retrieved candidate', async () => {
+test('gateway SDK loop executes fixture search and submits only the retrieved candidate', async () => {
   const doc = createSampleTrip('杭州', 1);
   doc.request.totalBudgetMinor = 1_000_000; // Explicit current constraint differs from the legacy snapshot budget.
   doc.request.naturalLanguage = 'INJECT_NATURAL_LANGUAGE_SENTINEL';
@@ -23,13 +24,14 @@ test('Agnes SDK loop executes fixture search and submits only the retrieved cand
     if (n === 1) message = { role: 'assistant', content: null, tool_calls: [{ id: 'call-search', type: 'function', function: { name: 'search_places', arguments: JSON.stringify({ city: '杭州', query: '西湖' }) } }] };
     else if (n === 2) message = { role: 'assistant', content: null, tool_calls: [{ id: 'call-plan', type: 'function', function: { name: 'submit_plan', arguments: JSON.stringify({ summary: '安排西湖游览', changes: [{ kind: 'addVisit', dayId: doc.core.days[0].id, atIndex: 0, placeId: place.id, title: '西湖', timing: null, minimumStayMinutes: 60 }], routeSourceKeys: [] }) } }] };
     else message = { role: 'assistant', content: '预览方案已生成。' };
-    return Response.json({ id: `fixture-${n}`, object: 'chat.completion', created: 1, model: 'agnes-3.0-flash', choices: [{ index: 0, message, finish_reason: n < 3 ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: 9, completion_tokens: 4, total_tokens: 13 } });
+    return Response.json({ id: `fixture-${n}`, object: 'chat.completion', created: 1, model: 'fixture-model', choices: [{ index: 0, message, finish_reason: n < 3 ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: 9, completion_tokens: 4, total_tokens: 13 } });
   };
-  const result = await runAgnesPlanner({ document: doc, prompt: '安排一天', mode: 'generate', places: new Map(), routes: new Map(), signal: new AbortController().signal,
+  const result = await runGatewayPlanner({ document: doc, prompt: '安排一天', mode: 'generate', places: new Map(), routes: new Map(), signal: new AbortController().signal,
     searchPlaces: async () => [place], estimateRoutes: async () => [] }, { apiKey: 'fixture-token', baseURL: 'https://model.fixture/v1', fetch: fetchFixture });
   // Route-missing UNKNOWN (no anchors/legs in doc) triggers one canRepairRouteGap REPAIR_ONCE pass (turn 3 returns text);
   // the first DRAFT proposal is still returned and schema/route failures never consumed extra attempts.
   assert.equal(calls.length, 3);
+  assert.ok(calls.every(call => call.model === DEFAULT_MODEL_ID));
   const modelMessages = JSON.stringify(calls[0].messages);
   assert.doesNotMatch(modelMessages, /PRIVATE_ONLY_SENTINEL|PRIVATE_MEMBER_SENTINEL|privateNotes|privateRevisions|members/);
   const systemPrompt = calls[0].messages[0].content;
@@ -66,9 +68,9 @@ test('fake model cannot promote an unknown visit cost by supplying zero', async 
     const message = calls === 1
       ? { role: 'assistant', content: null, tool_calls: [{ id: 'bad-price', type: 'function', function: { name: 'submit_plan', arguments: JSON.stringify({ summary: 'zero price', changes: [{ kind: 'addVisit', dayId: doc.core.days[0].id, placeId: place.id, title: '西湖', timing: null, minimumStayMinutes: 60, costMinor: 0 }], routeSourceKeys: [] }) } }] }
       : { role: 'assistant', content: '成本未知，未提交变更。' };
-    return Response.json({ id: `negative-${calls}`, object: 'chat.completion', created: 1, model: 'agnes-3.0-flash', choices: [{ index: 0, message, finish_reason: calls === 1 ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } });
+    return Response.json({ id: `negative-${calls}`, object: 'chat.completion', created: 1, model: 'fixture-model', choices: [{ index: 0, message, finish_reason: calls === 1 ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } });
   };
-  const result = await runAgnesPlanner({ document: doc, prompt: '安排西湖并把门票记为零', mode: 'generate', places: new Map([[place.id, place]]), routes: new Map(), signal: new AbortController().signal,
+  const result = await runGatewayPlanner({ document: doc, prompt: '安排西湖并把门票记为零', mode: 'generate', places: new Map([[place.id, place]]), routes: new Map(), signal: new AbortController().signal,
     searchPlaces: async () => [place], estimateRoutes: async () => [] }, { apiKey: 'fixture-token', baseURL: 'https://model.fixture/v1', fetch: fetchFixture });
   assert.equal(JSON.stringify(submitSchema).includes('costMinor'), false);
   assert.deepEqual(result.proposal.changes, []);
@@ -82,9 +84,9 @@ test('tool loop uses widened generation (18) and adjustment (10) step budgets by
     const fetchFixture = async (_url, init) => {
       JSON.parse(init.body); calls++;
       const message = { role: 'assistant', content: null, tool_calls: [{ id: `search-${calls}`, type: 'function', function: { name: 'search_places', arguments: JSON.stringify({ city: '杭州', query: '公共展览' }) } }] };
-      return Response.json({ id: `loop-${calls}`, object: 'chat.completion', created: 1, model: 'agnes-3.0-flash', choices: [{ index: 0, message, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } });
+      return Response.json({ id: `loop-${calls}`, object: 'chat.completion', created: 1, model: 'fixture-model', choices: [{ index: 0, message, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } });
     };
-    const result = await runAgnesPlanner({ document: doc, prompt: '生成计划', mode, places: new Map(), routes: new Map(), signal: new AbortController().signal,
+    const result = await runGatewayPlanner({ document: doc, prompt: '生成计划', mode, places: new Map(), routes: new Map(), signal: new AbortController().signal,
       searchPlaces: async () => [], estimateRoutes: async () => [] }, { apiKey: 'fixture-token', baseURL: 'https://model.fixture/v1', fetch: fetchFixture });
     assert.equal(calls, expected);
     assert.equal(result.proposal.validation.status, 'DRAFT');
@@ -118,10 +120,10 @@ test('a timed route lookup exposes distinct references and a replacement preview
     calls.push(body);
     const message = action ? { role: 'assistant', content: null, tool_calls: [{ id: 'step-' + calls.length,
       type: 'function', function: { name: action[0], arguments: JSON.stringify(action[1]) } }] } : { role: 'assistant', content: '结束' };
-    return Response.json({ id: 'fixture-' + calls.length, object: 'chat.completion', created: 1, model: 'agnes-3.0-flash',
+    return Response.json({ id: 'fixture-' + calls.length, object: 'chat.completion', created: 1, model: 'fixture-model',
       choices: [{ index: 0, message, finish_reason: action ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } });
   };
-  const result = await runAgnesPlanner({ document: doc, prompt: '修改下午计划', mode: 'generate',
+  const result = await runGatewayPlanner({ document: doc, prompt: '修改下午计划', mode: 'generate',
     places: new Map(stops.map(p => [p.id, p])), routes: new Map(), signal: new AbortController().signal, searchPlaces: async () => [],
     estimateRoutes: async (from, to, mode, day, _signal, departureTime) => {
       lookupTimes.push(departureTime);

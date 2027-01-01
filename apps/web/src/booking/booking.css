@@ -23,5 +23,6 @@
 .booking-links a:hover { background: var(--forest-soft); }
 .booking-links a svg { width: 12px; height: 12px; }
 .booking-error { margin: 12px 0 0; color: var(--danger); font-size: 13px; }
-.booking-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+.booking-dialog .booking-actions { flex-wrap: wrap; margin-top: 20px; }
+.booking-actions .booking-clear { margin-inline-end: auto; }
 @media (max-width: 520px) { .booking-head { padding: 20px 18px 16px; } .booking-form { padding: 16px 18px 20px; } .booking-grid { grid-template-columns: 1fr; } .booking-wide { grid-column: auto; } }

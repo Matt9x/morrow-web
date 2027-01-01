@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createTripDocument, type PlaceCandidate, type TripDocument } from '@morrow/web-core';
-import { runAgnesPlanner } from '../src/planner.ts';
+import { runGatewayPlanner } from '../src/planner.ts';
 import type { ConversationMessage, PlannerInput } from '@morrow/planner-engine';
 import { buildRepairDocument, cityTableBrief, createFrozenSandbox, repairFamilyBrief, replacementFactsBrief } from './sandbox.ts';
 import { scoreRun, type CaseScore, type RunSnapshot } from './scorer.ts';
@@ -163,7 +163,7 @@ export async function runAgentEvalSuite(options: EvalSuiteOptions = {}) {
       };
       const opts = { apiKey: options.model?.apiKey ?? 'scripted-offline-key', baseURL: options.model?.baseURL ?? 'https://offline-script.invalid/v1',
         modelId: options.model?.modelId ?? 'scripted-self-check', maxRetries: options.maxRetries ?? 2, fetch: guardedFetch };
-      const result = await runAgnesPlanner(input, opts, stream ? { onText: () => undefined, onTool: () => undefined } : undefined);
+      const result = await runGatewayPlanner(input, opts, stream ? { onText: () => undefined, onTool: () => undefined } : undefined);
       const firstSubmit = result.trace.find(t => t.tool === 'submit_plan' && t.result && typeof t.result === 'object')?.result as any;
       const repairTriggered = result.trace.some(t => t.tool === 'submit_plan' && (t.result as any)?.action === 'REPAIR_ONCE');
       if (!promptTokens && result.usage) {

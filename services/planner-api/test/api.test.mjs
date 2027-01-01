@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp, loadConfig } from '../src/app.ts';
 import { createSampleTrip } from '@morrow/web-core';
-import { StreamValidator } from '@morrow/protocol';
+import { DEFAULT_MODEL_ID } from '@morrow/planner-engine';
+import { cardKindFromTypeId, cardTypeId, StreamValidator, validateStream } from '@morrow/protocol';
 
 function sseEvents(body) {
   return body.trim().split(/\r?\n\r?\n/).flatMap(entry => {
@@ -17,7 +18,7 @@ test('health is fail-closed unless live mode, quota, and both keys are present',
   assert.equal(response.statusCode, 200);
   assert.deepEqual(response.json(), {
     ready: false, serverAvailable: true, modelConfigured: false, mapConfigured: false,
-    liveEnabled: false, quotaConfirmed: false, model: 'agnes-3.0-flash',
+    liveEnabled: false, quotaConfirmed: false, model: DEFAULT_MODEL_ID,
     reasons: ['LIVE_DISABLED', 'QUOTA_UNCONFIRMED', 'MODEL_KEY_MISSING', 'AMAP_KEY_MISSING']
   });
   await app.close();
@@ -72,9 +73,10 @@ test('LAN session exchange requires the configured instance code', async () => {
   await app.close();
 });
 
-test('configuration uses the official Agnes endpoint, names, and port defaults', () => {
+test('configuration keeps an unconfigured endpoint offline and accepts the legacy environment pair', () => {
   const cfg = loadConfig({}, {});
-  assert.equal(cfg.modelBaseUrl, 'https://apihub.agnes-ai.com/v1');
+  assert.equal(cfg.modelBaseUrl, undefined);
+  assert.equal(cfg.modelId, DEFAULT_MODEL_ID);
   assert.equal(cfg.port, 4174);
   assert.equal(cfg.host, '127.0.0.1');
   assert.equal(cfg.liveEnabled, false);
@@ -91,6 +93,21 @@ test('configuration uses the official Agnes endpoint, names, and port defaults',
   const docker = loadConfig({}, { HOST: '0.0.0.0' });
   assert.equal(docker.host, '0.0.0.0');
   assert.equal(docker.allowLan, false);
+});
+
+test('model endpoint and credential are selected as a pair; explicit IDs override the shared default', () => {
+  const legacy = { AGNES_API_KEY: 'old-key', AGNES_BASE_URL: 'https://legacy.invalid/v1' };
+  const mixed = loadConfig({}, { ...legacy, MORROW_MODEL_API_KEY: 'new-key' });
+  assert.equal(mixed.modelBaseUrl, undefined);
+  assert.equal(mixed.modelApiKey, 'new-key');
+  assert.equal(loadConfig({ modelBaseUrl: 'https://override.invalid/v1' }, legacy).modelApiKey, undefined);
+  assert.equal(loadConfig({ modelApiKey: 'only-key' }, legacy).modelBaseUrl, undefined);
+  const configured = loadConfig({}, { ...legacy, MORROW_MODEL_BASE_URL: 'https://current.invalid/v1', MORROW_MODEL_API_KEY: 'new-key', MORROW_MODEL_ID: 'current' });
+  assert.equal(configured.modelBaseUrl, 'https://current.invalid/v1');
+  assert.equal(configured.modelApiKey, 'new-key');
+  assert.equal(configured.modelId, 'current');
+  assert.equal(loadConfig({ modelId: 'override' }, { MORROW_MODEL_ID: 'current' }).modelId, 'override');
+  assert.equal(loadConfig({}, { MORROW_MODEL_ID: '  ' }).modelId, DEFAULT_MODEL_ID);
 });
 
 test('session-bound mutations require same origin, JSON, and CSRF token', async () => {
@@ -140,6 +157,51 @@ test('place search returns only provider fixtures and route estimates accept onl
   await app.close();
 });
 
+test('stream replay preserves fixed card IDs and rejects kinds without an encoding', () => {
+  const cards = [
+    [101, { kind: 'text', body: '建议' }],
+    [201, { kind: 'plan', proposalId: 'p', days: [] }],
+    [202, { kind: 'place', placeId: 'poi', name: '西湖', latitude: null, longitude: null, crs: null }],
+    [401, { kind: 'question', prompt: '选一天', options: ['周日'] }],
+    [402, { kind: 'choices', prompt: '怎么走', options: ['步行', '公交'], multi: false }],
+    [501, { kind: 'loading', message: '核对中' }],
+  ];
+  const events = cards.map(([id, card], index) => {
+    assert.equal(cardTypeId(card), id);
+    assert.equal(cardKindFromTypeId(id), card.kind);
+    return { type: 'card', index, card };
+  });
+  events.push({ type: 'done', reason: 'completed' });
+  assert.deepEqual(validateStream(events), events);
+  assert.equal(cardKindFromTypeId(999), undefined);
+  assert.throws(() => validateStream([{ type: 'card', index: 0, card: { kind: 'other' } }]), { violation: 'UNKNOWN_CARD_KIND' });
+});
+
+test('sources cites each used AMap POI once without exposing other cached places or extra fields', async t => {
+  const doc = createSampleTrip('杭州', 1);
+  const validation = { status: 'DRAFT', findings: [] };
+  const anchor = { id: 'park', name: '公园', coordinate: null, adcode: null, address: 'NOT_A_SOURCE_FIELD', provenance: 'AMAP',
+    retrievedAt: '2026-12-25T10:00:00Z', expiresAt: '2026-12-26T10:00:00Z', applicableDate: null, estimated: false };
+  const proposal = { id: 'proposal-poi', baseRevision: doc.revision, summary: '设置起点', validation, sources: [],
+    changes: [{ kind: 'setAnchor', dayId: doc.core.days[0].id, anchor, endAnchor: anchor },
+      { kind: 'addUnscheduledPlace', place: { ...anchor, id: 'guess', estimated: true } }] };
+  const app = await createApp({ logger: false, liveEnabled: true, quotaConfirmed: true, amapWebKey: 'map', modelApiKey: 'model', modelBaseUrl: 'https://model.invalid/v1' }, {
+    runPlanner: async input => {
+      input.places.set('unused', { ...anchor, id: 'unused' });
+      return { proposal, validation };
+    },
+  });
+  t.after(() => app.close());
+  const headers = { host: 'localhost:3000', origin: 'http://localhost:3000', 'content-type': 'application/json' };
+  const login = await app.inject({ method: 'POST', url: '/api/session', headers, payload: {} });
+  const secured = { ...headers, cookie: login.headers['set-cookie'].split(';')[0], 'x-csrf-token': login.json().csrfToken };
+  const response = await app.inject({ method: 'POST', url: '/api/plan-runs', headers: secured, payload: { document: doc, prompt: '设置起点', mode: 'generate' } });
+  const events = validateStream(sseEvents(response.body));
+  assert.deepEqual(events.filter(e => e.type === 'sources').flatMap(e => e.items), [
+    { id: 'poi:park', kind: 'AMAP_POI', description: '公园', retrievedAt: anchor.retrievedAt, expiresAt: anchor.expiresAt },
+  ]);
+});
+
 test('plan run emits canonical protocol PlanCard SSE and never persists the submitted document', async () => {
   const doc = createSampleTrip('杭州', 1);
   doc.revision = 3;
@@ -175,7 +237,8 @@ test('plan run emits canonical protocol PlanCard SSE and never persists the subm
   assert.ok(events.some(event => event.type === 'token' && event.text === '正在整理建议。'));
   assert.deepEqual(events.find(event => event.type === 'usage').usage, { promptTokens: 1, completionTokens: 1, totalTokens: 2 });
   assert.equal(events.find(event => event.type === 'validation').details.status, 'DRAFT');
-  assert.deepEqual(events.at(-1), { type: 'done', reason: 'completed', runId: events.at(-1).runId, outcome: 'proposal_ready' });
+  assert.deepEqual(events.at(-1), { type: 'done', reason: 'completed', runId: events.at(-1).runId, outcome: 'proposal_ready',
+    message: proposal.summary, conversationVersion: 1 });
   assert.equal(doc.revision, 3);
   await app.close();
 });
@@ -183,16 +246,19 @@ test('plan run emits canonical protocol PlanCard SSE and never persists the subm
 test('empty plan result reports needs_input with a ChoicesCard and canonical validation event', async () => {
   const doc = createSampleTrip('杭州', 1);
   const app = await createApp({ logger: false, liveEnabled: true, quotaConfirmed: true, amapWebKey: 'map-secret', modelApiKey: 'model-secret', modelBaseUrl: 'https://model.invalid/v1' }, {
-    runPlanner: async () => ({
-      proposal: { id: 'proposal-empty', changes: [] },
-      validation: { status: 'DRAFT', findings: [{ code: 'USER_CHOICE_REQUIRED', severity: 'UNKNOWN', message: '选择轻松或紧凑节奏。', entityId: doc.id }] },
-      clarifications: [{ question: '想要轻松还是紧凑节奏？', choices: ['轻松', '紧凑'], multi: false }],
-    }),
+    runPlanner: async input => {
+      assert.equal(input.prompt, `当前查看第 1 天（${doc.core.days[0].date}）。生成计划`);
+      return {
+        proposal: { id: 'proposal-empty', changes: [] },
+        validation: { status: 'DRAFT', findings: [{ code: 'USER_CHOICE_REQUIRED', severity: 'UNKNOWN', message: '选择轻松或紧凑节奏。', entityId: doc.id }] },
+        clarifications: [{ question: '想要轻松还是紧凑节奏？', choices: ['轻松', '紧凑'], multi: false }],
+      };
+    },
   });
   const headers = { host: 'localhost:3000', origin: 'http://localhost:3000', 'content-type': 'application/json' };
   const login = await app.inject({ method: 'POST', url: '/api/session', headers, payload: {} });
   const secured = { ...headers, cookie: login.headers['set-cookie'].split(';')[0], 'x-csrf-token': login.json().csrfToken };
-  const response = await app.inject({ method: 'POST', url: '/api/plan-runs', headers: secured, payload: { document: doc, prompt: '生成计划', mode: 'generate' } });
+  const response = await app.inject({ method: 'POST', url: '/api/plan-runs', headers: secured, payload: { document: doc, prompt: '生成计划', mode: 'generate', dayIndex: 0 } });
   const events = sseEvents(response.body);
   const validator = new StreamValidator();
   for (const event of events) validator.accept(event);
@@ -204,6 +270,10 @@ test('empty plan result reports needs_input with a ChoicesCard and canonical val
   assert.equal(events.at(-1).type, 'done');
   assert.equal(events.at(-1).outcome, 'needs_input');
   assert.match(events.at(-1).message, /选择轻松或紧凑节奏/);
+  assert.match(events.at(-1).message, /想要轻松还是紧凑节奏？\n1\. 轻松；2\. 紧凑/);
+  const conversation = await app.inject({ method: 'GET', url: `/api/sync/conversations/${doc.id}`, headers: secured });
+  assert.equal(conversation.json().version, events.at(-1).conversationVersion);
+  assert.deepEqual(conversation.json().messages, [{ role: 'user', content: '生成计划' }, { role: 'assistant', content: events.at(-1).message }]);
   await app.close();
 });
 

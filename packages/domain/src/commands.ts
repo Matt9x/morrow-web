@@ -1,4 +1,4 @@
-import type { ActorTripView, ActorPreference, Day, DomainErrorCode, EntityKind, EntityRef, Evaluation, EvaluationContext, ManualCommand,
+import type { ActorPreference, Day, DomainErrorCode, EntityKind, EntityRef, Evaluation, EvaluationContext, ManualCommand,
   OperationReceipt, PrivateChecklistItem, PrivateNote, SavedBefore, SharedChecklistItem, StoredOperation, TripPreference, TripSnapshot, UnscheduledPlace } from './types.ts';
 import { DEFAULT_CURRENCY, DEFAULT_TIME_ZONE, PRIVATE_SCOPED_KINDS } from './types.ts';
 import { canonicalJson, cloneJson, DomainValidationError, validateCommand, validateContext, validateTripSnapshot } from './validation.ts';
@@ -60,7 +60,6 @@ const removeScoped = <T extends { id: string; creatorId: string }>(items: T[], i
 /** Replace within a collection whose records are unique by id, except that
  *  actor-private collections are unique by (creatorId, id). */
 const replaceEntity = (snapshot: TripSnapshot, kind: EntityKind, item: { id: string; creatorId?: string }): void => {
-  const target = item as { id: string; creatorId?: string };
   switch (kind) {
     case 'day': replaceById(snapshot.days, item as Day); break;
     case 'place': replaceById(snapshot.places, item as never); break;
@@ -72,7 +71,6 @@ const replaceEntity = (snapshot: TripSnapshot, kind: EntityKind, item: { id: str
     case 'actor-preference': replaceScoped(snapshot.actorPreferences, item as ActorPreference); break;
     case 'private-checklist-item': replaceScoped(snapshot.privateChecklistItems, item as never); break;
   }
-  void target;
 };
 /** Remove an entity by kind, honouring creator scoping for private kinds. */
 const removeEntity = (snapshot: TripSnapshot, kind: EntityKind, id: string, creatorId: string | null): void => {
@@ -480,18 +478,4 @@ export function evaluateUndo(snapshotInput: TripSnapshot, originalOpId: string, 
   const operation = makeOperation(checked, actorId, undoOpId, canonicalCommand, 'undo', before, targets, originalOpId,
     privateTouched ? checked.privateRevisions.find((entry) => entry.actorId === actorId)!.revision : null);
   return finish(checked, operation, context);
-}
-
-export function actorViewForInternal(snapshot: TripSnapshot, context: EvaluationContext): ActorTripView {
-  const actorId = context.actorId;
-  return {
-    trip: cloneJson(snapshot.trip), days: cloneJson(snapshot.days), places: cloneJson(snapshot.places), visits: cloneJson(snapshot.visits),
-    unscheduledPlaces: cloneJson(snapshot.unscheduledPlaces),
-    tripPreferences: cloneJson(snapshot.tripPreferences),
-    sharedChecklistItems: cloneJson(snapshot.sharedChecklistItems),
-    ownPrivateNotes: cloneJson(snapshot.privateNotes.filter((note) => note.creatorId === actorId)),
-    ownPrivateRevision: snapshot.privateRevisions.find((entry) => entry.actorId === actorId)?.revision ?? 0,
-    ownActorPreferences: cloneJson(snapshot.actorPreferences.filter((entry) => entry.creatorId === actorId)),
-    ownPrivateChecklistItems: cloneJson(snapshot.privateChecklistItems.filter((entry) => entry.creatorId === actorId)),
-  };
 }
