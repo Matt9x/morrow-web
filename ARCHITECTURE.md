@@ -69,7 +69,7 @@ flowchart TB
 | `@morrow/amap` | [packages/amap/src/index.ts](packages/amap/src/index.ts) | 高德 Web 服务适配器（v5 `H-MM` 时间、`show_fields=cost`、`cost.duration`、`citycode`），POI 分类与室内外映射、路线/天气结果转换，前后端共用 | `@morrow/web-core` |
 | `@morrow/web-store` | [packages/web-store/src/index.ts](packages/web-store/src/index.ts) | 浏览器 IndexedDB `TripStore`：`trips` 与 `operations` 双表事务、`expectedRevision` CAS、`opId` 幂等回执、撤销前快照、保护变更 `setProtection` | `@morrow/web-core` |
 | `@morrow/planner-engine` | [packages/planner-engine/src/index.ts](packages/planner-engine/src/index.ts) | 在线 Agent 工具循环（9 个工具：`search_places`、`search_nearby`、`get_place_details`、`get_weather`、`get_route`、`compare_destinations`、`ask_clarification`、`evaluate_candidates`、`submit_plan`）、`plannerProjection` 模型输入白名单、`prewarmDocumentFacts` 事实预热、`user-facts.ts` 用户声明事实、无 Node 依赖的 `route-utils.ts` | `@morrow/web-core`、`@morrow/amap`（+ `ai` 等） |
-| `@morrow/planner-api` | [services/planner-api/src/app.ts](services/planner-api/src/app.ts) | Fastify 网关：会话 Cookie/CSRF/LAN 口令与限流（`security.ts`）、SSE 规划流（`routes/plan-runs.ts`）、`GET /api/weather` 与 `/_AMapService` 代理（QPS 平滑限速与缓存）、`routes/sync.ts` + `storage.ts` SQLite CAS 持久化、`sync-projection.ts` 按成员投影与私有字段合并、生产静态托管 | `@morrow/domain`、`@morrow/protocol`、`@morrow/web-core`、`@morrow/amap`、`@morrow/planner-engine` |
+| `@morrow/planner-api` | [services/planner-api/src/app.ts](services/planner-api/src/app.ts) | Fastify 网关：会话 Cookie/CSRF/LAN 口令与限流（`security.ts`）、SSE 规划流（`routes/plan-runs.ts`）、`GET /api/weather` / `POST /api/places/search` / `POST /api/routes/estimate`（会话缓存 + `cachedMapCall` + 共享地图信号量）与 `/_AMapService/*` 静态白名单直连代理（`routes/map-proxy.ts`）、`routes/sync.ts` + `storage.ts` SQLite CAS 持久化、`sync-projection.ts` 按成员投影与私有字段合并、生产静态托管 | `@morrow/domain`、`@morrow/protocol`、`@morrow/web-core`、`@morrow/amap`、`@morrow/planner-engine` |
 | `@morrow/web` | [apps/web/src/App.tsx](apps/web/src/App.tsx) | React 19 工作台：四种外观（`rail`/`film`/`island`/`classic`）、`ItineraryPane`、当日随行 `TodayView` 与天气横幅 `WeatherBanner`、改程 `Repair`/`ConflictReplay`、在线发现 `Discovery`、离线分享卡 `share/`、PWA `pwa/`、3D 浮岛 `island3d/`、LAN 同步与冲突弹窗 `sync/`；浏览器 BYOK 直连时直接复用 `@morrow/planner-engine` 与 `@morrow/amap` | 上列六个 `@morrow/*` 包 |
 
 > 为什么 `apps/web` 也直接依赖 `@morrow/planner-engine`？因为「浏览器直连 BYOK」模式下模型工具调用与规则复算直接在浏览器进程内运行（由 Vite 分包隔离，按需加载），无需本机网关；`vite.config.ts` 将 `react`、`three-core`、`three-render` 及六城 `island-<city>-*` 独立分包，分包不变式由 [bundles.spec.ts](test/web-e2e/world/bundles.spec.ts) 在构建后强制验证。
@@ -194,7 +194,8 @@ sequenceDiagram
 ## 6. 在线 Agent 工具循环与流式协议
 
 - **双通道入口**：
-  - 网关模式：`POST /api/plan-runs`（经会话鉴权与配额开关 `LIVE_ENABLED` + `EXISTING_QUOTA_CONFIRMED` 双重确认）以 SSE 推送 `StreamEvent`（含心跳保活，防代理空闲断流），`GET /api/weather` 与 `/_AMapService/*` 代理复用同一 `cachedMapCall` + `withMapSlot` 限流（默认 `AMAP_QPS=3`，并发上限 3，429/5xx 指数退避，`MODEL_MAX_RETRIES` 控制模型重试且日志脱敏）。
+  - 网关模式：`POST /api/plan-runs`（经会话鉴权与配额开关 `LIVE_ENABLED` + `EXISTING_QUOTA_CONFIRMED` 双重确认）以 SSE 推送 `StreamEvent`（`SSE_HEARTBEAT_MS` 心跳保活，默认 15s、运行时下限 1s，防代理空闲断流）。`GET /api/weather`、`POST /api/places/search`、`POST /api/routes/estimate` 共用 `cachedMapCall`（会话 TTL 缓存：POI 24h、路线与天气 30min、12s 超时）→ `withMapSlot`（全局并发信号量 3、单会话 `MAP_SESSION_LIMIT` 默认 200 次上限）→ `@morrow/amap` 客户端；客户端 `beforeRequest` 按 `AMAP_QPS`（默认 3 次/秒）做跨请求 QPS 平滑节流，`maxRetries: 2` 对高德 QPS 限制与 429/5xx 指数退避重试，`MODEL_MAX_RETRIES` 控制模型重试且日志脱敏。
+  - 浏览器地图代理 `/_AMapService/*`（`services/planner-api/src/routes/map-proxy.ts`）：仅允许固定 10 个高德路径白名单，强制使用服务端 `AMAP_WEB_KEY` / `AMAP_SECURITY_CODE`（忽略请求自带的 `key`/`jscode`/`callback`），要求有效会话 Cookie（不要求 CSRF），纳入同一个 `withMapSlot` 全局并发信号量与单会话 `MAP_SESSION_LIMIT` 计数；在其内部按每会话 60 秒窗口独立计数，`++proxyRequests > 60` 抛 `Error('MAP_RATE_LIMIT')` → `429 MAP_RATE_LIMIT`。它**不经过** `cachedMapCall`、`amapClient` 的 `beforeRequest` QPS 节流、429/5xx 重试或会话 TTL 缓存，而是直接用 `mapFetch(url, { signal: AbortSignal.timeout(10000) })` 发起上游请求，成功时透传上游 HTTP 状态码、`Content-Type` 与脱敏后的响应正文；超时（`AbortSignal.timeout` 产生的 `TimeoutError`，`errorCodeOf` 不识别为 `deadline`）或网络/上游异常走 `mapErrorResponse` 兜底返回 `503 MAP_UPSTREAM`（**不是** 504；504 `MAP_TIMEOUT` 仅用于带显式 `deadline` 标记的通用超时）。
   - 浏览器直连（BYOK）：浏览器直接请求 OpenAI 兼容端点（仅允许 HTTPS 或本机回环 HTTP）与高德 Web 服务；CORS 或密钥限制失败时给出明确原因，支持手动切换到本机网关，不静默混用不同服务商端点与密钥。
 - **工具集（9 个，`planner-engine/src/tools.ts`）**：`search_places`、`search_nearby`、`get_place_details`、`get_weather`、`get_route`、`compare_destinations`、`ask_clarification`、`evaluate_candidates`（只读对比 2–3 个候选，不落盘）、`submit_plan`（提交后经 `validatePlan` 规则复算）。
 - **协议状态机**：`STAGE_ORDER` 保证阶段单调推进（不允许跳回早期阶段）；`StreamValidator` 校验事件顺序与终结事件唯一性（`TERMINAL_EVENT_TYPES`、`StopReason`）。澄清问题通过 `QuestionCard` / `ChoicesCard` 输出，用户可直接点选续接下一轮；多轮历史、`confirmedDecisions` 与共享偏好一起进入后续规划。前后端对 `costMinor`/`openingWindow`/`internalWalkMeters` 的约束一致，修改锁定站点或必去项不会自动放宽。
@@ -255,7 +256,7 @@ flowchart TD
 
 - **双路径注册**（[register.ts](apps/web/src/pwa/register.ts)）：`resolveSwRegistration` 从 `<link rel="manifest">` 的实际 `href` 解析 `scriptUrl` 与 `scope`——根路径构建得到 `/sw.js` 与 `/`，子路径构建得到 `/morrow-web/sw.js` 与 `/morrow-web/`。仅生产环境（非 `DEV`）且浏览器支持 `serviceWorker` 时注册。
 - **首装与竞态守卫**：只有 `container.controller || reg.active` 已存在时才把 `reg.waiting` 视为更新；`watchInstalling` 在 `installed`/`redundant`/`activated` 终态立即移除 `statechange` 监听器；回页面可见/恢复联网时做 60s 节流的后台 `registration.update()` 检查，离线失败静默忽略。
-- **托管响应头配套**：自托管静态服务（`services/planner-api/src/app.ts`）对 `/sw.js`、`/manifest.webmanifest`、`/pwa-manifest.json`（含查询串与编码形式）统一 `Cache-Control: no-cache`，并下发 `application/manifest+json` 与 `application/json` MIME；带哈希的 `/assets/*` 保持 `immutable`。演示服务器 `scripts/serve-demo.mjs` 同样全量 `no-cache` 并带 `Service-Worker-Allowed`。
+- **托管响应头配套**：自托管静态服务（`services/planner-api/src/app.ts`）对 `.txt` 返回 `text/plain; charset=utf-8`（如 `third-party-licenses.txt`，不再落为 `application/octet-stream`）；请求路径先解码并做 POSIX 规范化（折叠重复斜杠、`.`/`..` 段与查询串）后再判断 PWA 元数据，对规范化后的 `/sw.js`、`/manifest.webmanifest`、`/pwa-manifest.json` 统一 `Cache-Control: no-cache`（并兼容 `%2E` 等编码形式），对规范化后的 `/assets/*` 保持 `immutable`；并下发 `application/manifest+json` 与 `application/json` MIME。演示服务器 `scripts/serve-demo.mjs` 同样全量 `no-cache` 并带 `Service-Worker-Allowed`。
 
 ## 9. 测试、评测与 CI 质量门禁
 
@@ -273,6 +274,38 @@ flowchart LR
 - **CI 配置**（[.github/workflows/check.yml](.github/workflows/check.yml)）：
   - `checks (ubuntu-latest)` 与 `checks (windows-latest)`：`web:typecheck`、`web:test`（含 [review-regressions.test.mjs](services/planner-api/test/review-regressions.test.mjs) 中的 Dockerfile 包拷贝检查、`public-files.txt` 全源码覆盖与 `release-source.py --check` 私密标记校验）、`web:cases`、`web:eval`、`web:eval:agent`、双路径构建。
   - `browser`（Ubuntu + Chrome）：`web:build` 后运行 `web:e2e --project="Chrome desktop" --project="Mobile viewport"`（M1–M5 核心回归含移动端 `390×844` 套件），再 `web:build:demo` 并运行 `web:e2e:demo`（验证 `/morrow-web/` 零外部请求静态演示、离线与 3D 分包不变式）。演示部署由 [pages.yml](.github/workflows/pages.yml) 发布。
+
+## 10. 运行时配置、HTTP 接口与维护脚本
+
+完整环境变量、自托管示例与安全说明见 [self-host.md](docs/alpha/self-host.md) 与 [.env.example](.env.example)。以下是常用但历史上未汇总在本文件的运行时项：
+
+| 环境变量 | 默认值与行为 |
+|---|---|
+| `PORT`、`HOST` | `pnpm web:start` 监听端口与地址：`PORT` 默认 `4174`；`HOST` 默认 `127.0.0.1`，当 `ALLOW_LAN=true` 且未显式设置时默认 `0.0.0.0`。`Dockerfile` / `compose.yaml` 固定 `HOST=0.0.0.0`、`PORT=4174`（宿主机只映射回环）。 |
+| `MAP_SESSION_LIMIT` | 单会话实时地图调用上限，覆盖 `POST /api/places/search`、`POST /api/routes/estimate`、`GET /api/weather` 与 `/_AMapService/*`；默认 `200`，只接受 1–10000 的安全整数，否则回退 200。 |
+| `SSE_HEARTBEAT_MS` | `/api/plan-runs` SSE 心跳间隔毫秒数，默认 `15000`；`routes/plan-runs.ts` 运行时取 `Math.max(1000, sseHeartbeatMs ?? 15000)`。 |
+| `MORROW_DEMO_PORT` | `pnpm web:demo`（`scripts/serve-demo.mjs`）仅监听 `127.0.0.1` 的静态演示端口，默认 `4189`；`scripts/bench-island.mjs` 会临时以 `4195` 启动同一服务。 |
+| `MORROW_EVAL_OUT` | `pnpm web:eval:agent` 报告输出目录，默认 `eval-results`；命令行 `--out <dir>` 优先于该变量。 |
+
+HTTP 接口总览（除 `GET /api/health`、`GET /api/client-config`、`GET /api/session` 外均要求有效会话 Cookie；写操作还校验同源 `Origin`、JSON `Content-Type` 与 `X-CSRF-Token`）：
+
+| 接口 | 作用 |
+|---|---|
+| `GET /api/health`、`GET /api/client-config` | 健康/在线配置原因；客户端配置返回 `{ amapJsKey, amapServiceHost: '/_AMapService' }`（未启用 live 时 `amapJsKey` 为 `null`）。 |
+| `GET /api/session`、`POST /api/session` | `GET` 为只读会话探测（`Cache-Control: no-store`，不返回 401、不累计失败次数；有效 Cookie 返回 `authenticated/csrfToken/actorId/localRequest`，否则返回 `authenticated:false/requiresCode/localRequest`）；`POST` 校验 `code` 与可选 `actorId` 后下发 HttpOnly Cookie 与 `csrfToken`，错误按 IP 限流并返回 `429 SESSION_CODE_RATE_LIMIT`。 |
+| `POST /api/places/search`、`POST /api/routes/estimate` | 高德地点搜索（最多返回 10 条并写入会话候选）与路线估计（`walk`/`transit`/`drive`，支持 `date` 与可选 `departureTime`，最多返回 3 条；可传 `document` 预热事实缓存，未知/无坐标地点返回 400）。 |
+| `GET /api/weather` | 高德天气查询（`Cache-Control: no-store`）；未启用/缺 Key 时仍返回 200 `{ available:false, code, reason }`，不伪造天气。 |
+| `POST /api/plan-runs`、`DELETE /api/plan-runs/:id` | 创建规划运行并以 SSE 推送事件；`DELETE` 仅允许运行发起会话取消，成功中止控制器并返回 `204`，否则 `404 RUN_NOT_FOUND`。 |
+| `GET /api/plan-runs/:id/trace`、`GET /api/agent-runs` | 读取单次运行 Trace 与最近运行列表，按会话作用域与 trip 成员/actor 权限过滤。 |
+| `GET/PUT /api/sync/trips`、`GET/PUT /api/sync/trips/:id`、`POST /api/sync/trips/:id/commands`、`GET/PUT /api/sync/conversations/:id` | 跨端同步与成员级投影/权限校验、CAS 写入与命令账本。 |
+| `GET /_AMapService/*` | 浏览器高德同源代理（10 个白名单路径、服务端密钥注入、会话 + 每分钟 60 次窗口限流，详见 §6）。 |
+
+维护与发布脚本（根目录 `package.json` 的全部 `web:*` 脚本之外）：
+
+- `pnpm web:check`：依次运行 `pnpm web:typecheck`、`pnpm web:test`、`pnpm web:build` 的本地总门禁；`pnpm web:trial`：需先 `pnpm web:build`，由 `scripts/try-family.mjs` 在 `127.0.0.1:4188` 启动零密钥家庭试用服务（服务 `apps/web/dist`）。
+- `node scripts/license-inventory.mjs`：扫描 `node_modules/.pnpm`，把已安装依赖（含开发工具）的名称/版本/许可写入 `outputs/web/dependency-licenses.json` 并打印 `{ packages, unknown }`。
+- `node scripts/prepare-web-release.mjs`：跨平台查找 Python 3 并调用 `scripts/release-source.py` 的统一入口（Windows 依次尝试 `py -3` / `python` / `python3`，POSIX 尝试 `python3` / `python`，透传 `--check` 等参数）；`scripts/package-web.ps1` 仅转发到该脚本。
+- `node scripts/generate-pwa-icons.mjs`：零依赖确定性生成 `apps/web/public/icons/` 下的 `icon.svg`、192/512 常规与 maskable PNG 以及 Apple touch icon（复用 `favicon.svg` 的山脊几何）。
 
 ## English Summary
 

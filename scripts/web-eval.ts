@@ -1,6 +1,7 @@
 import { createSampleTrip, validatePlan, exportBackup, importBackup } from '../packages/web-core/src/index.ts';
 const cases=[];
-for(const city of ['杭州','上海','成都'])for(const days of [1,3,7]){
+// Keep the deterministic evaluation aligned with all six supported sample cities.
+for(const city of ['杭州','苏州','成都','重庆','上海','广州'])for(const days of [1,3,7]){
   const document=createSampleTrip(city,days);
   const validation=validatePlan(document);
   const populated=document.core.days.length===days&&document.core.days.every(day=>day.visitIds.length>=2);

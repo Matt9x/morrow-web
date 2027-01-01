@@ -8,7 +8,7 @@ A local-first itinerary planning agent for Chinese short trips: adapt plans arou
 ## 速览 · At a Glance
 
 **给旅行者：**
-- **一句话改行程，锁定项不动**：把已订车票、酒店、必去景点交给向野，临时下雨、堵车、走累了都能先预览改前改后，确认后才写入，支持一键撤销。
+- **一句话改行程，锁定项不动**：把已订车票、酒店、必去景点交给向野，临时下雨、走累了或想临时加一站都能先预览改前改后，确认后才写入，支持一键撤销。
 - **旅行当天打开「随行视图」**：按真实时间定位当前/下一站与进站余量倒计时，接高德导航与一键打卡；非行程日可用预览时钟模拟。
 - **装进口袋、离线可用、分享不漏隐私**：支持 PWA 安装与离线查看/编辑；可导出标准 `.ics` 日历与 2x 高清票根/浮岛分享长图，私人笔记与预订备注绝不外泄。
 
@@ -60,12 +60,12 @@ docker compose up --build
 
 ```sh
 docker build -t morrow-web .
-docker run --rm -p 127.0.0.1:4174:4174 morrow-web
+docker run --rm -p 127.0.0.1:4174:4174 -e ALLOW_LAN=false -e TRUST_CONTAINER_PROXY=true morrow-web
 ```
 
 打开 [http://127.0.0.1:4174/](http://127.0.0.1:4174/)。镜像内已执行 `pnpm web:build`，包含生产前端、PWA Manifest/Service Worker 与 Fastify 网关；默认不配置外部模型或高德 Key 也能离线使用完整工作台与合成示例。
 
-`compose.yaml` 默认只向宿主机回环发布 `127.0.0.1:4174:4174`，固定 `ALLOW_LAN: 'false'` 并设置 `TRUST_CONTAINER_PROXY: 'true'`（使来自 Docker 网桥网关、同时携带回环 Host 的请求被识别为本机访问）。需要改环境变量时，可复制 [.env.example](.env.example) 为 `.env` 再启动 Compose。公网或局域网多设备部署的安全要求见 [自托管与 HTTPS 指南](docs/alpha/self-host.md)。
+`compose.yaml` 默认只向宿主机回环发布 `127.0.0.1:4174:4174`，固定 `ALLOW_LAN: 'false'` 并设置 `TRUST_CONTAINER_PROXY: 'true'`（使来自 Docker 网桥网关、同时携带回环 Host 的请求被识别为本机访问），并将命名卷 `morrow-data` 挂载到 `/app/.data`，重建容器后仍保留 `.data/morrow.sqlite` 的服务端数据。需要改环境变量时，可复制 [.env.example](.env.example) 为 `.env` 再启动 Compose。公网或局域网多设备部署的安全要求见 [自托管与 HTTPS 指南](docs/alpha/self-host.md)。
 
 ### 方式三：BYOK（接入自己的模型与高德）
 
@@ -90,7 +90,7 @@ docker run --rm -p 127.0.0.1:4174:4174 morrow-web
 ### 冲突修复
 
 - **在哪**：首页「回放一次冲突修正」、顶栏「我的行程 → 试试雨天改程示例」、工作台「临时变化，尽量少改」按钮，或随行视图的「现场下雨换室内 / 走累了减步行」。
-- **流程**：标记已完成活动、预约、固定车次与进站余量 → 选择场景（下雨、疲劳、延误等）与受影响目标站（自动排除锁定与必去硬约束）→ 点「比较改法」查看 2–3 个候选方案的到站时间、步行距离、冲突原因与待核标记 → 对 `FEASIBLE` 或需确认的 `DRAFT` 方案点击「确认应用 / 确认保存为草案」整批写入，随后可点顶栏「撤销」回滚。
+- **流程**：标记已完成活动、预约、固定车次与进站余量 → 选择场景（下雨换室内、减少剩余步行、想加一个地点）与受影响目标站（自动排除锁定与必去硬约束）→ 点「比较改法」查看 2–3 个候选方案的到站时间、步行距离、冲突原因与待核标记 → 对 `FEASIBLE` 或需确认的 `DRAFT` 方案点击「确认应用 / 确认保存为草案」整批写入，随后可点顶栏「撤销」回滚。
 - **事实红线**：锁定项与必去项不会被自动放宽；模型工具入参 `candidateChange` 中 `costMinor`、`openingWindow`（营业时间）、`internalWalkMeters`（场馆内步行）均不可自填（`.strict()` 直接拒绝），缺实测接驳或营业事实时保持 `DRAFT`/`UNKNOWN` 而非冒认 `FEASIBLE`。在线 Agent 可用 `evaluate_candidates` 只读对比多个方案，经共享 `@morrow/protocol` 流式协议（阶段进度、`token`、`tool`、卡片、`usage` 与终止原因）输出，SSE 带心跳。
 - **多人/多端同步**：自托管网关同步使用 `node:sqlite` CAS 乐观锁（过期版本返回 `409`），不会静默覆盖他端修改，冲突弹窗提供采用远端、保存副本、覆盖云端或导出本地的显式选项。
 
@@ -149,6 +149,8 @@ pnpm web:build
 pnpm web:build:demo
 pnpm web:e2e
 pnpm web:e2e:demo
+pnpm web:check        # 依次执行 web:typecheck、web:test、web:build
+pnpm web:trial        # 需先 web:build；在 127.0.0.1:4188 启动零密钥家庭试用服务
 ```
 
 浏览器测试使用 Chrome（本地 `playwright.config.ts` 另配 Edge desktop、Mobile `390×844` 与 Mobile `375×812` 项目）。开发时可运行 `pnpm web:dev`（Vite 开发服务器代理 `/api` 到本地网关）。提交新冲突场景的方法见 [贡献指南](CONTRIBUTING.md)。本地候选、在线联测与公开部署的当前状态见 [发布记录](docs/alpha/release.md)。
@@ -159,7 +161,7 @@ GitHub Actions `Check Morrow`（配置见 [.github/workflows/check.yml](.github/
 
 ## English
 
-**Morrow Web** is a local-first itinerary planning agent for Chinese short trips. Its core promise is simple: change a trip around weather, delays, or fatigue **without breaking fixed bookings**, and never pass off unverified facts (opening hours, indoor walking meters, missing transit legs) as verified.
+**Morrow Web** is a local-first itinerary planning agent for Chinese short trips. Its core promise is simple: change a trip around weather, fatigue, or an extra stop **without breaking fixed bookings**, and never pass off unverified facts (opening hours, indoor walking meters, missing transit legs) as verified.
 
 ### Key-free local quick start
 
@@ -182,7 +184,7 @@ docker compose up --build
 
 ### Core scenarios
 
-- **Conflict repair (`Repair`)**: lock fixed bookings and must-visit stops, choose an occasion (rain, fatigue, transit delay), compare candidate plans side by side (`FEASIBLE` vs `DRAFT` with explicit unverified items), apply only after preview, and undo in one click.
+- **Conflict repair (`Repair`)**: lock fixed bookings and must-visit stops, choose an occasion (rain-to-indoor, reduced remaining walking, or adding a stop), compare candidate plans side by side (`FEASIBLE` vs `DRAFT` with explicit unverified items), apply only after preview, and undo in one click.
 - **3D floating islands**: six locally modeled cities rendered with WebGL (Three.js / R3F). Each city's model (~2.6–3.7 MB `.glb`, ~18.71 MB total) loads lazily on demand; frame-rate monitoring degrades quality automatically and falls back to an interactive 2D illustration when WebGL is unavailable or chunks are uncached offline.
 - **On-Trip companion (`TodayView`)**: real-time current/next stop focus, station-buffer countdowns, AMap navigation links, one-tap check-in that restores `booking` protection when unchecked (and supports undo), a preview clock for non-trip days, and a dual-channel weather banner (gateway `/api/weather` or browser-direct AMap) with rain-to-indoor repair shortcuts. Never fabricates weather offline.
 - **Offline exports**: RFC 5545 `.ics` calendar export (UTC instants with `X-WR-TIMEZONE`, all-day `VALUE=DATE`, `VALARM` reminders for locked/transit items, 75-octet folding, zero private fields) and a 2x (`2160px` wide) share card PNG in Rail/Island styles for single-day or full-trip scopes with native `navigator.share` + download fallback.

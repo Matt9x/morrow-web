@@ -7,7 +7,7 @@
   },
   "scripts": {
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit -p ../../tsconfig.web.json"
   },
   "dependencies": {
     "@morrow/domain": "workspace:*",

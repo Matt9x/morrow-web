@@ -4,14 +4,16 @@
 
 在 Blender 中打开源场景可编辑组合和材质。视口使用顶点颜色，轻量件和未用的车站、博物馆、小旗默认隐藏。运行时会按行程组装它们。GLB 是零件库，每个部件的原点保留在本地坐标系内，整座岛的摆放由运行时完成。单独把 GLB 全部导入原点会看到零件重叠。
 
+> 以下 PowerShell 命令中的 `$env:BLENDER` 是本机 Blender 可执行文件命令或路径的通用占位符：运行前先设置，例如 `$env:BLENDER = 'blender'`（已加入 `PATH`）或指向你自己的 Blender 安装位置。请勿在文档中写死本机绝对路径。
+
 ## 苏州 · 平江河
 
 苏州模型库含 14 种部件的完整与轻量两档。[布局和航线](../../apps/web/src/island3d/suzhou.json)为 Blender 与网页共用的数据。[河床和码头](suzhou/canal.py)、[虎丘塔](suzhou/tower.py)、[园林](suzhou/garden/__init__.py)、[平江路民居](suzhou/houses/__init__.py)、[石拱桥](suzhou/bridge.py)和[乌篷船](suzhou/boat/__init__.py)分别建模。[航线函数](../../apps/web/src/island3d/suzhou.ts)由切线计算船头方向，水面材质使用同一位置和航向绘制尾波。游船标记固定在码头。
 
 ```powershell
-& 'D:\blender\blender.exe' --background --factory-startup --offline-mode --python-exit-code 1 --python scripts/island/build.py -- suzhou
+& $env:BLENDER --background --factory-startup --offline-mode --python-exit-code 1 --python scripts/island/build.py -- suzhou
 node apps/web/scripts/pack-island.mjs suzhou
-& 'D:\blender\blender.exe' --background --factory-startup --offline-mode scripts/island/suzhou.blend --python-exit-code 1 --python scripts/island/suzhou/verify_scene.py
+& $env:BLENDER --background --factory-startup --offline-mode scripts/island/suzhou.blend --python-exit-code 1 --python scripts/island/suzhou/verify_scene.py
 ```
 
 更改船身、桥洞或水巷后，复验两档船体和岸边物体的相交情况，并同步更新[平面预览图](../../apps/web/src/island3d/assets/suzhou.webp)。
@@ -23,9 +25,9 @@ node apps/web/scripts/pack-island.mjs suzhou
 [浏览器动画](../../apps/web/src/island3d/chengdu.ts)按茶汤表面的位置生成三股茶汽。竹竿和叶片的偏移量随离地高度增加，根部保持原位。开启减少动态效果后，熊猫睁眼，竹林和茶汽停止持续动画。手工修改模型后应同时更新[平面回退图](../../apps/web/src/island3d/assets/chengdu.webp)。
 
 ```powershell
-& 'D:\blender\blender.exe' --background --factory-startup --offline-mode --python-exit-code 1 --python scripts/island/build.py -- chengdu
+& $env:BLENDER --background --factory-startup --offline-mode --python-exit-code 1 --python scripts/island/build.py -- chengdu
 node apps/web/scripts/pack-island.mjs chengdu
-& 'D:\blender\blender.exe' --background --factory-startup --offline-mode scripts/island/chengdu.blend --python-exit-code 1 --python scripts/island/chengdu/verify_scene.py
+& $env:BLENDER --background --factory-startup --offline-mode scripts/island/chengdu.blend --python-exit-code 1 --python scripts/island/chengdu/verify_scene.py
 ```
 
 ## 广州 · 珠江两岸
@@ -35,9 +37,9 @@ node apps/web/scripts/pack-island.mjs chengdu
 [电车模型](guangzhou/tram/__init__.py)按三节车厢各自的切线布置。[动画](../../apps/web/src/island3d/guangzhou.ts)按弧线位置切换前进、停站和折返。[木棉树和花朵](guangzhou/kapok/__init__.py)复用几何，每棵树有五朵独立运动的落花，按水面或岸边高度落定。减少动态效果时不再持续绘制。原始零件在 Blender 中可编辑，动作、分时灯光和水面倒影由浏览器计算。
 
 ```powershell
-& 'D:\blender\blender.exe' --background --factory-startup --offline-mode --python-exit-code 1 --python scripts/island/build.py -- guangzhou
+& $env:BLENDER --background --factory-startup --offline-mode --python-exit-code 1 --python scripts/island/build.py -- guangzhou
 node apps/web/scripts/pack-island.mjs guangzhou
-& 'D:\blender\blender.exe' --background --factory-startup --offline-mode scripts/island/guangzhou.blend --python-exit-code 1 --python scripts/island/guangzhou/verify_scene.py
+& $env:BLENDER --background --factory-startup --offline-mode scripts/island/guangzhou.blend --python-exit-code 1 --python scripts/island/guangzhou/verify_scene.py
 ```
 
 重新制作后应同步更新广州封面画布导出的 [WebP 回退图](../../apps/web/src/island3d/assets/guangzhou.webp)。
@@ -59,7 +61,7 @@ node apps/web/scripts/pack-island.mjs guangzhou
 已有 GLB 可直接构建网页。仅在重新制作模型时需要 Blender 5.2 和已安装的工作区依赖。从仓库根目录运行以下 PowerShell 命令。本次使用 Blender 5.2.2 LTS。重新生成会覆盖生成的源场景和 GLB。手工编辑前请另存副本，长期形状修改应同步到建模脚本。
 
 ```powershell
-& 'D:\blender\blender.exe' --background --factory-startup --offline-mode --python-exit-code 1 --python scripts/island/build.py
+& $env:BLENDER --background --factory-startup --offline-mode --python-exit-code 1 --python scripts/island/build.py
 node apps/web/scripts/pack-island.mjs
 pnpm web:build:demo
 pnpm web:demo
@@ -68,16 +70,16 @@ pnpm web:demo
 上面的命令默认生成杭州。单独生成上海时把前两行换成以下命令，再构建网页。工作树中的静态预览图 `apps/web/src/island3d/assets/shanghai.webp` 来自上海封面的初始镜头，手动变更场景后应一并更新。
 
 ```powershell
-& 'D:\blender\blender.exe' --background --factory-startup --offline-mode --python-exit-code 1 --python scripts/island/build.py -- shanghai
+& $env:BLENDER --background --factory-startup --offline-mode --python-exit-code 1 --python scripts/island/build.py -- shanghai
 node apps/web/scripts/pack-island.mjs shanghai
 ```
 
 单独生成重庆并重开场景做碰撞采样时，使用下面的命令。静态预览位于 `apps/web/src/island3d/assets/chongqing.webp`。
 
 ```powershell
-& 'D:\blender\blender.exe' --background --factory-startup --offline-mode --python-exit-code 1 --python scripts/island/build.py -- chongqing
+& $env:BLENDER --background --factory-startup --offline-mode --python-exit-code 1 --python scripts/island/build.py -- chongqing
 node apps/web/scripts/pack-island.mjs chongqing
-& 'D:\blender\blender.exe' --background --factory-startup --offline-mode scripts/island/chongqing.blend --python-exit-code 1 --python scripts/island/chongqing/verify_scene.py
+& $env:BLENDER --background --factory-startup --offline-mode scripts/island/chongqing.blend --python-exit-code 1 --python scripts/island/chongqing/verify_scene.py
 ```
 
 1. [基础几何](kit.py)使用 Y 轴向上、正 Z 朝前的局部坐标。几何合并为每类一个网格，色板和局部遮蔽写进顶点颜色。

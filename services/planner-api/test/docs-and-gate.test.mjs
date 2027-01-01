@@ -69,6 +69,24 @@ function listMarkdownLinkTargets(docRelPath) {
   return { content, targets };
 }
 
+const SKIPPED_MARKDOWN_DIRS = new Set([
+  '.git', 'node_modules', '.pnpm-store', '.cache', '.data', 'dist', 'dist-demo',
+  'outputs', 'test-results', 'playwright-report', 'eval-results', 'coverage',
+]);
+
+/** Lists every tracked-style repository Markdown document, skipping generated/vendor directories. */
+function listRepoMarkdown(dir = root, out = []) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = resolve(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (!SKIPPED_MARKDOWN_DIRS.has(entry.name)) listRepoMarkdown(full, out);
+    } else if (entry.isFile() && entry.name.endsWith('.md')) {
+      out.push(toPublicRel(relative(root, full)));
+    }
+  }
+  return out.sort();
+}
+
 test('M5-2: ARCHITECTURE.md covers required layers, Mermaid diagrams and core boundaries', () => {
   const { content } = listMarkdownLinkTargets('ARCHITECTURE.md');
   for (const pkg of ['@morrow/domain', '@morrow/protocol', '@morrow/amap', '@morrow/web-core', '@morrow/web-store', '@morrow/planner-engine', 'services/planner-api', 'apps/web']) {
@@ -102,15 +120,24 @@ test('M5-2: README.md offers bilingual overview, four scenario guides and quick-
   assert.ok(content.includes('MORROW_MODEL_BASE_URL') && content.includes('AMAP_WEB_KEY'), 'README.md must include BYOK env names');
 });
 
-test('M5-2: every README.md / ARCHITECTURE.md relative link resolves in repo AND inside public-files.txt archive', () => {
+test('M5-2: every repository Markdown relative link and anchor resolves in repo AND inside public-files.txt archive', () => {
   const publicList = new Set(readFileSync(resolve(root, 'scripts/public-files.txt'), 'utf8')
     .split(/\r?\n/).map(s => s.trim()).filter(s => s && !s.startsWith('#')));
-  for (const docRel of ['README.md', 'ARCHITECTURE.md']) {
+  const docs = listRepoMarkdown();
+  for (const required of [
+    'README.md', 'ARCHITECTURE.md', 'CONTRIBUTING.md', 'SECURITY.md', 'THIRD_PARTY_NOTICES.md',
+    'apps/web/PRODUCT.md', 'packages/web-core/README.md', 'docs/alpha/release.md',
+    'docs/alpha/self-host.md', 'docs/alpha/walkthrough.md', 'docs/alpha/cases.md',
+    'docs/family-pilot/亲自试用.md', 'docs/family-pilot/六题与评分.md', 'scripts/island/README.md',
+  ]) {
+    assert.ok(docs.includes(required), `repository Markdown scan must include ${required}`);
+  }
+  for (const docRel of docs) {
     const { targets } = listMarkdownLinkTargets(docRel);
     for (const target of targets) {
-      const relToRoot = toPublicRel(relative(root, target));
       if (target === resolve(root)) continue;
-      if (!statSync(target).isFile()) continue;
+      if (!existsSync(target) || !statSync(target).isFile()) continue;
+      const relToRoot = toPublicRel(relative(root, target));
       assert.ok(publicList.has(relToRoot), `link target ${relToRoot} in ${docRel} is not included in scripts/public-files.txt (would break public source bundle links)`);
     }
   }

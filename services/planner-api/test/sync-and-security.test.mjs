@@ -219,6 +219,7 @@ test('production static hosting streams files with ETag/Cache-Control and suppor
   writeFileSync(join(dir, 'manifest.webmanifest'), JSON.stringify({ name: '向野', start_url: './', scope: './', display: 'standalone' }));
   writeFileSync(join(dir, 'pwa-manifest.json'), JSON.stringify({ base: '/', precache: ['index.html'] }));
   writeFileSync(join(dir, 'sw.js'), 'self.addEventListener("install", () => {});');
+  writeFileSync(join(dir, 'third-party-licenses.txt'), 'third-party notices\n');
   const app = await createApp({ logger: false, production: true, staticRoot: dir });
   const pwaManifestRes = await app.inject({ method: 'GET', url: '/pwa-manifest.json?fresh=1', headers: { host: 'localhost:4174' } });
   assert.equal(pwaManifestRes.statusCode, 200);
@@ -236,6 +237,17 @@ test('production static hosting streams files with ETag/Cache-Control and suppor
   assert.equal(swRes.statusCode, 200);
   assert.match(swRes.headers['content-type'], /javascript/);
   assert.match(swRes.headers['cache-control'], /no-cache/);
+  // PWA metadata cache headers follow the normalized request path (dot segments, duplicate slashes, encoded chars).
+  for (const url of [`/./pwa-manifest.json`, `/assets/../pwa-manifest.json`, `/%2E/pwa-manifest%2Ejson`, `/${encodeURIComponent('sw')}.js`]) {
+    const normalized = await app.inject({ method: 'GET', url, headers: { host: 'localhost:4174' } });
+    assert.equal(normalized.statusCode, 200, `${url} should resolve to static metadata`);
+    assert.equal(normalized.headers['cache-control'], 'no-cache', `${url} must keep normalized PWA metadata uncached`);
+  }
+  const licensesRes = await app.inject({ method: 'GET', url: '/third-party-licenses.txt', headers: { host: 'localhost:4174' } });
+  assert.equal(licensesRes.statusCode, 200);
+  assert.equal(licensesRes.headers['content-type'], 'text/plain; charset=utf-8');
+  assert.match(licensesRes.headers['cache-control'], /public, max-age=86400/);
+  assert.equal(licensesRes.body, 'third-party notices\n');
   const first = await app.inject({ method: 'GET', url: '/assets/app.js', headers: { host: 'localhost:4174' } });
   assert.equal(first.statusCode, 200);
   assert.match(first.headers['cache-control'], /immutable/);

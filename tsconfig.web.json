@@ -25,6 +25,7 @@
     }
   },
   "include": [
+    "packages/domain/src/**/*.ts",
     "packages/amap/src/**/*.ts",
     "packages/protocol/src/**/*.ts",
     "packages/web-core/src/**/*.ts",
