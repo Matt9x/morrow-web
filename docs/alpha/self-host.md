@@ -36,6 +36,7 @@
 仓库的 `Dockerfile` 与 `compose.yaml` 支持直接 `docker compose up --build`：
 
 - 端口默认只发布到宿主机 `127.0.0.1:4174:4174`。容器内服务监听 `0.0.0.0:4174` 是容器网卡需要，宿主机只暴露回环。
+- 命名卷 `morrow-data` 挂载到容器 `/app/.data`，持久化默认路径 `/app/.data/morrow.sqlite`（会话、同步行程、对话历史与运行追踪）；重建容器后数据仍在，除非显式 `docker compose down -v` 或把 `MORROW_DB_PATH` 指向别处。
 - 容器收到的 TCP 来源 IP 是 Docker 网桥网关（如 `172.17.0.1`）而非 `127.0.0.1`。`compose.yaml` 显式设置 `ALLOW_LAN: 'false'`（覆盖 `.env` 中可能的 `ALLOW_LAN=true`）和 `TRUST_CONTAINER_PROXY: 'true'`：仅当请求同时带有回环 `Host`（`127.0.0.1`/`localhost`/`[::1]`）、来源为 RFC1918 私网网桥地址且服务端未开启 LAN 模式时，才视为本机免口令会话。`TRUST_CONTAINER_PROXY` 在裸机/`web:start` 默认是 `false`，且在 `ALLOW_LAN=true` 时绝不豁免 `INSTANCE_CODE`。
 
 可选运维与同步配置：
@@ -50,6 +51,11 @@
 | `MODEL_INPUT_PRICE_PER_MILLION`、`MODEL_OUTPUT_PRICE_PER_MILLION`、`MODEL_COST_CURRENCY` | 可选模型单价，用于在 Trace 与评测报告中估算 Token 成本；未设置时不编造成本 |
 | `ALLOW_LAN`、`INSTANCE_CODE` | 开启局域网访问后，其他设备凭 `INSTANCE_CODE` 登录；同一 `INSTANCE_CODE` 下的电脑与手机共享服务端同步作用域。回环请求必须同时满足回环 Host 与回环来源 IP 才免填口令，错误口令有按 IP 限流防爆破 |
 | `TRUST_CONTAINER_PROXY` | 默认 `false`；仅在 `docker compose`（`ALLOW_LAN=false`）下由编排文件开启，用于把容器看到的私网网桥网关来源视为本机回环访问（仍需回环 Host） |
+| `PORT`、`HOST` | 网关监听端口与地址：`PORT` 默认 `4174`；`HOST` 默认 `127.0.0.1`，`ALLOW_LAN=true` 且未显式设置时默认 `0.0.0.0`。`Dockerfile` / `compose.yaml` 显式固定 `HOST=0.0.0.0`、`PORT=4174` |
+| `MAP_SESSION_LIMIT` | 单会话实时地图调用上限，覆盖地点搜索、路线估计、天气与 `/_AMapService` 代理（默认 `200`，只接受 1–10000 的安全整数，否则回退 `200`） |
+| `SSE_HEARTBEAT_MS` | `/api/plan-runs` SSE 心跳间隔毫秒数（默认 `15000`，运行时下限 `1000`） |
+| `MORROW_DEMO_PORT` | `pnpm web:demo` 仅监听 `127.0.0.1` 的静态演示端口（默认 `4189`）；`scripts/bench-island.mjs` 临时用 `4195` 启动同一服务 |
+| `MORROW_EVAL_OUT` | `pnpm web:eval:agent` 报告输出目录（默认 `eval-results`；命令行 `--out` 参数优先） |
 
 ## 局域网与 HTTPS 反向代理（安全开启 `ALLOW_LAN`）
 
@@ -57,7 +63,7 @@
 
 1. 网关显式设置 `ALLOW_LAN=true` 与足够强度的 `INSTANCE_CODE`（`pnpm web:start` 在 `ALLOW_LAN=true` 且缺少 `INSTANCE_CODE` 时直接拒绝启动，避免裸奔）。
 2. `pnpm web:start` 以 `NODE_ENV=production` 运行，会话 Cookie 带有 `HttpOnly; SameSite=Strict; Secure`。**浏览器在普通 HTTP 局域网 IP（如 `http://192.168.x.x`）下不会回传 `Secure` Cookie**，因此局域网访问必须经由 HTTPS 访问（本机回环 `http://localhost` / `http://127.0.0.1` 由浏览器视为可信上下文，免口令自动登录）。
-3. 后端会话保护仍然生效：非回环来源必须校验 `INSTANCE_CODE`；连续输错会按 IP 触发限流（HTTP `429 SESSION_CODE_RATE_LIMIT`，默认窗口 600 秒、上限 8 次，可用 `SESSION_ATTEMPT_LIMIT` / `SESSION_ATTEMPT_WINDOW_MS` 调整）；所有非 GET 请求校验同源 `Origin` 与 `X-CSRF-Token`。
+3. 后端会话保护仍然生效：非回环来源必须校验 `INSTANCE_CODE`；连续输错会按 IP 触发限流（HTTP `429 SESSION_CODE_RATE_LIMIT`，默认窗口 600 秒、上限 8 次，可用 `SESSION_ATTEMPT_LIMIT` / `SESSION_ATTEMPT_WINDOW_MS` 调整）；所有非 GET 请求校验同源 `Origin`，除创建会话的 `POST /api/session` 外，写操作还校验 `X-CSRF-Token`。
 
 ### 推荐拓扑：本机回环监听 + 宿主机 HTTPS 反向代理
 
@@ -117,18 +123,27 @@ travel.example.com {
   - 原因一：`ALLOW_LAN=true` 且未设 `ALLOWED_HOSTS` 时，后端只允许本机回环 Host 或 RFC1918 私网 IP Host；公网域名会被 `403 HOST_NOT_ALLOWED` 拒绝。
   - 原因二：本机代理发出的 TCP 连接来源 IP 是 `127.0.0.1`。如果反代把 `Host` 改写成 `localhost` / `127.0.0.1`，后端会误判为「本机回环访问」而**跳过口令校验**！透传真实域名 `Host` 后 `isLocalHost(host)` 为 `false`，设备仍须输入 `INSTANCE_CODE`。
   - 原因三：后端同源检查要求请求 `Origin` 的 host 与 `Host` 一致。篡改 `Origin` 或 `Host` 会导致写操作 `403 ORIGIN_NOT_ALLOWED`。
-- **前端「局域网会话」登录入口**：非回环设备打开工作台时，初次免口令换会话返回 `401` 会自动弹出「连接局域网会话」轻量弹窗，输入 `INSTANCE_CODE` 与可选 `成员标识（actorId）` 即可获取会话 Cookie 与 `csrfToken`；也可随时在「连接设置 → 局域网 / 跨端会话」或「我的行程」菜单中切换身份。口令不会写入 `localStorage` / `sessionStorage`。未登录或会话过期时本地离线工作台仍可正常使用。
+- **前端「局域网会话」登录入口**：前端先调用只读的 `GET /api/session` 探测会话（响应带 `Cache-Control: no-store`，有效 Cookie 直接返回 `authenticated: true`、`csrfToken` 与 `actorId` 复用会话；未登录返回 `authenticated: false`、`requiresCode` 与 `localRequest`，**不会返回 401 也不累计口令失败次数**）。仅当 `authenticated: false` 且 `requiresCode: true` 时自动弹出「连接局域网会话」轻量弹窗，输入 `INSTANCE_CODE` 与可选 `成员标识（actorId）` 后提交 `POST /api/session` 换取会话 Cookie 与 `csrfToken`；旧的空 POST 探测依赖 401 触发弹窗并计入限流的机制已移除。也可随时在「连接设置 → 局域网 / 跨端会话」或「我的行程」菜单中切换身份。口令不会写入 `localStorage` / `sessionStorage`。未登录或会话过期时本地离线工作台仍可正常使用。
 - **可选 `actorId` 身份**：留空时使用默认绑定作用域会话（按行程创建者身份读写自己的行程）；显式填 `actorId`（1–80 位字母数字/`-`/`_`）则会话绑定到固定成员，后端严格按该成员角色与 `projectForActor` 投影隔离私人字段（非创建者看不到 `booking` 与他人的 `privateNotes` / `privateChecklistItems` / `actorPreferences`）。
 
 ## 跨端同步与追踪接口
 
-以下接口均走现有会话 Cookie（写操作另需 `X-CSRF-Token` 与同源 Origin）：
+以下接口除 `GET /api/health`、`GET /api/client-config`、`GET /api/session` 与创建会话的 `POST /api/session` 外均要求有效会话 Cookie（写操作另需 `X-CSRF-Token` 与同源 `Origin`，`POST /api/session` 不需要既有 Cookie 与 `X-CSRF-Token`，但仍校验同源 `Origin` 与 JSON `Content-Type`；`/api/plan-runs/*` 豁免 JSON `Content-Type` 要求）：
 
+- `GET /api/health`：返回 `ready`、`serverAvailable`、`liveEnabled`、`quotaConfirmed`、`modelConfigured`、`mapConfigured`、`model` 与未就绪原因 `reasons`。
+- `GET /api/client-config`：返回 `{ amapJsKey, amapServiceHost: '/_AMapService' }`，未启用在线地图（`LIVE_ENABLED` / `EXISTING_QUOTA_CONFIRMED` 未同时为 true）时 `amapJsKey` 固定为 `null`，不会把服务端 `AMAP_WEB_KEY` 下发浏览器。
+- `GET /api/session`：只读会话探测（`Cache-Control: no-store`），有效 Cookie 返回 `{ authenticated: true, csrfToken, actorId, localRequest }`；未登录或过期返回 `{ authenticated: false, requiresCode, localRequest }`，不返回 401、不递增失败计数。
+- `POST /api/session`：校验 `code`（非回环来源在 `ALLOW_LAN=true` 时必须匹配 `INSTANCE_CODE`）与可选 `actorId`（1–80 位字母数字/`-`/`_`），成功设置 HttpOnly 会话 Cookie 并返回 `{ csrfToken, actorId }`；错误口令按 IP 固定窗口限流（窗口自首次失败起计时，到期后重新计数；默认 600 秒内最多 8 次，可用 `SESSION_ATTEMPT_LIMIT` / `SESSION_ATTEMPT_WINDOW_MS` 调整），超限返回 `429 SESSION_CODE_RATE_LIMIT`。
+- `POST /api/places/search`：鉴权 + CSRF + JSON，请求体 `{ city, query }`，需 `LIVE_ENABLED` 与 `EXISTING_QUOTA_CONFIRMED` 且配置 `AMAP_WEB_KEY`（否则 `503 MAP_UNAVAILABLE`）；命中会话 24h 缓存或经 `cachedMapCall` / `withMapSlot` 调高德，最多返回 10 条候选并写入会话候选表供路线估计引用。
+- `POST /api/routes/estimate`：鉴权 + CSRF + JSON，请求体 `{ from: { id }, to: { id }, mode: 'walk' | 'transit' | 'drive', date, departureTime?, document? }`（`departureTime` 为 `HH:MM`）；可传 `document` 预热事实缓存，地点必须来自当前会话候选或预热结果，否则 `400 UNKNOWN_PLACE` / `PLACE_DATA_INCOMPLETE`；最多返回 3 条路线并写入会话路线缓存。
+- `GET /api/weather?city=...`：只读会话鉴权（不要求 CSRF），响应 `Cache-Control: no-store`；未启用或缺少 `AMAP_WEB_KEY` 时仍返回 `200 { available: false, code, reason }`，不会伪造天气或抛 5xx。
+- `POST /api/plan-runs`、`DELETE /api/plan-runs/:id`：创建规划运行（请求体包含 `document`、`prompt`、`mode`，可选 `conversationId` 与 `history`）并返回 SSE；`DELETE /api/plan-runs/:id` 无请求体、豁免 JSON `Content-Type` 要求，仅允许该运行所属会话调用，成功中止运行（原因 `user-cancelled`）并返回 `204`，否则返回 `404 RUN_NOT_FOUND`。
 - `GET /api/sync/trips`、`GET /api/sync/trips/:id`：拉取当前同步作用域的行程。返回视图按 `@morrow/domain` 投影隔离：不包含其他成员的 `privateNotes`、`actorPreferences`、`privateChecklistItems`；非创建者看不到 `visitDetails.booking`。
-- `PUT /api/sync/trips/:id`：带 `expectedRevision`（及可选 `expectedPlanningVersion`）的 CAS 乐观锁写入。服务端合并时只更新调用者本人的私人字段，其他成员的私人备注与票据备注不会被覆盖；版本不匹配返回 `409 STALE_REVISION` 与 `currentRevision`。
+- `PUT /api/sync/trips/:id`：带 `expectedRevision`（及可选 `expectedPlanningVersion`）的 CAS 乐观锁写入。除创建者保护外，非 owner 的 `editor` 不得修改 `ownerId`、`members`、`membershipVersion` 或 `core.trip.id`（违规则 `403 NOT_AUTHORIZED`）。服务端合并时只更新调用者本人的私人字段，其他成员的私人备注与票据备注不会被覆盖；版本不匹配返回 `409 STALE_REVISION` 与 `currentRevision`。
 - `POST /api/sync/trips/:id/commands`：直接调用 `@morrow/domain` 的 `evaluateCommand` 执行命令，落实角色权限、`expectedPlanningVersion` / 实体版本 / 成员版本 CAS、`opId` 幂等回放与操作账本。
-- `GET /api/sync/conversations/:id`、`PUT /api/sync/conversations/:id`：带 `version` CAS 的对话记录跨端读写。`/api/plan-runs` 也会自动持久化每轮问答，刷新或未传 `history` 时自动带上服务端历史。
-- `GET /api/plan-runs/:id/trace`、`GET /api/agent-runs`：查看单次运行的完整 Trace（prompt、工具入参与返回、首案被拒原因、耗时、Token 与可选估算成本）或最近运行列表。
+- `GET /api/sync/conversations/:id`、`PUT /api/sync/conversations/:id`：带 `version` CAS 的对话记录跨端读写；在 `ownerScope` 之外校验 trip 成员/`actorId` 访问权限，非本行程成员返回 `403 NOT_AUTHORIZED`。`/api/plan-runs` 也会自动持久化每轮问答，刷新或未传 `history` 时自动带上服务端历史。
+- `GET /api/plan-runs/:id/trace`、`GET /api/agent-runs`：查看单次运行的完整 Trace（prompt、工具入参与返回、首案被拒原因、耗时、Token 与可选估算成本）或最近运行列表；同样在 `ownerScope` 之外校验对应行程的成员/`actorId` 访问权限，隐藏无权查看的运行。
+- `GET /_AMapService/*`：浏览器高德同源代理，仅允许固定 10 个路径白名单，要求有效会话 Cookie（不要求 CSRF），强制注入服务端 `AMAP_WEB_KEY` / `AMAP_SECURITY_CODE` 且忽略请求传入的 `key`/`jscode`/`callback`；与其它地图接口共享 `withMapSlot` 并发 3 与 `MAP_SESSION_LIMIT` 计数，并按会话 60 秒窗口最多 60 次计数（超出返回 `429 MAP_RATE_LIMIT`）；直接 `mapFetch` 请求上游，不走 QPS 节流/缓存/重试，超时或网络错误兜底返回 `503 MAP_UPSTREAM`。
 - **前端运行追踪面板**：在对话区输入框上方点击「查看运行追踪」（非静态 Demo 且会话就绪，或本次会话有浏览器直连运行记录时出现）。本机网关模式通过 `/api/agent-runs` 与 `/api/plan-runs/:id/trace` 拉取；浏览器直连模式在内存中保留本次 `runPlanner` 返回的 `trace` 与 `usage`（刷新即清空，不落盘）。时间线按工具调用折叠展示名称、耗时、入参/返回摘要、首案未通过校验的量化原因与总耗时 / Token；未配置单价时不显示编造的费用。所有展示内容在前端二次脱敏，隐藏 API Key、Cookie、CSRF、URL `key=` 参数以及 `booking`、`privateNotes`、`privateChecklistItems`、`actorPreferences`。
 
 前端对应客户端封装在 `apps/web/src/providers/sync.ts`（会话登录封装在 `apps/web/src/providers/session.ts`，UI 在 `apps/web/src/sync/`）。非静态 Demo 且会话就绪（**不依赖模型或高德 Key**，`LIVE_ENABLED=false` 也能跨端同步）时：应用提案、手动编辑、保护设置变更、撤销、路线更新与改程确认后都会排队做非阻塞 CAS 推送，并同步维护 `morrow.syncRevisions.v1` 与本地同步基线哈希；切换行程且本地无较新未同步轮次时会从 `GET /api/sync/conversations/:id` 恢复历史对话。「我的行程」菜单支持一键「拉取并合并云端行程」：本地干净时快进更新，本地有未同步修改时保留本地并进入分歧队列，绝不静默覆盖。遇到 `409 STALE_REVISION` 内容分歧时弹出冲突处理面板，提供「采用云端版本」「保留本地版本（另存副本）」「保留本地版本（确认覆盖云端，带二次确认）」「导出本地 JSON 备份」四种明确非破坏性选项，绝不盲目重试覆盖远端或本地。`SIGINT`/`SIGTERM` 或服务关闭时会先中止进行中的规划运行、向 SSE 客户端补发取消终止帧再关闭 SQLite，避免悬挂连接。
@@ -148,7 +163,15 @@ travel.example.com {
 
 ### CI
 
-`.github/workflows/check.yml`（`Check Morrow`）在针对 `main` 的 `pull_request` 与手动 `workflow_dispatch` 触发，覆盖 Ubuntu / Windows 类型检查、`vitest` 与 `node --test`、`web:cases`、`web:eval`、离线 `web:eval:agent`、生产与演示构建，以及真实 Chrome 的桌面 E2E 与 Demo E2E。
+`.github/workflows/check.yml`（`Check Morrow`）在针对 `main` 的 `pull_request` 与手动 `workflow_dispatch` 触发，覆盖 Ubuntu / Windows 类型检查、`vitest` 与 `node --test`、`web:cases`、`web:eval`、离线 `web:eval:agent`、生产与演示构建，以及真实 Chrome 的 `Chrome desktop`、`Mobile viewport`（移动端 `390×844`）E2E 与 `/morrow-web/` Demo E2E。公开 Pages 静态演示由 `.github/workflows/pages.yml` 手动触发发布（`apps/web/dist-demo`）。
+
+## 发布、维护与本地脚本
+
+- `pnpm web:check`：一次执行 `pnpm web:typecheck && pnpm web:test && pnpm web:build`，与本地提交前门禁一致。
+- `pnpm web:trial`：需先 `pnpm web:build`；`scripts/try-family.mjs` 以零密钥、回环监听模式在 `127.0.0.1:4188` 托管 `apps/web/dist`，供家庭试用（见 [亲自试用](../family-pilot/亲自试用.md)）。
+- `node scripts/license-inventory.mjs`：扫描 `node_modules/.pnpm` 的依赖名称/版本/许可到 `outputs/web/dependency-licenses.json`，终端打印 `{ packages, unknown }`。
+- `node scripts/prepare-web-release.mjs [--check]`：跨平台查找 Python 3（Windows 尝试 `py -3` / `python` / `python3`，其它系统尝试 `python3` / `python`）并调用 `scripts/release-source.py`，透传全部参数；`scripts/package-web.ps1` 是它的 PowerShell 封装。发布细节见[发布记录](release.md)。
+- `node scripts/generate-pwa-icons.mjs`：从 `favicon.svg` 的山脊几何确定性重建 `apps/web/public/icons/` 的 SVG、192/512、maskable 与 Apple touch PNG 图标。
 
 ## Agent 评测（真实模型 + 冻结工具沙箱）
 

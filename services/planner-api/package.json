@@ -19,7 +19,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --experimental-strip-types --test test/*.test.mjs",
+    "test": "node --import ../../scripts/no-external-network.mjs --experimental-strip-types --test test/*.test.mjs",
     "start": "node --experimental-strip-types src/server.ts",
     "dev": "node --watch --experimental-strip-types src/server.ts"
   }

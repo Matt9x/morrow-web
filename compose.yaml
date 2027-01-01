@@ -14,4 +14,9 @@ services:
       # that also send a loopback Host header (container sees gateway IP, not 127.0.0.1).
       ALLOW_LAN: 'false'
       TRUST_CONTAINER_PROXY: 'true'
+    volumes:
+      - morrow-data:/app/.data
     restart: "no"
+
+volumes:
+  morrow-data:

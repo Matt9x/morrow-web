@@ -102,15 +102,26 @@ test('M5-2: README.md offers bilingual overview, four scenario guides and quick-
   assert.ok(content.includes('MORROW_MODEL_BASE_URL') && content.includes('AMAP_WEB_KEY'), 'README.md must include BYOK env names');
 });
 
-test('M5-2: every README.md / ARCHITECTURE.md relative link resolves in repo AND inside public-files.txt archive', () => {
+test('M5-2: every repository Markdown relative link and anchor resolves in repo AND inside public-files.txt archive', () => {
   const publicList = new Set(readFileSync(resolve(root, 'scripts/public-files.txt'), 'utf8')
     .split(/\r?\n/).map(s => s.trim()).filter(s => s && !s.startsWith('#')));
-  for (const docRel of ['README.md', 'ARCHITECTURE.md']) {
+  // Scan only allowlisted public Markdown (the list matches tracked files 1:1) so local untracked drafts
+  // and excluded directories (.agents, work, reference, outputs) never break the gate.
+  const docs = [...publicList].filter(file => file.endsWith('.md')).sort();
+  for (const required of [
+    'README.md', 'ARCHITECTURE.md', 'CONTRIBUTING.md', 'SECURITY.md', 'THIRD_PARTY_NOTICES.md',
+    'apps/web/PRODUCT.md', 'packages/web-core/README.md', 'docs/alpha/release.md',
+    'docs/alpha/self-host.md', 'docs/alpha/walkthrough.md', 'docs/alpha/cases.md',
+    'docs/family-pilot/亲自试用.md', 'docs/family-pilot/六题与评分.md', 'scripts/island/README.md',
+  ]) {
+    assert.ok(docs.includes(required), `repository Markdown scan must include ${required}`);
+  }
+  for (const docRel of docs) {
     const { targets } = listMarkdownLinkTargets(docRel);
     for (const target of targets) {
-      const relToRoot = toPublicRel(relative(root, target));
       if (target === resolve(root)) continue;
-      if (!statSync(target).isFile()) continue;
+      if (!existsSync(target) || !statSync(target).isFile()) continue;
+      const relToRoot = toPublicRel(relative(root, target));
       assert.ok(publicList.has(relToRoot), `link target ${relToRoot} in ${docRel} is not included in scripts/public-files.txt (would break public source bundle links)`);
     }
   }
